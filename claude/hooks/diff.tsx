@@ -61,9 +61,13 @@ export function parseGitDiff(out: string): DiffFile[] {
 }
 
 async function git($: EngineInterface, app: string, args: string[]): Promise<string> {
-  const ran = await $.process.run(['git', '-C', `${SRC}/${app}`, ...args], { timeoutMs: 20_000 })
+  try {
+    const ran = await $.process.run(['git', '-C', `${SRC}/${app}`, ...args], { timeoutMs: 20_000 })
 
-  return ran.exitCode === 0 ? ran.stdout : ''
+    return ran.exitCode === 0 ? ran.stdout : ''
+  } catch {
+    return ''
+  }
 }
 
 async function discoverApps($: EngineInterface): Promise<DiffApp[]> {

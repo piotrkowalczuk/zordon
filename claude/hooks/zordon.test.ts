@@ -9,6 +9,7 @@ import {
   groupCheckouts,
   isBrewBinary,
   parseLatestRelease,
+  parsePluginManifest,
   parseSemver,
   parseStatus,
   parseUname,
@@ -186,47 +187,71 @@ test('parses GitHub latest release JSON and rejects drafts or prereleases', () =
   expect(parseLatestRelease('not json')).toBeNull()
 })
 
-test('computes update targets across CLI, plugin, brew vs tarball download, offline skew, and devel builds', () => {
+test('parses the remote plugin manifest version and rejects prereleases', () => {
+  expect(parsePluginManifest(JSON.stringify({ name: 'zordon', version: '0.31.1' }))).toBe('0.31.1')
+  expect(parsePluginManifest(JSON.stringify({ version: 'v0.31.1' }))).toBe('0.31.1')
+  expect(parsePluginManifest(JSON.stringify({ version: '0.32.0-rc.1' }))).toBeNull()
+  expect(parsePluginManifest(JSON.stringify({ name: 'zordon' }))).toBeNull()
+  expect(parsePluginManifest('404: Not Found')).toBeNull()
+})
+
+test('computes update targets across CLI, plugin, brew vs tarball download, offline, and devel builds', () => {
   const rel30 = { version: '0.30.0', url: 'https://github.com/piotrkowalczuk/zordon/releases/tag/v0.30.0' }
 
-  expect(computeUpdate({ binaryVersion: '0.30.0', pluginVersion: '0.30.0', latestRelease: rel30 })).toBeNull()
+  expect(computeUpdate({ binaryVersion: '0.30.0', pluginVersion: '0.30.0', latestRelease: rel30, latestPlugin: '0.30.0' })).toBeNull()
 
-  const both = computeUpdate({ binaryVersion: '0.29.0', pluginVersion: '0.29.0', latestRelease: rel30 })
+  const both = computeUpdate({ binaryVersion: '0.29.0', pluginVersion: '0.29.0', latestRelease: rel30, latestPlugin: '0.30.0' })
   expect(both?.isBinaryOutdated).toBe(true)
   expect(both?.isPluginOutdated).toBe(true)
+  expect(both?.binaryLatest).toBe('0.30.0')
+  expect(both?.pluginLatest).toBe('0.30.0')
   expect(both?.binaryMethod).toBe('download')
   expect(both?.pluginUpgradeCmd).toBe('claude plugin update zordon@zordon')
-  expect(both && updatePromptLine(both)).toBe('↑ zordon v0.30.0 available (cli v0.29.0, plugin 0.29.0)')
+  expect(both && updatePromptLine(both)).toBe('↑ zordon updates (cli v0.29.0 → v0.30.0, plugin 0.29.0 → 0.30.0)')
 
   const cliDownload = computeUpdate({
     binaryVersion: '0.29.0',
     pluginVersion: '0.30.0',
     latestRelease: rel30,
+    latestPlugin: '0.30.0',
     binPath: '/Users/dev/go/bin/zordon',
   })
   expect(cliDownload?.isBinaryOutdated).toBe(true)
   expect(cliDownload?.isPluginOutdated).toBe(false)
+  expect(cliDownload?.pluginLatest).toBeNull()
   expect(cliDownload?.binaryMethod).toBe('download')
   expect(cliDownload?.binaryTargetDir).toBe('/Users/dev/go/bin')
   expect(cliDownload?.binaryUpgradeCmd).toBe('download release → /Users/dev/go/bin')
+  expect(cliDownload && updatePromptLine(cliDownload)).toBe('↑ zordon v0.30.0 available (cli v0.29.0)')
 
   const cliBrew = computeUpdate({
     binaryVersion: '0.29.0',
     pluginVersion: '0.30.0',
     latestRelease: rel30,
+    latestPlugin: '0.30.0',
     binPath: '/usr/local/bin/zordon',
     resolvedBinPath: '../Caskroom/zordon/0.29.0/zordon',
   })
   expect(cliBrew?.binaryMethod).toBe('brew')
   expect(cliBrew?.binaryUpgradeCmd).toBe('brew upgrade piotrkowalczuk/tap/zordon')
 
-  const pluginOffline = computeUpdate({ binaryVersion: '0.30.0', pluginVersion: '0.29.0', latestRelease: null })
-  expect(pluginOffline?.isBinaryOutdated).toBe(false)
-  expect(pluginOffline?.isPluginOutdated).toBe(true)
-  expect(pluginOffline?.latest).toBe('0.30.0')
+  // A release that did not bump the plugin leaves the installed plugin current.
+  expect(computeUpdate({ binaryVersion: '0.31.0', pluginVersion: '0.29.2', latestRelease: { version: '0.31.0', url: rel30.url }, latestPlugin: '0.29.2' })).toBeNull()
+  expect(computeUpdate({ binaryVersion: '0.31.0', pluginVersion: '0.29.2', latestRelease: null, latestPlugin: null })).toBeNull()
 
-  expect(computeUpdate({ binaryVersion: '(devel)', pluginVersion: '0.30.0', latestRelease: rel30 })).toBeNull()
-  const develPluginBehind = computeUpdate({ binaryVersion: '(devel)', pluginVersion: '0.29.0', latestRelease: rel30 })
+  const pluginOnly = computeUpdate({ binaryVersion: '0.30.0', pluginVersion: '0.29.0', latestRelease: rel30, latestPlugin: '0.30.1' })
+  expect(pluginOnly?.isBinaryOutdated).toBe(false)
+  expect(pluginOnly?.isPluginOutdated).toBe(true)
+  expect(pluginOnly?.latest).toBe('0.30.1')
+  expect(pluginOnly?.binaryLatest).toBeNull()
+  expect(pluginOnly && updatePromptLine(pluginOnly)).toBe('↑ zordon plugin 0.30.1 available (installed 0.29.0)')
+
+  const pluginNoRelease = computeUpdate({ binaryVersion: '0.30.0', pluginVersion: '0.29.0', latestRelease: null, latestPlugin: '0.30.0' })
+  expect(pluginNoRelease?.isPluginOutdated).toBe(true)
+  expect(pluginNoRelease?.releaseUrl).toBe('https://github.com/piotrkowalczuk/zordon/releases')
+
+  expect(computeUpdate({ binaryVersion: '(devel)', pluginVersion: '0.30.0', latestRelease: rel30, latestPlugin: '0.30.0' })).toBeNull()
+  const develPluginBehind = computeUpdate({ binaryVersion: '(devel)', pluginVersion: '0.29.0', latestRelease: rel30, latestPlugin: '0.30.0' })
   expect(develPluginBehind?.isBinaryOutdated).toBe(false)
   expect(develPluginBehind?.isPluginOutdated).toBe(true)
 

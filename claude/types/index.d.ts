@@ -59,6 +59,8 @@ export type UpdateMethod = 'brew' | 'download'
 
 export type UpdateInfo = {
   latest: string
+  binaryLatest: string | null
+  pluginLatest: string | null
   releaseUrl: string
   binaryVersion: string | null
   pluginVersion: string
