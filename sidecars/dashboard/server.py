@@ -14,6 +14,7 @@ for Antigravity:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import hmac
 import html
@@ -29,8 +30,9 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
@@ -46,6 +48,8 @@ CODE_LIMIT = 10_000
 MAX_FILES = 40
 RELEASE_API_URL = "https://api.github.com/repos/piotrkowalczuk/zordon/releases/latest"
 RELEASE_TAG_BASE = "https://github.com/piotrkowalczuk/zordon/releases/tag/v"
+RELEASES_URL = "https://github.com/piotrkowalczuk/zordon/releases"
+PLUGIN_MANIFEST_URL = "https://raw.githubusercontent.com/piotrkowalczuk/zordon/main/.antigravity-plugin/plugin.json"
 RELEASE_DOWNLOAD_BASE = "https://github.com/piotrkowalczuk/zordon/releases/download"
 BREW_UPGRADE_CMD = "brew upgrade piotrkowalczuk/tap/zordon"
 AGY_PLUGIN_UPGRADE_CMD = "agy plugin install <path-to-zordon>"
@@ -63,7 +67,7 @@ FILE_HEADER_RE = re.compile(r"^diff --git a/.+? b/(.+)$")
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 ZORDON_VER_RE = re.compile(r"^zordon\s+(\S+)")
 
-SemverTuple = tuple[int, int, int, tuple[int | str, ...] | None]
+SemverTuple = Tuple[int, int, int, Optional[Tuple[Union[int, str], ...]]]
 
 _size_cache: dict[str, tuple[int | None, float]] = {}
 _pr_cache: dict[str, tuple[dict[str, Any] | None, float]] = {}
@@ -103,11 +107,27 @@ def save_state(state: dict[str, Any], path: Path | None = None) -> None:
     target = path or state_file_path()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(target)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state, indent=2) + "\n")
+        os.replace(tmp_name, target)
     except Exception:
         pass
+
+
+def update_state(mutate: Callable[[dict[str, Any]], None], path: Path | None = None) -> dict[str, Any]:
+    """Reload, mutate and write the state under an exclusive lock.
+
+    Hooks and the sidecar run concurrently and some of them hold a loaded copy
+    across slow subprocess calls; writing that copy back would drop whatever
+    the others recorded in the meantime.
+    """
+    target = path or state_file_path()
+    with _state_lock(target):
+        state = load_state(target)
+        mutate(state)
+        save_state(state, target)
+    return state
 
 
 def record_workspace(state: dict[str, Any], cwd: str) -> None:
@@ -661,6 +681,19 @@ def parse_latest_release(raw: str) -> dict[str, str] | None:
     return {"version": version, "url": f"{RELEASE_TAG_BASE}{version}"}
 
 
+def parse_plugin_manifest(raw: str) -> str | None:
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("version"), str):
+        return None
+    sv = parse_semver(obj["version"])
+    if sv is None or sv[3] is not None:
+        return None
+    return f"{sv[0]}.{sv[1]}.{sv[2]}"
+
+
 def plugin_root_path() -> Path:
     env_root = os.environ.get("PLUGIN_ROOT", "").strip()
     if env_root:
@@ -873,43 +906,51 @@ def compute_update(
     binary_version: str | None,
     plugin_version: str,
     latest_release: dict[str, str] | None,
+    latest_plugin: str | None,
     bin_path: str | None = None,
     plugin_upgrade_cmd: str = AGY_PLUGIN_UPGRADE_CMD,
 ) -> dict[str, Any] | None:
-    plugin_sv = parse_semver(plugin_version)
-    if plugin_sv is None:
-        return None
+    # The CLI is measured against the latest GitHub release and the plugin
+    # against the manifest on the default branch, which is what a plugin
+    # reinstall delivers. A release that does not touch the plugin must not
+    # make the plugin look outdated.
     bin_sv = parse_semver(binary_version) if (binary_version and binary_version != "(devel)") else None
     rel_sv = parse_semver(latest_release["version"]) if latest_release else None
-
     is_binary_outdated = bin_sv is not None and rel_sv is not None and compare_semver(bin_sv, rel_sv) < 0
 
-    plugin_target_sv = rel_sv
-    if bin_sv is not None and bin_sv[3] is None:
-        if plugin_target_sv is None or compare_semver(bin_sv, plugin_target_sv) > 0:
-            plugin_target_sv = bin_sv
-    is_plugin_outdated = plugin_target_sv is not None and compare_semver(plugin_sv, plugin_target_sv) < 0
+    plugin_sv = parse_semver(plugin_version)
+    remote_plugin_sv = parse_semver(latest_plugin) if latest_plugin else None
+    is_plugin_outdated = (
+        plugin_sv is not None and remote_plugin_sv is not None and compare_semver(plugin_sv, remote_plugin_sv) < 0
+    )
 
     if not is_binary_outdated and not is_plugin_outdated:
         return None
 
-    target_sv = (
-        rel_sv
-        if (rel_sv is not None and (plugin_target_sv is None or compare_semver(rel_sv, plugin_target_sv) >= 0))
-        else plugin_target_sv
+    binary_latest = f"{rel_sv[0]}.{rel_sv[1]}.{rel_sv[2]}" if (is_binary_outdated and rel_sv) else None
+    plugin_latest = (
+        f"{remote_plugin_sv[0]}.{remote_plugin_sv[1]}.{remote_plugin_sv[2]}"
+        if (is_plugin_outdated and remote_plugin_sv)
+        else None
     )
-    if target_sv is None:
+    headline_sv = (
+        rel_sv
+        if (
+            rel_sv is not None
+            and is_binary_outdated
+            and (not is_plugin_outdated or remote_plugin_sv is None or compare_semver(rel_sv, remote_plugin_sv) >= 0)
+        )
+        else remote_plugin_sv
+    )
+    if headline_sv is None:
         return None
 
-    latest = f"{target_sv[0]}.{target_sv[1]}.{target_sv[2]}"
-    release_url = (
-        latest_release["url"]
-        if (latest_release and latest_release.get("version") == latest and latest_release.get("url"))
-        else f"{RELEASE_TAG_BASE}{latest}"
-    )
+    release_url = latest_release["url"] if (latest_release and latest_release.get("url")) else RELEASES_URL
     method, target_dir, bin_label = binary_upgrade_plan(bin_path)
     return {
-        "latest": latest,
+        "latest": f"{headline_sv[0]}.{headline_sv[1]}.{headline_sv[2]}",
+        "binaryLatest": binary_latest,
+        "pluginLatest": plugin_latest,
         "releaseUrl": release_url,
         "binaryVersion": binary_version,
         "pluginVersion": plugin_version.lstrip("v"),
@@ -952,11 +993,14 @@ def resolve_update_info(
         if not (isinstance(url_clean, str) and url_clean.startswith("https://github.com/piotrkowalczuk/zordon/releases/")):
             url_clean = f"{RELEASE_TAG_BASE}{ver_clean}"
         cached_rel = {"version": ver_clean, "url": url_clean}
+    cached_plugin: str | None = None
+    if isinstance(cache.get("latestPluginVersion"), str) and parse_semver(cache["latestPluginVersion"]) is not None:
+        cached_plugin = cache["latestPluginVersion"].lstrip("v")
 
     mutated = False
     check_enabled = os.environ.get("ZORDON_UPDATE_CHECK", "1").strip().lower() not in ("0", "false", "no")
     checked_at = float(cache.get("checkedAt") or 0.0) if isinstance(cache.get("checkedAt"), (int, float)) else 0.0
-    ttl = UPDATE_TTL_S if cached_rel is not None else UPDATE_FAIL_TTL_S
+    ttl = UPDATE_TTL_S if (cached_rel is not None and cached_plugin is not None) else UPDATE_FAIL_TTL_S
     now = time.time()
 
     if check_enabled and (now - checked_at) >= ttl:
@@ -974,54 +1018,71 @@ def resolve_update_info(
                     cached_rel = parsed
             except Exception:
                 pass
+        manifest_url = os.environ.get("ZORDON_PLUGIN_MANIFEST_URL", "").strip() or PLUGIN_MANIFEST_URL
+        if _allowed_release_api_url(manifest_url):
+            try:
+                req = Request(manifest_url, headers={"User-Agent": "zordon-plugin"})
+                with urlopen(req, timeout=2.5) as resp:
+                    raw = resp.read(65536).decode("utf-8", errors="replace")
+                parsed_plugin = parse_plugin_manifest(raw)
+                if parsed_plugin is not None:
+                    cached_plugin = parsed_plugin
+            except Exception:
+                pass
         new_cache: dict[str, Any] = {"checkedAt": now}
         if cached_rel is not None:
             new_cache["latestVersion"] = cached_rel["version"]
             new_cache["releaseUrl"] = cached_rel["url"]
+        if cached_plugin is not None:
+            new_cache["latestPluginVersion"] = cached_plugin
         state["updateCache"] = new_cache
         mutated = True
 
     bin_ver, bin_path = query_zordon_version()
     plugin_ver = read_plugin_version(plugin_root)
-    upd = compute_update(bin_ver, plugin_ver, cached_rel, bin_path)
+    upd = compute_update(bin_ver, plugin_ver, cached_rel, cached_plugin, bin_path)
     return upd, mutated
 
 
 def format_update_markdown(upd: dict[str, Any]) -> str:
-    latest = upd["latest"]
     url = upd["releaseUrl"]
     bin_v = upd.get("binaryVersion")
+    bin_latest = upd.get("binaryLatest")
     plug_v = upd.get("pluginVersion")
+    plug_latest = upd.get("pluginLatest")
     plug_cmd = upd["pluginUpgradeCmd"]
     if upd.get("isBinaryOutdated") and upd.get("isPluginOutdated"):
         return (
-            f"⬆️ **Zordon [v{latest}]({url}) is available** "
-            f"(CLI `v{bin_v}`, plugin `{plug_v}`) — "
+            f"⬆️ **Zordon updates are available** "
+            f"(CLI `v{bin_v}` → [`v{bin_latest}`]({url}), plugin `{plug_v}` → `{plug_latest}`) — "
             f"click **Update** in [Zordon](sidecar://zordon/dashboard/) to upgrade the CLI, "
             f"and update the plugin with `{plug_cmd}` (or `/plugin`)."
         )
     if upd.get("isBinaryOutdated"):
         return (
-            f"⬆️ **Zordon CLI [v{latest}]({url}) is available** "
+            f"⬆️ **Zordon CLI [v{bin_latest}]({url}) is available** "
             f"(installed `v{bin_v}`) — click **Update** in [Zordon](sidecar://zordon/dashboard/) to upgrade automatically."
         )
     return (
-        f"⬆️ **Zordon plugin [{latest}]({url}) is available** "
+        f"⬆️ **Zordon plugin `{plug_latest}` is available** "
         f"(installed `{plug_v}`) — update with `{plug_cmd}` (or `/plugin`)."
     )
 
 
 def format_update_text(upd: dict[str, Any]) -> str:
-    latest = upd["latest"]
     bin_v = upd.get("binaryVersion")
+    bin_latest = upd.get("binaryLatest")
     plug_v = upd.get("pluginVersion")
+    plug_latest = upd.get("pluginLatest")
     bin_cmd = upd["binaryUpgradeCmd"]
     plug_cmd = upd["pluginUpgradeCmd"]
     if upd.get("isBinaryOutdated") and upd.get("isPluginOutdated"):
-        return f"↑ zordon v{latest} available (cli v{bin_v}, plugin {plug_v}) — {bin_cmd} · {plug_cmd}"
+        return (
+            f"↑ zordon updates (cli v{bin_v} → v{bin_latest}, plugin {plug_v} → {plug_latest}) — {bin_cmd} · {plug_cmd}"
+        )
     if upd.get("isBinaryOutdated"):
-        return f"↑ zordon v{latest} available (cli v{bin_v}) — {bin_cmd}"
-    return f"↑ zordon plugin {latest} available (installed {plug_v}) — {plug_cmd}"
+        return f"↑ zordon v{bin_latest} available (cli v{bin_v}) — {bin_cmd}"
+    return f"↑ zordon plugin {plug_latest} available (installed {plug_v}) — {plug_cmd}"
 
 
 def format_session_message(snap: dict[str, Any]) -> str:
@@ -1061,20 +1122,24 @@ def handle_hook(event: str, raw_stdin: str, state_path: Path | None = None) -> t
 
     agy = is_antigravity_payload(payload)
     cwd = extract_cwd(payload)
-    state = load_state(state_path)
-    if cwd:
-        record_workspace(state, cwd)
 
     if event == "session-start":
+        state = load_state(state_path)
         target_cwd = cwd or state.get("cwd") or os.getcwd()
         snap, _ = query_snapshot(target_cwd, with_extras=False)
         msg = format_session_message(snap)
         upd: dict[str, Any] | None = None
+        is_cache_changed = False
         if snap.get("kind") not in ("inactive", "loading", None):
-            upd, _ = resolve_update_info(state)
-        save_state(state, state_path)
+            upd, is_cache_changed = resolve_update_info(state)
 
-        dismissed = state.get("dismissedUpdate") or ""
+        def apply_session(fresh: dict[str, Any]) -> None:
+            record_workspace(fresh, cwd)
+            if is_cache_changed:
+                fresh["updateCache"] = state["updateCache"]
+
+        fresh_state = update_state(apply_session, state_path)
+        dismissed = fresh_state.get("dismissedUpdate") or ""
         shown_upd = upd if (upd and upd.get("latest") != dismissed) else None
 
         if agy:
@@ -1097,45 +1162,58 @@ def handle_hook(event: str, raw_stdin: str, state_path: Path | None = None) -> t
         parts = [p for p in (msg, format_update_text(shown_upd) if shown_upd else "") if p]
         return ("\n\n".join(parts) + "\n" if parts else "", 0)
 
+    # Pre-tool answers with no decision: "allow" would skip the user's
+    # approval for every matched tool call.
     if event == "pre-tool":
         call_info = extract_mcp_call(payload)
-        if call_info is not None:
+
+        def apply_pre(fresh: dict[str, Any]) -> None:
+            record_workspace(fresh, cwd)
+            if call_info is None:
+                return
             call_id, command, args_str = call_info
-            now_ms = int(time.time() * 1000)
             entry = {
                 "id": call_id,
                 "command": command,
                 "args": args_str,
-                "startedAt": now_ms,
+                "startedAt": int(time.time() * 1000),
                 "durationMs": None,
                 "isError": False,
                 "output": "",
             }
-            calls = [c for c in state.get("calls", []) if isinstance(c, dict)]
-            state["calls"] = [entry] + calls[: MAX_CALLS - 1]
-        save_state(state, state_path)
-        return ('{"decision":"allow"}\n' if agy else "", 0)
+            calls = [c for c in fresh.get("calls", []) if isinstance(c, dict)]
+            fresh["calls"] = [entry] + calls[: MAX_CALLS - 1]
+
+        update_state(apply_pre, state_path)
+        return ("{}\n" if agy else "", 0)
 
     if event == "post-tool":
         call_info = extract_mcp_call(payload)
-        if call_info is not None:
+
+        def apply_post(fresh: dict[str, Any]) -> None:
+            record_workspace(fresh, cwd)
+            if call_info is None:
+                return
             call_id, command, _ = call_info
             now_ms = int(time.time() * 1000)
             err_str = str(payload.get("error") or "")
             out_str = err_str or str(payload.get("output") or payload.get("result") or "")
-            for c in state.get("calls", []):
+            for c in fresh.get("calls", []):
                 if not isinstance(c, dict):
                     continue
                 if c.get("id") == call_id or (c.get("command") == command and c.get("durationMs") is None):
-                    started = int(c.get("startedAt") or now_ms)
+                    started = c.get("startedAt") if isinstance(c.get("startedAt"), int) else now_ms
                     c["durationMs"] = max(0, now_ms - started)
                     c["isError"] = bool(err_str)
                     if out_str:
                         c["output"] = out_str[:MAX_OUTPUT]
                     break
-        save_state(state, state_path)
+
+        update_state(apply_post, state_path)
         return ("{}\n" if agy else "", 0)
 
+    if cwd:
+        update_state(lambda fresh: record_workspace(fresh, cwd), state_path)
     return ("{}\n" if agy else "", 0)
 
 
@@ -1436,7 +1514,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="svc-row">
               <div>
                 <span class="${m.cls}">${m.glyph} </span>
-                <button class="row-btn" onclick="toggleService('${esc(svc.name)}')">${isOpen ? '▾' : '▸'} ${esc(svc.name)}</button>
+                <button class="row-btn" onclick="toggleService(${esc(JSON.stringify(svc.name))})">${isOpen ? '▾' : '▸'} ${esc(svc.name)}</button>
                 ${tags ? `<span class="muted"> ${esc(tags)}</span>` : ''}
               </div>
               ${isOpen ? `<div class="svc-details">${details.map(([k, v]) => `<div><span class="muted">${esc(k)} </span>${esc(v)}</div>`).join('')}</div>`
@@ -1466,7 +1544,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="call-row">
               <div>
                 <span class="${cls}">${glyph} </span>
-                <button class="row-btn" onclick="toggleCall('${esc(c.id)}')">${esc(label)}</button>
+                <button class="row-btn" onclick="toggleCall(${esc(JSON.stringify(c.id))})">${esc(label)}</button>
                 <span class="muted"> ${esc(fmtDuration(c.durationMs))}</span>
               </div>
               ${isOpen ? `
@@ -1499,7 +1577,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return `<div class="panel border-gray"><div class="panel-body muted">No git worktrees under src/.</div></div>`;
       }
       const picker = apps.map(a => `
-        <button class="app-btn ${a.name === df.app ? 'active' : ''}" onclick="fetchDiff('${esc(a.name)}')">
+        <button class="app-btn ${a.name === df.app ? 'active' : ''}" onclick="fetchDiff(${esc(JSON.stringify(a.name))})">
           ${esc(a.name)} · ${a.changes}
         </button>
       `).join('');
@@ -1548,10 +1626,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       const rows = [];
       if (u.isBinaryOutdated) {
-        rows.push(`<div><span class="muted">cli v${esc(u.binaryVersion)} → v${esc(u.latest)}: </span><code>${esc(u.binaryUpgradeCmd)}</code></div>`);
+        rows.push(`<div><span class="muted">cli v${esc(u.binaryVersion)} → v${esc(u.binaryLatest)}: </span><code>${esc(u.binaryUpgradeCmd)}</code></div>`);
       }
       if (u.isPluginOutdated) {
-        rows.push(`<div><span class="muted">plugin ${esc(u.pluginVersion)} → ${esc(u.latest)}: </span><code>${esc(u.pluginUpgradeCmd)}</code></div>`);
+        rows.push(`<div><span class="muted">plugin ${esc(u.pluginVersion)} → ${esc(u.pluginLatest)}: </span><code>${esc(u.pluginUpgradeCmd)}</code></div>`);
       }
       if (st && st.message) {
         const cls = st.kind === 'error' ? 'dot-red' : (st.kind === 'done' ? 'dot-green' : 'dot-yellow');
@@ -1568,7 +1646,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span class="bar-right">
               ${updBtn}
               <a href="${esc(u.releaseUrl)}" target="_blank">release</a>
-              <button class="fold-btn" title="Dismiss" onclick="dismissUpdate('${esc(u.latest)}')">×</button>
+              <button class="fold-btn" title="Dismiss" onclick="dismissUpdate(${esc(JSON.stringify(u.latest))})">×</button>
             </span>
           </div>
           <div class="panel-body">${rows.join('')}</div>
@@ -1651,7 +1729,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 def resolve_target_cwd(query_dir: str = "", state_path: Path | None = None) -> tuple[str, dict[str, Any]]:
     state = load_state(state_path)
-    if query_dir and Path(query_dir).is_dir():
+    known = {w for w in state.get("workspaces", []) if isinstance(w, str)} | {state.get("cwd") or ""}
+    if query_dir and query_dir in known and Path(query_dir).is_dir():
         return query_dir, state
     if state.get("cwd") and Path(state["cwd"]).is_dir():
         return state["cwd"], state
@@ -1666,7 +1745,7 @@ def build_snapshot_payload(query_dir: str = "", state_path: Path | None = None) 
     snap, checkouts = query_snapshot(cwd, with_extras=True)
     upd, mutated = resolve_update_info(state)
     if mutated:
-        save_state(state, state_path)
+        update_state(lambda fresh: fresh.update(updateCache=state["updateCache"]), state_path)
     services = sort_services(snap.get("services") or []) if snap.get("kind") in ("running", "stopped") else []
     return {
         "cwd": cwd,
@@ -1723,6 +1802,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+            self._send_json(403, {"error": "cross-origin request"})
+            return
         if parsed.path == "/api/dismiss-update":
             length = min(int(self.headers.get("Content-Length") or "0"), 4096)
             raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
@@ -1730,11 +1813,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 body = json.loads(raw)
             except Exception:
                 body = {}
-            ver = body.get("version") if isinstance(body, dict) else ""
-            state = load_state()
-            state["dismissedUpdate"] = str(ver or "").strip()
-            save_state(state)
-            self._send_json(200, {"ok": True, "dismissedUpdate": state["dismissedUpdate"]})
+            ver = str((body.get("version") if isinstance(body, dict) else "") or "").strip()
+            update_state(lambda fresh: fresh.update(dismissedUpdate=ver))
+            self._send_json(200, {"ok": True, "dismissedUpdate": ver})
             return
 
         if parsed.path == "/api/update":
@@ -1742,12 +1823,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 state = load_state()
                 upd, mutated = resolve_update_info(state)
                 if mutated:
-                    save_state(state)
-                if not upd or not upd.get("isBinaryOutdated"):
+                    update_state(lambda fresh: fresh.update(updateCache=state["updateCache"]))
+                if not upd or not upd.get("isBinaryOutdated") or not upd.get("binaryLatest"):
                     self._send_json(200, {"ok": False, "error": "zordon CLI is already up to date"})
                     return
                 _, bin_path = query_zordon_version()
-                result = perform_binary_upgrade(upd["latest"], bin_path=bin_path)
+                result = perform_binary_upgrade(upd["binaryLatest"], bin_path=bin_path)
                 self._send_json(200, result)
             return
 
@@ -1775,7 +1856,15 @@ def main() -> int:
 
     if args.hook:
         raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-        out, code = handle_hook(args.hook, raw)
+        try:
+            out, code = handle_hook(args.hook, raw)
+        except Exception as exc:
+            print(f"zordon hook {args.hook} failed: {exc}", file=sys.stderr)
+            try:
+                agy = is_antigravity_payload(json.loads(raw))
+            except Exception:
+                agy = False
+            out, code = ("{}\n" if agy else ""), 0
         if out:
             sys.stdout.write(out)
             sys.stdout.flush()
@@ -1787,6 +1876,22 @@ def main() -> int:
         port = int(raw_port)
     serve_dashboard(args.host, port)
     return 0
+
+
+@contextmanager
+def _state_lock(target: Path) -> Iterator[None]:
+    fh = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(target.with_name(target.name + ".lock"), "a")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+    except Exception:
+        fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            fh.close()
 
 
 def _allowed_release_api_url(url: str) -> bool:

@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { FEATURE, PANE, PR, host, openStack } from './fixture'
+import { PLUGIN_VERSION } from './register'
 
 
 test('the stack pane draws header, services and footer on every surface', async ($, on) => {
@@ -152,7 +153,7 @@ test('a service opens to its details: the whole print, wrapped, and where its co
 })
 
 test('shows an Update box in the pane when a newer release exists, and hides it when dismissed', async ($, on) => {
-  host(on, FEATURE, { isShown: true }, { cli: 'v0.28.0', latestTag: 'v99.0.0', binPath: '/Users/dev/go/bin/zordon' })
+  host(on, FEATURE, { isShown: true }, { cli: 'v0.28.0', latestTag: 'v99.0.0', latestPlugin: '99.0.0', binPath: '/Users/dev/go/bin/zordon' })
   await openStack($)
   const ui = await $.ui.mount({ plugin: 'zordon', surface: 'terminal', ...PANE })
 
@@ -170,9 +171,18 @@ test('shows an Update box in the pane when a newer release exists, and hides it 
   await ui.unmount()
 })
 
+test('shows no Update box when the CLI is on the latest release and the plugin matches the remote manifest', async ($, on) => {
+  host(on, FEATURE, { isShown: true }, { cli: 'v99.0.0', latestTag: 'v99.0.0', latestPlugin: PLUGIN_VERSION })
+  await openStack($)
+  const ui = await $.ui.mount({ plugin: 'zordon', surface: 'terminal', ...PANE })
+
+  expect(await ui.find({ type: 'Text', text: /Update · / })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('pressing Update downloads the release tarball for non-Homebrew installs and updates the plugin', async ($, on) => {
   const ran: string[][] = []
-  host(on, FEATURE, { isShown: true }, { cli: 'v0.28.0', latestTag: 'v99.0.0', binPath: '/Users/dev/go/bin/zordon', ran })
+  host(on, FEATURE, { isShown: true }, { cli: 'v0.28.0', latestTag: 'v99.0.0', latestPlugin: '99.0.0', binPath: '/Users/dev/go/bin/zordon', ran })
   await openStack($)
   const ui = await $.ui.mount({ plugin: 'zordon', surface: 'terminal', ...PANE })
 
@@ -181,6 +191,18 @@ test('pressing Update downloads the release tarball for non-Homebrew installs an
   expect(ran.some(argv => argv[0] === 'sh' && argv[4] === '99.0.0' && argv[5] === 'darwin' && argv[6] === 'arm64' && argv[7] === '/Users/dev/go/bin')).toBe(true)
   expect(ran.some(argv => argv[0] === 'claude' && argv[1] === 'plugin' && argv[2] === 'update' && argv[3] === 'zordon@zordon')).toBe(true)
   expect(ran.some(argv => argv[0] === 'brew')).toBe(false)
+  await ui.unmount()
+})
+
+test('pressing Update reports an error when the installed CLI is shadowed on PATH', async ($, on) => {
+  const ran: string[][] = []
+  host(on, FEATURE, { isShown: true }, { cli: 'v0.28.0', latestTag: 'v99.0.0', latestPlugin: '99.0.0', binPath: '/usr/local/bin/zordon', isInstallShadowed: true, ran })
+  await openStack($)
+  const ui = await $.ui.mount({ plugin: 'zordon', surface: 'terminal', ...PANE })
+
+  await ui.press({ key: 'run-update-pane' })
+  expect(await ui.find({ type: 'Text', text: /still reports 0\.28\.0/ })).toBeDefined()
+  expect(ran.some(argv => argv[0] === 'claude' && argv[1] === 'plugin')).toBe(false)
   await ui.unmount()
 })
 

@@ -68,9 +68,11 @@ export function host(
   versions?: {
     cli?: string | undefined
     latestTag?: string | undefined
+    latestPlugin?: string | undefined
     binPath?: string | undefined
     resolvedBinPath?: string | undefined
     uname?: string | undefined
+    isInstallShadowed?: boolean | undefined
     ran?: string[][] | undefined
   },
 ) {
@@ -96,11 +98,14 @@ export function host(
       return done('upgraded\n')
     }
     if (e.argv[0] === 'sh' && e.argv[1] === '-euc' && versions?.latestTag) {
-      currentCli = `v${e.argv[4] ?? ''}`
+      if (!versions.isInstallShadowed) currentCli = `v${e.argv[4] ?? ''}`
 
       return done(`${e.argv[7] || '/Users/dev/.local/bin'}\n`)
     }
     if (e.argv[0] === 'claude' && e.argv[1] === 'plugin' && e.argv[2] === 'update') return done('updated\n')
+    if (e.argv[0] === 'curl' && e.argv.at(-1)?.endsWith('/plugin.json')) {
+      return versions?.latestPlugin ? done(JSON.stringify({ name: 'zordon', version: versions.latestPlugin })) : done('', 22)
+    }
     if (e.argv[0] === 'curl' && versions?.latestTag) {
       return done(
         JSON.stringify({

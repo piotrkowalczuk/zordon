@@ -53,6 +53,14 @@ hook_pre_allow() {
 	exit 0
 }
 
+# No decision: the tool call goes through the agent's normal permission flow.
+hook_pre_defer() {
+	if [ "$HOOK_ENGINE" = "antigravity" ]; then
+		printf '{}\n'
+	fi
+	exit 0
+}
+
 hook_pre_deny() {
 	local reason="${1:-blocked by hook}"
 	printf '\n%s\n' "$reason" >&2

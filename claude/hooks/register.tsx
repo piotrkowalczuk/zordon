@@ -13,7 +13,7 @@ import type {
   ZordonWorkspace,
 } from '../types'
 
-export const PLUGIN_VERSION = '0.29.2'
+export const PLUGIN_VERSION = '0.31.1'
 
 export type Semver = {
   major: number
@@ -29,6 +29,8 @@ const UPDATE_EVERY_MS = 6 * 60 * 60_000
 const UPDATE_RETRY_MS = 15 * 60_000
 const RELEASE_API_URL = 'https://api.github.com/repos/piotrkowalczuk/zordon/releases/latest'
 const RELEASE_TAG_BASE = 'https://github.com/piotrkowalczuk/zordon/releases/tag/v'
+const RELEASES_URL = 'https://github.com/piotrkowalczuk/zordon/releases'
+const PLUGIN_MANIFEST_URL = 'https://raw.githubusercontent.com/piotrkowalczuk/zordon/main/.claude-plugin/plugin.json'
 const CLAUDE_PLUGIN_UPGRADE_CMD = 'claude plugin update zordon@zordon'
 const BREW_UPGRADE_CMD = 'brew upgrade piotrkowalczuk/tap/zordon'
 const UPGRADE_TARBALL_SH = `
@@ -382,6 +384,20 @@ export function parseLatestRelease(stdout: string): { version: string; url: stri
   return { version, url: fallbackUrl }
 }
 
+export function parsePluginManifest(stdout: string): string | null {
+  let obj: { version?: unknown }
+  try {
+    obj = JSON.parse(stdout) as typeof obj
+  } catch {
+    return null
+  }
+  if (typeof obj !== 'object' || obj === null || typeof obj.version !== 'string') return null
+  const sv = parseSemver(obj.version)
+  if (!sv || sv.pre !== null) return null
+
+  return `${sv.major}.${sv.minor}.${sv.patch}`
+}
+
 export function isBrewBinary(binPath: string | null, resolvedPath?: string | null | undefined): boolean {
   const combined = `${binPath ?? ''}\0${resolvedPath ?? ''}`.toLowerCase()
 
@@ -418,43 +434,45 @@ export function binaryUpgradePlan(
   return { method: 'download', targetDir, label: `download release → ${shownDir}` }
 }
 
+// The CLI is measured against the latest GitHub release and the plugin against
+// the manifest on the default branch, which is what `plugin update` installs.
+// The two are versioned independently: a release that does not touch the
+// plugin must not make the plugin look outdated.
 export function computeUpdate(opts: {
   binaryVersion: string | null
   pluginVersion: string
   latestRelease: { version: string; url: string } | null
+  latestPlugin: string | null
   binPath?: string | null | undefined
   resolvedBinPath?: string | null | undefined
   pluginUpgradeCmd?: string | undefined
 }): UpdateInfo | null {
-  const pluginSv = parseSemver(opts.pluginVersion)
-  if (!pluginSv) return null
-
   const binSv = opts.binaryVersion && opts.binaryVersion !== '(devel)' ? parseSemver(opts.binaryVersion) : null
   const relSv = opts.latestRelease ? parseSemver(opts.latestRelease.version) : null
-
   const isBinaryOutdated = binSv !== null && relSv !== null && compareSemver(binSv, relSv) < 0
 
-  let pluginTargetSv: Semver | null = relSv
-  if (binSv !== null && binSv.pre === null && (pluginTargetSv === null || compareSemver(binSv, pluginTargetSv) > 0)) {
-    pluginTargetSv = binSv
-  }
-  const isPluginOutdated = pluginTargetSv !== null && compareSemver(pluginSv, pluginTargetSv) < 0
+  const pluginSv = parseSemver(opts.pluginVersion)
+  const remotePluginSv = opts.latestPlugin ? parseSemver(opts.latestPlugin) : null
+  const isPluginOutdated = pluginSv !== null && remotePluginSv !== null && compareSemver(pluginSv, remotePluginSv) < 0
 
   if (!isBinaryOutdated && !isPluginOutdated) return null
 
-  const targetSv =
-    relSv !== null && (pluginTargetSv === null || compareSemver(relSv, pluginTargetSv) >= 0) ? relSv : pluginTargetSv
-  if (!targetSv) return null
+  const binaryLatest = isBinaryOutdated && relSv ? `${relSv.major}.${relSv.minor}.${relSv.patch}` : null
+  const pluginLatest =
+    isPluginOutdated && remotePluginSv ? `${remotePluginSv.major}.${remotePluginSv.minor}.${remotePluginSv.patch}` : null
+  const headlineSv =
+    relSv !== null && isBinaryOutdated && (!isPluginOutdated || remotePluginSv === null || compareSemver(relSv, remotePluginSv) >= 0)
+      ? relSv
+      : remotePluginSv
+  if (!headlineSv) return null
 
-  const latest = `${targetSv.major}.${targetSv.minor}.${targetSv.patch}`
-  const releaseUrl =
-    opts.latestRelease && opts.latestRelease.version === latest
-      ? new URL(opts.latestRelease.url).href
-      : new URL(`${RELEASE_TAG_BASE}${latest}`).href
+  const releaseUrl = opts.latestRelease ? new URL(opts.latestRelease.url).href : RELEASES_URL
   const plan = binaryUpgradePlan(opts.binPath ?? null, opts.resolvedBinPath ?? null)
 
   return {
-    latest,
+    latest: `${headlineSv.major}.${headlineSv.minor}.${headlineSv.patch}`,
+    binaryLatest,
+    pluginLatest,
     releaseUrl,
     binaryVersion: opts.binaryVersion,
     pluginVersion: opts.pluginVersion.replace(/^v/, ''),
@@ -469,13 +487,13 @@ export function computeUpdate(opts: {
 
 export function updatePromptLine(u: UpdateInfo): string {
   if (u.isBinaryOutdated && u.isPluginOutdated) {
-    return `↑ zordon v${u.latest} available (cli v${u.binaryVersion}, plugin ${u.pluginVersion})`
+    return `↑ zordon updates (cli v${u.binaryVersion} → v${u.binaryLatest}, plugin ${u.pluginVersion} → ${u.pluginLatest})`
   }
   if (u.isBinaryOutdated) {
-    return `↑ zordon v${u.latest} available (cli v${u.binaryVersion})`
+    return `↑ zordon v${u.binaryLatest} available (cli v${u.binaryVersion})`
   }
 
-  return `↑ zordon plugin ${u.latest} available (installed ${u.pluginVersion})`
+  return `↑ zordon plugin ${u.pluginLatest} available (installed ${u.pluginVersion})`
 }
 
 function summary(s: ZordonSnapshot): string | undefined {
@@ -631,7 +649,8 @@ type VersionCache = {
   pluginVersion: string
   binaryCheckedAt: number | null
   latestRelease: { version: string; url: string } | null
-  releaseCheckedAt: number | null
+  latestPlugin: string | null
+  remoteCheckedAt: number | null
 }
 
 async function refreshUpdate($: EngineInterface, verCache: VersionCache): Promise<void> {
@@ -661,8 +680,8 @@ async function refreshUpdate($: EngineInterface, verCache: VersionCache): Promis
     verCache.binaryCheckedAt = now
   }
 
-  const relTtl = verCache.latestRelease !== null ? UPDATE_EVERY_MS : UPDATE_RETRY_MS
-  if (verCache.releaseCheckedAt === null || now - verCache.releaseCheckedAt >= relTtl) {
+  const remoteTtl = verCache.latestRelease !== null && verCache.latestPlugin !== null ? UPDATE_EVERY_MS : UPDATE_RETRY_MS
+  if (verCache.remoteCheckedAt === null || now - verCache.remoteCheckedAt >= remoteTtl) {
     try {
       const relRun = await $.process.run(
         ['curl', '-fsSL', '--max-time', '3', '-H', 'Accept: application/vnd.github+json', RELEASE_API_URL],
@@ -675,13 +694,23 @@ async function refreshUpdate($: EngineInterface, verCache: VersionCache): Promis
     } catch {
       // curl unavailable or network blocked
     }
-    verCache.releaseCheckedAt = now
+    try {
+      const plugRun = await $.process.run(['curl', '-fsSL', '--max-time', '3', PLUGIN_MANIFEST_URL], { timeoutMs: 5_000 })
+      if (plugRun.exitCode === 0) {
+        const parsed = parsePluginManifest(plugRun.stdout)
+        if (parsed !== null) verCache.latestPlugin = parsed
+      }
+    } catch {
+      // curl unavailable or network blocked
+    }
+    verCache.remoteCheckedAt = now
   }
 
   const nextUpdate = computeUpdate({
     binaryVersion: verCache.binaryVersion,
     pluginVersion: verCache.pluginVersion,
     latestRelease: verCache.latestRelease,
+    latestPlugin: verCache.latestPlugin,
     binPath: verCache.binPath,
     resolvedBinPath: verCache.resolvedBinPath,
   })
@@ -701,11 +730,14 @@ function firstErrorLine(stderr: string, stdout: string, fallback: string): strin
 async function runUpdate($: EngineInterface, verCache: VersionCache): Promise<void> {
   if ((await read($, updateAction)).state === 'running') return
   const upd = await read($, updateInfo)
-  if (!upd || !/^\d+\.\d+\.\d+$/.test(upd.latest)) return
+  if (!upd) return
+  const binaryLatest = upd.isBinaryOutdated && upd.binaryLatest && /^\d+\.\d+\.\d+$/.test(upd.binaryLatest) ? upd.binaryLatest : null
+  const pluginLatest = upd.isPluginOutdated ? upd.pluginLatest : null
+  if (!binaryLatest && !pluginLatest) return
 
-  if (upd.isBinaryOutdated) {
+  if (binaryLatest) {
     if (upd.binaryMethod === 'brew') {
-      await update($, updateAction, () => ({ state: 'running', message: `Upgrading CLI via Homebrew to v${upd.latest}…` }))
+      await update($, updateAction, () => ({ state: 'running', message: `Upgrading CLI via Homebrew to v${binaryLatest}…` }))
       try {
         const brewRun = await $.process.run(['brew', 'upgrade', 'piotrkowalczuk/tap/zordon'], { timeoutMs: 180_000 })
         if (brewRun.exitCode !== 0) {
@@ -723,7 +755,7 @@ async function runUpdate($: EngineInterface, verCache: VersionCache): Promise<vo
         return
       }
     } else {
-      await update($, updateAction, () => ({ state: 'running', message: `Downloading zordon v${upd.latest}…` }))
+      await update($, updateAction, () => ({ state: 'running', message: `Downloading zordon v${binaryLatest}…` }))
       let platform: { os: 'darwin' | 'linux'; arch: 'arm64' | 'amd64' } | null = null
       try {
         const unameRun = await $.process.run(['uname', '-sm'], { timeoutMs: 5_000 })
@@ -739,7 +771,7 @@ async function runUpdate($: EngineInterface, verCache: VersionCache): Promise<vo
       }
       try {
         const dlRun = await $.process.run(
-          ['sh', '-euc', UPGRADE_TARBALL_SH, 'sh', upd.latest, platform.os, platform.arch, upd.binaryTargetDir],
+          ['sh', '-euc', UPGRADE_TARBALL_SH, 'sh', binaryLatest, platform.os, platform.arch, upd.binaryTargetDir],
           { timeoutMs: 120_000 },
         )
         if (dlRun.exitCode !== 0) {
@@ -758,9 +790,18 @@ async function runUpdate($: EngineInterface, verCache: VersionCache): Promise<vo
       }
     }
     verCache.binaryCheckedAt = null
+    await refreshUpdate($, verCache)
+    if (verCache.binaryVersion !== binaryLatest) {
+      const where = upd.binaryMethod === 'brew' ? 'Homebrew' : upd.binaryTargetDir || '~/.local/bin'
+      const msg = `Installed v${binaryLatest} via ${where}, but \`zordon\` on PATH still reports ${verCache.binaryVersion ?? 'nothing'}`
+      await update($, updateAction, () => ({ state: 'error', message: msg }))
+      $.ui.toast(`zordon update failed: ${msg}`)
+
+      return
+    }
   }
 
-  if (upd.isPluginOutdated) {
+  if (pluginLatest) {
     await update($, updateAction, () => ({ state: 'running', message: `Updating plugin zordon@zordon…` }))
     try {
       const plugRun = await $.process.run(['claude', 'plugin', 'update', 'zordon@zordon'], { timeoutMs: 60_000 })
@@ -772,7 +813,7 @@ async function runUpdate($: EngineInterface, verCache: VersionCache): Promise<vo
 
         return
       }
-      verCache.pluginVersion = upd.latest
+      verCache.pluginVersion = pluginLatest
     } catch {
       await refreshUpdate($, verCache)
       const msg = 'Run /plugin update zordon@zordon to finish plugin update'
@@ -784,9 +825,9 @@ async function runUpdate($: EngineInterface, verCache: VersionCache): Promise<vo
   }
 
   await refreshUpdate($, verCache)
-  const doneMsg = upd.isPluginOutdated
-    ? `Updated to v${upd.latest} — restart session to reload plugin`
-    : `Updated CLI to v${upd.latest}`
+  const doneMsg = pluginLatest
+    ? `Updated plugin to ${pluginLatest} — restart session to reload plugin`
+    : `Updated CLI to v${binaryLatest}`
   await update($, updateAction, () => ({ state: 'done', message: doneMsg }))
   $.ui.toast(`zordon: ${doneMsg}`)
 }
@@ -1045,13 +1086,13 @@ async function stackView($: EngineInterface, e: RenderEvent, s: ZordonSnapshot, 
       <Box flexDirection="column" paddingX={1}>
         {shownUpdate.isBinaryOutdated ? (
           <Text wrap="wrap">
-            <Text dimColor>cli v{shownUpdate.binaryVersion} → v{shownUpdate.latest}: </Text>
+            <Text dimColor>cli v{shownUpdate.binaryVersion} → v{shownUpdate.binaryLatest}: </Text>
             {shownUpdate.binaryUpgradeCmd}
           </Text>
         ) : null}
         {shownUpdate.isPluginOutdated ? (
           <Text wrap="wrap">
-            <Text dimColor>plugin {shownUpdate.pluginVersion} → {shownUpdate.latest}: </Text>
+            <Text dimColor>plugin {shownUpdate.pluginVersion} → {shownUpdate.pluginLatest}: </Text>
             {shownUpdate.pluginUpgradeCmd}
           </Text>
         ) : null}
@@ -1223,6 +1264,28 @@ async function stackView($: EngineInterface, e: RenderEvent, s: ZordonSnapshot, 
   )
 }
 
+type RefreshGuard = { isRefreshing: boolean }
+
+// Top level, not a closure in register: the hooks validator follows $ only into
+// functions declared at the top of the file.
+async function guardedRefresh(
+  $: EngineInterface,
+  guard: RefreshGuard,
+  sizes: SizeCache,
+  prs: PrCache,
+  verCache: VersionCache,
+): Promise<void> {
+  if (guard.isRefreshing) return
+  guard.isRefreshing = true
+  try {
+    await refresh($, sizes, prs, verCache)
+  } catch (err) {
+    await update($, snapshot, () => ({ kind: 'error', message: String(err), workspace: null }))
+  } finally {
+    guard.isRefreshing = false
+  }
+}
+
 export const register: Register = on => {
   const sizes: SizeCache = new Map()
   const prs: PrCache = new Map()
@@ -1233,8 +1296,12 @@ export const register: Register = on => {
     pluginVersion: PLUGIN_VERSION,
     binaryCheckedAt: null,
     latestRelease: null,
-    releaseCheckedAt: null,
+    latestPlugin: null,
+    remoteCheckedAt: null,
   }
+  // Shared across sessions so a repeated session.start, or /zordon:dashboard
+  // while a tick runs, never overlaps two refreshes.
+  const guard: RefreshGuard = { isRefreshing: false }
 
   registerDiff(on)
 
@@ -1259,7 +1326,16 @@ export const register: Register = on => {
     }
     await update($, calls, list => [call, ...list].slice(0, MAX_CALLS))
 
-    const ran = await next(e)
+    let ran: Awaited<ReturnType<typeof next>>
+    try {
+      ran = await next(e)
+    } catch (err) {
+      const durationMs = (await $.clock.now()) - startedAt
+      await update($, calls, list =>
+        list.map(c => (c.id === call.id ? { ...c, durationMs, isError: true, output: String(err).slice(0, MAX_OUTPUT) } : c)),
+      )
+      throw err
+    }
     const durationMs = (await $.clock.now()) - startedAt
     const output = callOutput(ran)
     const isError = ('deny' in ran && ran.deny !== undefined) || ('isError' in ran && ran.isError === true)
@@ -1274,19 +1350,14 @@ export const register: Register = on => {
     const started = await next(e)
     sessionCwd = e.cwd
 
-    let isPolling = false
-    const tick = async () => {
-      if (isPolling) return
-      isPolling = true
-      try {
-        await refresh($, sizes, prs, verCache)
-      } finally {
-        isPolling = false
-      }
-    }
-    void tick().then(async () => {
-      if (workspaceOf(await current($)) !== null) await openPane($, false)
-    })
+    const tick = () => guardedRefresh($, guard, sizes, prs, verCache)
+    void tick()
+      .then(async () => {
+        if (workspaceOf(await current($)) !== null) await openPane($, false)
+      })
+      .catch(() => {
+        // the pane opens on the next explicit /zordon:dashboard instead
+      })
     $.clock.every(POLL_MS, tick)
 
     return started
@@ -1303,7 +1374,7 @@ export const register: Register = on => {
       return { text: 'zordon dashboard hidden' }
     }
 
-    await refresh($, sizes, prs, verCache)
+    await guardedRefresh($, guard, sizes, prs, verCache)
     const s = await current($)
     const opened = await openPane($, true)
     const where = opened.isPlaced ? 'shown' : `waits: ${opened.reason}`

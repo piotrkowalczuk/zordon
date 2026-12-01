@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -16,6 +17,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import server
@@ -211,7 +213,7 @@ class TestSidecarAndHooks(unittest.TestCase):
                     },
                 }
                 pre_out, _ = server.handle_hook("pre-tool", json.dumps(pre_payload), state_path)
-                self.assertEqual(json.loads(pre_out), {"decision": "allow"})
+                self.assertEqual(json.loads(pre_out), {})
 
                 post_payload = dict(pre_payload, output="workspace=feature state=running")
                 post_out, _ = server.handle_hook("post-tool", json.dumps(post_payload), state_path)
@@ -247,6 +249,18 @@ class TestSidecarAndHooks(unittest.TestCase):
                     )
                     with urlopen(dismiss_req) as r:
                         self.assertEqual(json.loads(r.read().decode()), {"ok": True, "dismissedUpdate": "99.0.0"})
+                    cross_req = Request(
+                        f"http://127.0.0.1:{port}/api/dismiss-update",
+                        data=json.dumps({"version": "1.0.0"}).encode("utf-8"),
+                        headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+                        method="POST",
+                    )
+                    with self.assertRaises(HTTPError) as cross_err:
+                        urlopen(cross_req)
+                    self.assertEqual(cross_err.exception.code, 403)
+                    self.assertEqual(server.load_state(state_path)["dismissedUpdate"], "99.0.0")
+                    with urlopen(f"http://127.0.0.1:{port}/api/diff?dir={tmp_path}") as r:
+                        self.assertEqual(json.loads(r.read().decode())["app"], "api")
 
                     # 4. Verify POST /api/update against a loopback release server (bad checksum rejected, valid tarball installed)
                     plat = server.detect_platform()
@@ -341,6 +355,54 @@ class TestSidecarAndHooks(unittest.TestCase):
                 else:
                     os.environ["ZORDON_UPDATE_CHECK"] = old_upd
 
+    def test_resolve_target_cwd_known_workspaces_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state.json"
+            ws_a, ws_b, stranger = tmp_path / "a", tmp_path / "b", tmp_path / "stranger"
+            for d in (ws_a, ws_b, stranger):
+                d.mkdir()
+            server.save_state({"cwd": str(ws_a), "workspaces": [str(ws_a), str(ws_b)], "calls": []}, state_path)
+
+            self.assertEqual(server.resolve_target_cwd(str(ws_b), state_path)[0], str(ws_b))
+            self.assertEqual(server.resolve_target_cwd(str(stranger), state_path)[0], str(ws_a))
+
+    def test_session_start_keeps_state_written_meanwhile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state.json"
+            server.save_state({"cwd": "", "workspaces": [], "calls": [], "dismissedUpdate": ""}, state_path)
+            # `zordon status` is slow; a concurrent hook records a call and the pane dismisses an update meanwhile.
+            fake_zordon = tmp_path / "fake-zordon"
+            fake_zordon.write_text(
+                "#!/bin/sh\n"
+                f"{sys.executable} - <<'PY'\n"
+                "import json\n"
+                f"p = {str(state_path)!r}\n"
+                "s = json.load(open(p))\n"
+                's["calls"] = [{"id": "x", "command": "status"}]\n'
+                's["dismissedUpdate"] = "9.9.9"\n'
+                "json.dump(s, open(p, 'w'))\n"
+                "PY\n"
+                'echo \'{"state":"no-alphasfile"}\'\n',
+                encoding="utf-8",
+            )
+            fake_zordon.chmod(0o755)
+            old_bin = os.environ.get("ZORDON_BIN")
+            os.environ["ZORDON_BIN"] = str(fake_zordon)
+            try:
+                server.handle_hook("session-start", json.dumps({"conversationId": "c", "workspacePaths": [tmp]}), state_path)
+            finally:
+                if old_bin is None:
+                    os.environ.pop("ZORDON_BIN", None)
+                else:
+                    os.environ["ZORDON_BIN"] = old_bin
+
+            st = server.load_state(state_path)
+            self.assertEqual(st["cwd"], tmp)
+            self.assertEqual(st["calls"], [{"id": "x", "command": "status"}])
+            self.assertEqual(st["dismissedUpdate"], "9.9.9")
+
     def test_semver_and_compute_update(self) -> None:
         self.assertEqual(
             server.parse_zordon_version("zordon v0.29.0 (9b4437bd1c2e, 2026-07-23T20:00:00Z, go1.26.5)\n"),
@@ -377,33 +439,54 @@ class TestSidecarAndHooks(unittest.TestCase):
         )
         self.assertIsNone(server.parse_latest_release(json.dumps({"tag_name": "v0.30.0-rc.1", "prerelease": True})))
 
-        self.assertIsNone(server.compute_update("0.30.0", "0.30.0", rel))
+        self.assertEqual(server.parse_plugin_manifest(json.dumps({"name": "zordon", "version": "0.31.1"})), "0.31.1")
+        self.assertIsNone(server.parse_plugin_manifest(json.dumps({"version": "0.32.0-rc.1"})))
+        self.assertIsNone(server.parse_plugin_manifest("404: Not Found"))
 
-        both = server.compute_update("0.29.0", "0.29.0", rel, "/opt/homebrew/bin/zordon")
+        self.assertIsNone(server.compute_update("0.30.0", "0.30.0", rel, "0.30.0"))
+
+        both = server.compute_update("0.29.0", "0.29.0", rel, "0.30.0", "/opt/homebrew/bin/zordon")
         assert both is not None
         self.assertTrue(both["isBinaryOutdated"])
         self.assertTrue(both["isPluginOutdated"])
+        self.assertEqual(both["binaryLatest"], "0.30.0")
+        self.assertEqual(both["pluginLatest"], "0.30.0")
         self.assertEqual(both["binaryMethod"], "brew")
         self.assertEqual(both["binaryUpgradeCmd"], "brew upgrade piotrkowalczuk/tap/zordon")
         self.assertIn("agy plugin install", server.format_update_markdown(both))
 
-        cli_only = server.compute_update("0.29.0", "0.30.0", rel, "/Users/dev/go/bin/zordon")
+        cli_only = server.compute_update("0.29.0", "0.30.0", rel, "0.30.0", "/Users/dev/go/bin/zordon")
         assert cli_only is not None
         self.assertTrue(cli_only["isBinaryOutdated"])
         self.assertFalse(cli_only["isPluginOutdated"])
+        self.assertIsNone(cli_only["pluginLatest"])
         self.assertEqual(cli_only["binaryMethod"], "download")
         self.assertEqual(cli_only["binaryTargetDir"], "/Users/dev/go/bin")
         self.assertEqual(cli_only["binaryUpgradeCmd"], "download release → /Users/dev/go/bin")
         self.assertIn("sidecar://zordon/dashboard/", server.format_update_markdown(cli_only))
 
-        offline_skew = server.compute_update("0.30.0", "0.29.0", None)
-        assert offline_skew is not None
-        self.assertFalse(offline_skew["isBinaryOutdated"])
-        self.assertTrue(offline_skew["isPluginOutdated"])
-        self.assertEqual(offline_skew["latest"], "0.30.0")
+        # A release that did not bump the plugin leaves the installed plugin current.
+        rel_31 = {"version": "0.31.0", "url": "https://github.com/piotrkowalczuk/zordon/releases/tag/v0.31.0"}
+        self.assertIsNone(server.compute_update("0.31.0", "0.29.2", rel_31, "0.29.2"))
+        self.assertIsNone(server.compute_update("0.31.0", "0.29.2", None, None))
 
-        self.assertIsNone(server.compute_update("(devel)", "0.30.0", rel))
-        devel_plugin_old = server.compute_update("(devel)", "0.29.0", rel)
+        plugin_only = server.compute_update("0.30.0", "0.29.0", rel, "0.30.1")
+        assert plugin_only is not None
+        self.assertFalse(plugin_only["isBinaryOutdated"])
+        self.assertTrue(plugin_only["isPluginOutdated"])
+        self.assertEqual(plugin_only["latest"], "0.30.1")
+        self.assertIsNone(plugin_only["binaryLatest"])
+        self.assertEqual(
+            server.format_update_text(plugin_only),
+            "↑ zordon plugin 0.30.1 available (installed 0.29.0) — agy plugin install <path-to-zordon>",
+        )
+
+        plugin_no_release = server.compute_update("0.30.0", "0.29.0", None, "0.30.0")
+        assert plugin_no_release is not None
+        self.assertEqual(plugin_no_release["releaseUrl"], "https://github.com/piotrkowalczuk/zordon/releases")
+
+        self.assertIsNone(server.compute_update("(devel)", "0.30.0", rel, "0.30.0"))
+        devel_plugin_old = server.compute_update("(devel)", "0.29.0", rel, "0.30.0")
         assert devel_plugin_old is not None
         self.assertFalse(devel_plugin_old["isBinaryOutdated"])
         self.assertTrue(devel_plugin_old["isPluginOutdated"])
@@ -496,6 +579,7 @@ class TestSidecarAndHooks(unittest.TestCase):
                             "checkedAt": time.time(),
                             "latestVersion": "99.0.0",
                             "releaseUrl": "https://github.com/piotrkowalczuk/zordon/releases/tag/v99.0.0",
+                            "latestPluginVersion": "99.0.0",
                         },
                         "dismissedUpdate": "",
                     }
@@ -530,7 +614,7 @@ class TestSidecarAndHooks(unittest.TestCase):
                     json.dumps({"session_id": "s1", "cwd": str(ws_dir)}),
                     state_path,
                 )
-                self.assertIn("↑ zordon v99.0.0 available", out_claude)
+                self.assertIn("↑ zordon updates (cli v0.28.0 → v99.0.0, plugin ", out_claude)
 
                 # 3. Dismissing 99.0.0 silences SessionStart for 99.0.0
                 st = server.load_state(state_path)
@@ -658,7 +742,24 @@ class TestSidecarAndHooks(unittest.TestCase):
                 env=env,
                 check=True,
             )
-            self.assertEqual(json.loads(res.stdout), {"decision": "allow"})
+            self.assertEqual(json.loads(res.stdout), {})
+            self.assertEqual(server.load_state(state_path)["calls"][0]["command"], "status")
+
+            # A python3 that crashes falls back to neutral output, never to an approval.
+            fake_bin = Path(tmp) / "fake-bin"
+            fake_bin.mkdir()
+            fake_py = fake_bin / "python3"
+            fake_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            res_crash = subprocess.run(
+                [str(hook_sh), "pre-tool"],
+                input=json.dumps({"conversationId": "c3", "toolCall": {"name": "call_mcp_tool", "args": {}}}),
+                text=True,
+                capture_output=True,
+                env=dict(env, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}"),
+                check=True,
+            )
+            self.assertEqual(json.loads(res_crash.stdout), {})
 
             preflight_sh = repo_root / "examples" / "mcp_http" / "sandbox" / ".claude" / "hooks" / "zordon-preflight.sh"
             preflight_env = dict(env, ZORDON_MCP_URL="http://127.0.0.1:1/mcp")
