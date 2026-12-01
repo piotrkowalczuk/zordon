@@ -1264,6 +1264,28 @@ async function stackView($: EngineInterface, e: RenderEvent, s: ZordonSnapshot, 
   )
 }
 
+type RefreshGuard = { isRefreshing: boolean }
+
+// Top level, not a closure in register: the hooks validator follows $ only into
+// functions declared at the top of the file.
+async function guardedRefresh(
+  $: EngineInterface,
+  guard: RefreshGuard,
+  sizes: SizeCache,
+  prs: PrCache,
+  verCache: VersionCache,
+): Promise<void> {
+  if (guard.isRefreshing) return
+  guard.isRefreshing = true
+  try {
+    await refresh($, sizes, prs, verCache)
+  } catch (err) {
+    await update($, snapshot, () => ({ kind: 'error', message: String(err), workspace: null }))
+  } finally {
+    guard.isRefreshing = false
+  }
+}
+
 export const register: Register = on => {
   const sizes: SizeCache = new Map()
   const prs: PrCache = new Map()
@@ -1279,18 +1301,7 @@ export const register: Register = on => {
   }
   // Shared across sessions so a repeated session.start, or /zordon:dashboard
   // while a tick runs, never overlaps two refreshes.
-  let isRefreshing = false
-  const guardedRefresh = async ($: EngineInterface): Promise<void> => {
-    if (isRefreshing) return
-    isRefreshing = true
-    try {
-      await refresh($, sizes, prs, verCache)
-    } catch (err) {
-      await update($, snapshot, () => ({ kind: 'error', message: String(err), workspace: null }))
-    } finally {
-      isRefreshing = false
-    }
-  }
+  const guard: RefreshGuard = { isRefreshing: false }
 
   registerDiff(on)
 
@@ -1339,7 +1350,7 @@ export const register: Register = on => {
     const started = await next(e)
     sessionCwd = e.cwd
 
-    const tick = () => guardedRefresh($)
+    const tick = () => guardedRefresh($, guard, sizes, prs, verCache)
     void tick()
       .then(async () => {
         if (workspaceOf(await current($)) !== null) await openPane($, false)
@@ -1363,7 +1374,7 @@ export const register: Register = on => {
       return { text: 'zordon dashboard hidden' }
     }
 
-    await guardedRefresh($)
+    await guardedRefresh($, guard, sizes, prs, verCache)
     const s = await current($)
     const opened = await openPane($, true)
     const where = opened.isPlaced ? 'shown' : `waits: ${opened.reason}`
