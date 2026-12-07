@@ -258,11 +258,15 @@ func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, inv *invocat
 		return "", err
 	}
 	root := inv.ProjectRoot()
-	abs, ok := zfs.Resolve(root, rel)
-	if !ok {
-		return "", fmt.Errorf("%s.source %q: must be a relative path inside the project root %s", op, rel, root)
+	tplPath, err := zfs.NewPathBuilder(root, zfs.ConfinedRelative()).Build(rel)
+	if err != nil {
+		if errors.Is(err, zfs.ErrAbsolutePath) || errors.Is(err, zfs.ErrPathEscape) || errors.Is(err, zfs.ErrEmptyPath) {
+			return "", fmt.Errorf("%s.source %q: must be a relative path inside the project root %s", op, rel, root)
+		}
+		return "", fmt.Errorf("%s.source %q: %w", op, rel, err)
 	}
-	b, err := zfs.Read(abs)
+	abs := tplPath.Real()
+	b, err := tplPath.Read()
 	if err != nil {
 		return "", fmt.Errorf("%s.source %q: %w", op, rel, err)
 	}

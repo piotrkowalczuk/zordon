@@ -481,6 +481,38 @@ func TestWorkspaceSpec_BranchFor_invalidName(t *testing.T) {
 	}
 }
 
+func TestRenderWorkspace_sourceSymlinkEscapeRefused(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	writeFile(t, secret, "top-secret\n")
+	if err := zfs.Symlink(secret, filepath.Join(root, "leak.tpl")); err != nil {
+		t.Fatal(err)
+	}
+	af := filepath.Join(root, "Alphasfile")
+	writeFile(t, af, `
+workspace {
+  file "leak" {
+    path = "LEAK.md"
+    create { source = "leak.tpl" }
+  }
+}
+`)
+	_, err := RenderWorkspace(af, &invocation.InvocationState{
+		Dir:       filepath.Join(root, "workspaces", "feature"),
+		Workspace: "feature",
+		StateDir:  filepath.Join(root, "workspaces", "feature"),
+		FsHash:    "abcd1234ef567890",
+		TmpDir:    "/tmp/zordon-abcd1234ef567890",
+	})
+	if err == nil {
+		t.Fatal("RenderWorkspace accepted symlink source outside project root")
+	}
+	if !strings.Contains(err.Error(), "inside the project root") {
+		t.Errorf("error = %v, want it to say it must stay inside the project root", err)
+	}
+}
+
 func mustRenderWorkspace(t *testing.T, src string, extra map[string]string) *WorkspaceSpec {
 	t.Helper()
 	spec, err := renderWorkspace(t, src, extra)

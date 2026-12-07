@@ -27,6 +27,8 @@ var ErrNoAlphasfile = errors.New("no " + AlphasfileName)
 
 const MainWorkspace = "main"
 
+const WorkspacesDirName = "workspaces"
+
 // WorkspaceMarker is the empty file `zordon workspace create` drops into a
 // workspace dir as an explicit, durable "this is a workspace" signal (also
 // read by agents via SKILL.md). The <root>/workspaces/<name>/ path stays
@@ -38,59 +40,6 @@ const WorkspaceMarker = ".workspace"
 // by it — locating where state lives is this package's job, even though the
 // manifest's *content* identity (ConfigHash) stays a caller concern.
 const AlphasfileName = "Alphasfile"
-
-// WorkspaceName is the identifier of a workspace — "main" for the
-// implicit project-root workspace, or a user-chosen label for a side
-// checkout under <root>/workspaces/<name>. Implements
-// flag.Value so cmd/alpha and cmd/zordon register it directly as a
-// flag (auto-mapped to ZORDON_WORKSPACE).
-//
-// Validation: empty value normalizes to MainWorkspace (so callers can
-// always use the value as a non-empty path component); otherwise
-// allows letters, digits, '-', '_'. Anything else is rejected because
-// the name flows into git branch refs and filesystem paths where '/'
-// or shell metacharacters would surprise users.
-type WorkspaceName string
-
-func (w *WorkspaceName) String() string {
-	if w == nil {
-		return MainWorkspace
-	}
-	if *w == "" {
-		return MainWorkspace
-	}
-	return string(*w)
-}
-
-func (w *WorkspaceName) Set(s string) error {
-	if s == "" {
-		*w = MainWorkspace
-		return nil
-	}
-	for _, r := range s {
-		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') || r == '-' || r == '_'
-		if !ok {
-			return fmt.Errorf("invocation: workspace name %q: only [A-Za-z0-9_-] allowed", s)
-		}
-	}
-	*w = WorkspaceName(s)
-	return nil
-}
-
-// Name returns the workspace label as a plain string (== MainWorkspace
-// for the zero value), suitable for path joining and branch refs.
-func (w WorkspaceName) Name() string {
-	if w == "" {
-		return MainWorkspace
-	}
-	return string(w)
-}
-
-// IsMain reports whether this is the implicit project-root workspace.
-func (w WorkspaceName) IsMain() bool {
-	return w == "" || w == MainWorkspace
-}
 
 // InvocationState is the filesystem-location identity of a run: pure directory
 // facts. FsHash depends only on Dir, so two runs from the same directory get
@@ -160,6 +109,22 @@ func (i *InvocationState) ProjectRoot() string {
 	return filepath.Dir(filepath.Dir(i.StateDir))
 }
 
+// Project returns the Project this invocation belongs to.
+func (i *InvocationState) Project() Project {
+	if i == nil {
+		panic("invocation: nil InvocationState")
+	}
+	return NewProject(i.ProjectRoot())
+}
+
+// WorkspaceName returns the validated WorkspaceName for this invocation.
+func (i *InvocationState) WorkspaceName() (WorkspaceName, error) {
+	if i == nil || i.Workspace == "" || i.Workspace == MainWorkspace {
+		return MainWorkspaceName(), nil
+	}
+	return ParseWorkspaceName(i.Workspace)
+}
+
 // SocketPath is the alpha control socket for this invocation (kept under
 // $TMPDIR to stay within the unix-socket path length limit).
 func (i *InvocationState) SocketPath() string {
@@ -181,7 +146,7 @@ func (i *InvocationState) AlphaLogPath() string { return filepath.Join(i.StateDi
 // lives deeper (e.g. one a checked-out service repo carries).
 func workspaceBoundary(cwd string) (wsDir, workspace string, ok bool) {
 	for d := filepath.Clean(cwd); ; {
-		if filepath.Base(filepath.Dir(d)) == "workspaces" || zfs.Exists(filepath.Join(d, WorkspaceMarker)) {
+		if filepath.Base(filepath.Dir(d)) == WorkspacesDirName || zfs.Exists(filepath.Join(d, WorkspaceMarker)) {
 			return d, filepath.Base(d), true
 		}
 		parent := filepath.Dir(d)
@@ -284,7 +249,7 @@ func ConfigHash(afBytes, parentCtx []byte) string {
 }
 
 func build(dir, root, ws string) *InvocationState {
-	stateDir := filepath.Join(root, "workspaces", ws)
+	stateDir := filepath.Join(root, WorkspacesDirName, ws)
 	fsh := shortSum([]byte(dir))
 	tmp := filepath.Join(zfs.SystemTempDir(), "zordon-"+fsh)
 	return &InvocationState{

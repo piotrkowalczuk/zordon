@@ -306,15 +306,11 @@ func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (res
 // symlinks really lead, so a link committed to a fetched repository cannot
 // reach the machine.
 func confined(root, p string) bool {
-	if !zfs.Within(root, p) {
+	if root == "" {
 		return false
 	}
-	realRoot, err := zfs.EvalExisting(root)
-	if err != nil {
-		return false
-	}
-	realP, err := zfs.EvalExisting(p)
-	return err == nil && zfs.Within(realRoot, realP)
+	_, err := zfs.NewPathBuilder(root, zfs.Confine()).Build(p)
+	return err == nil
 }
 
 // search finds id in the zordon.work search directories: a directory whose

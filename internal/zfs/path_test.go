@@ -1,0 +1,259 @@
+package zfs
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPathBuilder_Build_unconfinedHomeAndRelative(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	base := filepath.Join(t.TempDir(), "project")
+	b := NewPathBuilder(base, UserPath())
+
+	cases := map[string]struct {
+		raw  string
+		want string
+	}{
+		"tilde root":     {raw: "~", want: filepath.Clean(home)},
+		"tilde subdir":   {raw: "  ~/repos/api  ", want: filepath.Join(home, "repos", "api")},
+		"sibling climb":  {raw: "../shared-lib", want: filepath.Join(filepath.Dir(base), "shared-lib")},
+		"relative child": {raw: "src/api", want: filepath.Join(base, "src", "api")},
+		"absolute path":  {raw: "/tmp/custom", want: filepath.FromSlash("/tmp/custom")},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, err := b.Build(c.raw)
+			if err != nil {
+				t.Fatalf("Build(%q): %v", c.raw, err)
+			}
+			if got.String() != c.want {
+				t.Errorf("Build(%q) = %q, want %q", c.raw, got.String(), c.want)
+			}
+		})
+	}
+}
+
+func TestPathBuilder_Build_confinedWorkspaceRules(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	realBase, err := EvalExisting(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "src", "app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(base, "docs"), filepath.Join(base, "docs-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(outside, filepath.Join(base, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(base, filepath.Join(base, "self")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(base, "src", "app"), filepath.Join(base, "into-src")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(
+		base,
+		ConfinedRelative(),
+		DenySubtree(filepath.Join(base, "src"), "service checkouts"),
+		DenySubtree(filepath.Dir(base), "enclosing monorepo must be skipped"),
+		DenyFile(filepath.Join(base, ".workspace"), "workspace marker"),
+	)
+
+	cases := map[string]struct {
+		raw      string
+		wantReal string
+		wantErr  error
+	}{
+		"plain file":       {raw: "CLAUDE.md", wantReal: filepath.Join(realBase, "CLAUDE.md")},
+		"interior climb":   {raw: "a/../CLAUDE.md", wantReal: filepath.Join(realBase, "CLAUDE.md")},
+		"in-dir symlink":   {raw: "docs-link/README.md", wantReal: filepath.Join(realBase, "docs", "README.md")},
+		"empty":            {raw: "", wantErr: ErrEmptyPath},
+		"absolute":         {raw: filepath.Join(base, "CLAUDE.md"), wantErr: ErrAbsolutePath},
+		"dot":              {raw: ".", wantErr: ErrPathEscape},
+		"climb to base":    {raw: "a/..", wantErr: ErrPathEscape},
+		"parent dir":       {raw: "..", wantErr: ErrPathEscape},
+		"relative escape":  {raw: "../outside", wantErr: ErrPathEscape},
+		"symlink escape":   {raw: "escape/secret.txt", wantErr: ErrPathEscape},
+		"symlink to base":  {raw: "self", wantErr: ErrPathEscape},
+		"denied subtree":   {raw: "src/app/LEAKED.md", wantErr: ErrDeniedPath},
+		"symlink into src": {raw: "into-src/LEAKED.md", wantErr: ErrDeniedPath},
+		"denied file":      {raw: ".workspace", wantErr: ErrDeniedPath},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, err := b.Build(c.raw)
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("Build(%q) = (%v, %v), want %v", c.raw, got, err, c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Build(%q): %v", c.raw, err)
+			}
+			if got.Real() != c.wantReal {
+				t.Errorf("Build(%q).Real() = %q, want %q", c.raw, got.Real(), c.wantReal)
+			}
+		})
+	}
+}
+
+func TestPathBuilder_Build_singleSegmentAndDenyNames(t *testing.T) {
+	base := t.TempDir()
+	b := NewPathBuilder(base, ConfinedChild(), DenyNames("main"))
+
+	cases := map[string]struct {
+		raw     string
+		wantErr error
+	}{
+		"valid":          {raw: "feature"},
+		"empty":          {raw: "", wantErr: ErrEmptyPath},
+		"main denied":    {raw: "main", wantErr: ErrDeniedPath},
+		"dot":            {raw: ".", wantErr: ErrPathEscape},
+		"dotdot":         {raw: "..", wantErr: ErrPathEscape},
+		"nested slash":   {raw: "a/b", wantErr: ErrPathEscape},
+		"interior climb": {raw: "a/../b", wantErr: ErrPathEscape},
+		"absolute":       {raw: "/etc", wantErr: ErrPathEscape},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, err := b.Build(c.raw)
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("Build(%q) = (%v, %v), want %v", c.raw, got, err, c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Build(%q): %v", c.raw, err)
+			}
+			if want := filepath.Join(base, c.raw); got.String() != want {
+				t.Errorf("Build(%q) = %q, want %q", c.raw, got.String(), want)
+			}
+		})
+	}
+}
+
+func TestPathBuilder_Build_customStrategyAndWith(t *testing.T) {
+	base := t.TempDir()
+	lower := PathStrategyFunc(func(d *PathDraft) error {
+		d.SetRaw(strings.ToLower(d.Raw))
+		return nil
+	})
+	b := NewPathBuilder(base, TrimSpace()).With(lower, RequireNonEmpty(), Confine())
+
+	got, err := b.Build("  README.MD  ")
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if want := filepath.Join(base, "readme.md"); got.String() != want {
+		t.Errorf("Build = %q, want %q", got.String(), want)
+	}
+}
+
+func TestPath_WriteAtomic_andRemoveTree_symlinks(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+
+	realFile := filepath.Join(base, "real.txt")
+	if err := AtomicWrite(realFile, []byte("old\n")); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(base, "link.txt")
+	if err := Symlink(realFile, fileLink); err != nil {
+		t.Fatal(err)
+	}
+
+	realDir := filepath.Join(base, "keepdir")
+	if err := EnsureDir(realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicWrite(filepath.Join(realDir, "inside.txt"), []byte("keep\n")); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(base, "aliasdir")
+	if err := Symlink(realDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(outside, filepath.Join(base, "evil")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(base, ConfinedRelative())
+
+	// WriteAtomic writes through an in-base symlink without replacing it.
+	p, err := b.Build("link.txt")
+	if err != nil {
+		t.Fatalf("Build(link.txt): %v", err)
+	}
+	if err := p.WriteAtomic([]byte("new\n")); err != nil {
+		t.Fatalf("WriteAtomic: %v", err)
+	}
+	if fi, err := os.Lstat(fileLink); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("WriteAtomic replaced the in-base symlink (err=%v)", err)
+	}
+	if got, err := p.Read(); err != nil || string(got) != "new\n" {
+		t.Fatalf("Read() = (%q, %v), want %q", got, err, "new\n")
+	}
+
+	// RemoveTree on an in-base symlink unlinks the symlink without deleting its target.
+	aliasPath, err := b.Build("aliasdir")
+	if err != nil {
+		t.Fatalf("Build(aliasdir): %v", err)
+	}
+	if err := aliasPath.RemoveTree(); err != nil {
+		t.Fatalf("RemoveTree(aliasdir): %v", err)
+	}
+	if !Exists(filepath.Join(realDir, "inside.txt")) {
+		t.Fatal("RemoveTree on in-base symlink deleted target dir")
+	}
+
+	// Escaping symlink is rejected at Build time.
+	if _, err := b.Build("evil"); !errors.Is(err, ErrPathEscape) {
+		t.Errorf("Build(evil) = %v, want ErrPathEscape", err)
+	}
+}
+
+func TestPathBuilder_Confine_panicsWithoutBase(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("Confine() without base did not panic")
+		}
+	}()
+	_, _ = NewPathBuilder("", Confine()).Build("foo")
+}
+
+func TestPath_zeroPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("(Path{}).String() did not panic")
+		}
+	}()
+	_ = (Path{}).String()
+}
+
+func TestPathStrategies_Apply_panicsOnNilStrategy(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("PathStrategies with nil did not panic")
+		}
+	}()
+	_, _ = NewPathBuilder(t.TempDir(), PathStrategies{TrimSpace(), nil}).Build("foo")
+}

@@ -1,0 +1,339 @@
+package invocation
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/piotrkowalczuk/zordon/internal/zfs"
+)
+
+func TestParseWorkspaceName(t *testing.T) {
+	cases := map[string]struct {
+		raw      string
+		wantName string
+		wantMain bool
+		wantErr  string
+	}{
+		"valid simple":   {raw: "feature", wantName: "feature"},
+		"valid symbols":  {raw: "feat_1-A", wantName: "feat_1-A"},
+		"main":           {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
+		"empty":          {raw: "", wantErr: "cannot be empty"},
+		"parent dir":     {raw: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"current dir":    {raw: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"relative climb": {raw: "../escape", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"nested slash":   {raw: "a/b", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"dot in name":    {raw: "feat.1", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"space in name":  {raw: "my ws", wantErr: "only [A-Za-z0-9_-] allowed"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, err := ParseWorkspaceName(c.raw)
+			if c.wantErr != "" {
+				if err == nil {
+					t.Fatalf("ParseWorkspaceName(%q) = %q, want error containing %q", c.raw, got.Name(), c.wantErr)
+				}
+				if !strings.Contains(err.Error(), c.wantErr) {
+					t.Errorf("ParseWorkspaceName(%q) error = %q, want substring %q", c.raw, err.Error(), c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseWorkspaceName(%q): %v", c.raw, err)
+			}
+			if got.Name() != c.wantName {
+				t.Errorf("Name() = %q, want %q", got.Name(), c.wantName)
+			}
+			if got.IsMain() != c.wantMain {
+				t.Errorf("IsMain() = %v, want %v", got.IsMain(), c.wantMain)
+			}
+			if !got.IsSet() {
+				t.Errorf("IsSet() = false, want true")
+			}
+		})
+	}
+}
+
+func TestWorkspaceName_Set(t *testing.T) {
+	cases := map[string]struct {
+		raw      string
+		wantName string
+		wantMain bool
+		wantErr  bool
+	}{
+		"empty normalizes to main": {raw: "", wantName: MainWorkspace, wantMain: true},
+		"main":                     {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
+		"named":                    {raw: "feat-1_a", wantName: "feat-1_a"},
+		"traversal":                {raw: "..", wantErr: true},
+		"slash":                    {raw: "a/b", wantErr: true},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			var ws WorkspaceName
+			err := ws.Set(c.raw)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("Set(%q) succeeded, want error", c.raw)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Set(%q): %v", c.raw, err)
+			}
+			if ws.Name() != c.wantName || ws.String() != c.wantName {
+				t.Errorf("Name/String = (%q, %q), want %q", ws.Name(), ws.String(), c.wantName)
+			}
+			if ws.IsMain() != c.wantMain {
+				t.Errorf("IsMain() = %v, want %v", ws.IsMain(), c.wantMain)
+			}
+			if !ws.IsSet() {
+				t.Errorf("IsSet() = false after Set(%q)", c.raw)
+			}
+		})
+	}
+}
+
+func TestWorkspaceName_zeroValue(t *testing.T) {
+	var ws WorkspaceName
+	if ws.Name() != MainWorkspace || ws.String() != MainWorkspace {
+		t.Errorf("zero WorkspaceName Name/String = (%q, %q), want %q", ws.Name(), ws.String(), MainWorkspace)
+	}
+	if !ws.IsMain() {
+		t.Error("zero WorkspaceName.IsMain() = false, want true")
+	}
+	if ws.IsSet() {
+		t.Error("zero WorkspaceName.IsSet() = true, want false")
+	}
+}
+
+func TestProject_Workspace_paths(t *testing.T) {
+	root := t.TempDir()
+	proj := NewProject(root)
+
+	mainWS := proj.Workspace(WorkspaceName{})
+	if got := mainWS.Dir(); got != root {
+		t.Errorf("main Dir() = %q, want %q", got, root)
+	}
+	if got, want := mainWS.StateDir(), filepath.Join(root, WorkspacesDirName, MainWorkspace); got != want {
+		t.Errorf("main StateDir() = %q, want %q", got, want)
+	}
+
+	feat := mustParseWorkspaceName(t, "feature")
+	featWS := proj.Workspace(feat)
+	wantDir := filepath.Join(root, WorkspacesDirName, "feature")
+	if got := featWS.Dir(); got != wantDir {
+		t.Errorf("feature Dir() = %q, want %q", got, wantDir)
+	}
+	if got := featWS.StateDir(); got != wantDir {
+		t.Errorf("feature StateDir() = %q, want %q", got, wantDir)
+	}
+}
+
+func TestWorkspace_Create_andRemove(t *testing.T) {
+	root := t.TempDir()
+	writeAlphasfile(t, root)
+	proj := NewProject(root)
+
+	ws := proj.Workspace(mustParseWorkspaceName(t, "feature"))
+	if ws.Exists() {
+		t.Fatal("fresh workspace already exists")
+	}
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+	if !ws.Exists() {
+		t.Fatal("workspace missing after Create()")
+	}
+	if !zfs.Exists(filepath.Join(ws.Dir(), WorkspaceMarker)) {
+		t.Fatal("marker missing after Create()")
+	}
+	if err := ws.Create(); !errors.Is(err, ErrWorkspaceExists) {
+		t.Fatalf("second Create() error = %v, want ErrWorkspaceExists", err)
+	}
+	if err := ws.Remove(); err != nil {
+		t.Fatalf("Remove(): %v", err)
+	}
+	if ws.Exists() {
+		t.Fatal("workspace still exists after Remove()")
+	}
+	if err := ws.Remove(); !errors.Is(err, ErrNoWorkspace) {
+		t.Fatalf("second Remove() error = %v, want ErrNoWorkspace", err)
+	}
+}
+
+func TestWorkspace_Create_andRemove_refusesMain(t *testing.T) {
+	root := t.TempDir()
+	writeAlphasfile(t, root)
+	keep := filepath.Join(root, "keep.txt")
+	if err := zfs.AtomicWrite(keep, []byte("ok\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	proj := NewProject(root)
+	for _, ws := range []Workspace{
+		proj.Workspace(WorkspaceName{}),
+		proj.Workspace(MainWorkspaceName()),
+	} {
+		if err := ws.Create(); !errors.Is(err, ErrMainWorkspace) {
+			t.Errorf("Create() on main = %v, want ErrMainWorkspace", err)
+		}
+		if err := ws.Remove(); !errors.Is(err, ErrMainWorkspace) {
+			t.Errorf("Remove() on main = %v, want ErrMainWorkspace", err)
+		}
+		if !zfs.Exists(keep) {
+			t.Fatal("project root file was deleted")
+		}
+		if zfs.Exists(filepath.Join(root, WorkspaceMarker)) {
+			t.Fatal("workspace marker was written into project root")
+		}
+	}
+}
+
+func TestProject_ListWorkspaces(t *testing.T) {
+	root := t.TempDir()
+	proj := NewProject(root)
+
+	got, err := proj.ListWorkspaces()
+	if err != nil {
+		t.Fatalf("ListWorkspaces (missing dir): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("ListWorkspaces (missing dir) = %d, want 0", len(got))
+	}
+
+	for _, name := range []string{"zebra", "alpha"} {
+		if err := proj.Workspace(mustParseWorkspaceName(t, name)).Create(); err != nil {
+			t.Fatalf("Create(%q): %v", name, err)
+		}
+	}
+	// Main state dir and an invalid directory name must both be excluded.
+	if err := zfs.EnsureDir(filepath.Join(proj.WorkspacesDir(), MainWorkspace)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.EnsureDir(filepath.Join(proj.WorkspacesDir(), "bad.dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = proj.ListWorkspaces()
+	if err != nil {
+		t.Fatalf("ListWorkspaces: %v", err)
+	}
+	if len(got) != 2 || got[0].Name().Name() != "alpha" || got[1].Name().Name() != "zebra" {
+		t.Fatalf("ListWorkspaces = %v, want [alpha zebra]", got)
+	}
+}
+
+func TestWorkspace_Invocation(t *testing.T) {
+	root := t.TempDir()
+	proj := NewProject(root)
+
+	if _, err := proj.Workspace(MainWorkspaceName()).Invocation(); !errors.Is(err, ErrNoAlphasfile) {
+		t.Fatalf("Invocation without Alphasfile = %v, want ErrNoAlphasfile", err)
+	}
+
+	writeAlphasfile(t, root)
+	feat := proj.Workspace(mustParseWorkspaceName(t, "feature"))
+	if err := feat.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	inv, err := feat.Invocation()
+	if err != nil {
+		t.Fatalf("Invocation: %v", err)
+	}
+	if inv.Dir != feat.Dir() || inv.StateDir != feat.StateDir() || inv.Workspace != "feature" {
+		t.Errorf("Invocation = (Dir=%q StateDir=%q Workspace=%q), want (%q, %q, feature)",
+			inv.Dir, inv.StateDir, inv.Workspace, feat.Dir(), feat.StateDir())
+	}
+	if inv.Project().Root() != root {
+		t.Errorf("inv.Project().Root() = %q, want %q", inv.Project().Root(), root)
+	}
+	wsName, err := inv.WorkspaceName()
+	if err != nil || wsName.Name() != "feature" {
+		t.Errorf("inv.WorkspaceName() = (%q, %v), want (feature, nil)", wsName.Name(), err)
+	}
+}
+
+func TestNewProject_panicsOnEmptyRoot(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("NewProject(\"\") did not panic")
+		}
+	}()
+	_ = NewProject("   ")
+}
+
+func TestWorkspace_zeroPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("(Workspace{}).Remove() did not panic")
+		}
+	}()
+	_ = (Workspace{}).Remove()
+}
+
+func TestWorkspace_Create_andRemove_refusesSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.txt")
+	if err := zfs.AtomicWrite(keep, []byte("keep\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	proj := NewProject(root)
+	if err := zfs.EnsureDir(proj.WorkspacesDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(outside, filepath.Join(proj.WorkspacesDir(), "evil")); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := proj.Workspace(mustParseWorkspaceName(t, "evil"))
+	if err := ws.Create(); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("Create() on escaping symlink = %v, want zfs.ErrPathEscape", err)
+	}
+	if err := ws.Remove(); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("Remove() on escaping symlink = %v, want zfs.ErrPathEscape", err)
+	}
+	if !zfs.Exists(keep) {
+		t.Fatal("outside target file was deleted")
+	}
+	if zfs.Exists(filepath.Join(outside, WorkspaceMarker)) {
+		t.Fatal("workspace marker was written outside project")
+	}
+}
+
+func TestWorkspace_Create_andRemove_allowsSymlinkedWorkspacesDir(t *testing.T) {
+	root := t.TempDir()
+	fastDisk := t.TempDir()
+	proj := NewProject(root)
+	if err := zfs.Symlink(fastDisk, proj.WorkspacesDir()); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := proj.Workspace(mustParseWorkspaceName(t, "feature"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create() under symlinked workspaces dir: %v", err)
+	}
+	if !zfs.Exists(filepath.Join(fastDisk, "feature", WorkspaceMarker)) {
+		t.Fatal("marker not written into symlinked workspaces dir")
+	}
+	if err := ws.Remove(); err != nil {
+		t.Fatalf("Remove() under symlinked workspaces dir: %v", err)
+	}
+	if zfs.Exists(filepath.Join(fastDisk, "feature")) {
+		t.Fatal("workspace dir still exists after Remove()")
+	}
+}
+
+func mustParseWorkspaceName(t *testing.T, raw string) WorkspaceName {
+	t.Helper()
+	ws, err := ParseWorkspaceName(raw)
+	if err != nil {
+		t.Fatalf("ParseWorkspaceName(%q): %v", raw, err)
+	}
+	return ws
+}

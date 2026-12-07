@@ -10,7 +10,6 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
-
 	"github.com/piotrkowalczuk/zordon/internal/ztest"
 )
 
@@ -26,9 +25,12 @@ func TestApplyTarget(t *testing.T) {
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
 
-	wsDir := filepath.Join(root, "workspaces", "feature")
-	mustDir(t, wsDir)
-	mustWrite(t, filepath.Join(wsDir, invocation.WorkspaceMarker), "")
+	proj := invocation.NewProject(root)
+	feature := mustWorkspaceName(t, "feature")
+	if err := proj.Workspace(feature).Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	wsDir := proj.Workspace(feature).Dir()
 
 	nested := filepath.Join(wsDir, "src", "app")
 	mustDir(t, nested)
@@ -41,8 +43,8 @@ func TestApplyTarget(t *testing.T) {
 		"project root, no flag":       {cwd: root, want: invocation.MainWorkspace},
 		"inside a workspace, no flag": {cwd: wsDir, want: "feature"},
 		"deep inside a workspace":     {cwd: nested, want: "feature"},
-		"flag wins over cwd":          {flag: "feature", cwd: root, want: "feature"},
-		"flag can name main":          {flag: invocation.MainWorkspace, cwd: wsDir, want: invocation.MainWorkspace},
+		"flag wins over cwd":          {flag: feature, cwd: root, want: "feature"},
+		"flag can name main":          {flag: invocation.MainWorkspaceName(), cwd: wsDir, want: invocation.MainWorkspace},
 	}
 
 	for hint, c := range cases {
@@ -51,8 +53,11 @@ func TestApplyTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("applyTarget: %v", err)
 			}
-			if got.Name() != c.want {
-				t.Errorf("applyTarget(%q, %q) = %q, want %q", c.flag, c.cwd, got.Name(), c.want)
+			if got.Name().Name() != c.want {
+				t.Errorf("applyTarget(%q, %q) = %q, want %q", c.flag.Name(), c.cwd, got.Name().Name(), c.want)
+			}
+			if got.Project().Root() != root {
+				t.Errorf("applyTarget(%q, %q) root = %q, want %q", c.flag.Name(), c.cwd, got.Project().Root(), root)
 			}
 		})
 	}
@@ -83,7 +88,8 @@ service "go" "app" {
 	mustDir(t, filepath.Join(root, "src", "app"))
 
 	home := t.TempDir()
-	_, err := applyWorkspaceTo(discardLogger(), io.Discard, root, invocation.MainWorkspace, home, zlock.NewGlobalKeychain(home))
+	ws := invocation.NewProject(root).Workspace(invocation.MainWorkspaceName())
+	_, err := applyWorkspaceTo(discardLogger(), io.Discard, ws, home, zlock.NewGlobalKeychain(home))
 	if err == nil {
 		t.Fatal("applyWorkspaceTo succeeded, want the write into a service source refused")
 	}
@@ -117,14 +123,15 @@ workspace {
   }
 }
 `)
-	wsDir := filepath.Join(root, "workspaces", "feature")
-	mustDir(t, wsDir)
-	mustWrite(t, filepath.Join(wsDir, invocation.WorkspaceMarker), "")
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feature"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
 
-	edited := filepath.Join(wsDir, "CLAUDE.md")
+	edited := filepath.Join(ws.Dir(), "CLAUDE.md")
 	mustWrite(t, edited, "EDITED BY THE USER\n")
 
-	spec, err := renderWorkspaceFor(root, "feature")
+	spec, err := renderWorkspaceFor(ws)
 	if err != nil {
 		t.Fatalf("renderWorkspaceFor: %v", err)
 	}
@@ -135,14 +142,14 @@ workspace {
 	if got := readBack(t, edited); got != "EDITED BY THE USER\n" {
 		t.Errorf("the edited file was rewritten: %q", got)
 	}
-	if zfs.Exists(filepath.Join(wsDir, ".claude", "settings.json")) {
+	if zfs.Exists(filepath.Join(ws.Dir(), ".claude", "settings.json")) {
 		t.Error("a file that did not exist was created")
 	}
 }
 
 // TestRunWorkspaceServiceAdd_leavesGeneratedFilesAlone covers the WIRING that
 // TestRenderWorkspaceFor_writesNothing cannot: swapping the call back to
-// applyWorkspaceHere would leave that test green while the command started
+// applyWorkspaceTo would leave that test green while the command started
 // overwriting files again. It does real git work, which is why it is the one
 // heavier test here — the alternative was leaving this to `make e2e`.
 func TestRunWorkspaceServiceAdd_leavesGeneratedFilesAlone(t *testing.T) {
@@ -165,17 +172,19 @@ service "go" "app" {
 	gitRun(t, root, "add", "-A")
 	gitRun(t, root, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
 
-	wsDir := filepath.Join(root, "workspaces", "feature")
-	mustDir(t, wsDir)
-	mustWrite(t, filepath.Join(wsDir, invocation.WorkspaceMarker), "")
+	feature := mustWorkspaceName(t, "feature")
+	ws := invocation.NewProject(root).Workspace(feature)
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
 
-	edited := filepath.Join(wsDir, "CLAUDE.md")
+	edited := filepath.Join(ws.Dir(), "CLAUDE.md")
 	mustWrite(t, edited, "EDITED BY THE USER\n")
 
 	t.Chdir(root)
 	home := t.TempDir()
 	err := runWorkspaceServiceAdd(t.Context(), discardLogger(), io.Discard,
-		invocation.WorkspaceName("feature"), []string{"app"}, home, zlock.NewGlobalKeychain(home))
+		feature, []string{"app"}, home, zlock.NewGlobalKeychain(home))
 	if err != nil {
 		t.Fatalf("runWorkspaceServiceAdd: %v", err)
 	}
@@ -183,18 +192,8 @@ service "go" "app" {
 	if got := readBack(t, edited); got != "EDITED BY THE USER\n" {
 		t.Errorf("service add rewrote the edited file: %q", got)
 	}
-	if !zfs.Exists(filepath.Join(wsDir, "src", "app", ".git")) {
+	if !zfs.Exists(filepath.Join(ws.Dir(), "src", "app", ".git")) {
 		t.Error("the service was not actually checked out, so the assertion above proves nothing")
-	}
-}
-
-func gitRun(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	ztest.AssertSystem(t)
-	c := exec.Command("git", args...)
-	c.Dir = dir
-	if out, err := c.CombinedOutput(); err != nil {
-		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 }
 
@@ -240,31 +239,174 @@ workspace {
   }
 }
 `)
-	wsDir := filepath.Join(root, "workspaces", "feature")
-	mustDir(t, wsDir)
-	mustWrite(t, filepath.Join(wsDir, invocation.WorkspaceMarker), "")
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feature"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
 
 	// A hand-written file in the project root that must survive untouched.
 	rootFile := filepath.Join(root, "WHERE.md")
 	mustWrite(t, rootFile, "HAND WRITTEN\n")
 
-	ws, err := applyTarget("", wsDir)
+	target, err := applyTarget(invocation.WorkspaceName{}, ws.Dir())
 	if err != nil {
 		t.Fatalf("applyTarget: %v", err)
 	}
 	home := t.TempDir()
-	if _, err := applyWorkspaceTo(discardLogger(), io.Discard, root, ws, home, zlock.NewGlobalKeychain(home)); err != nil {
+	if _, err := applyWorkspaceTo(discardLogger(), io.Discard, target, home, zlock.NewGlobalKeychain(home)); err != nil {
 		t.Fatalf("applyWorkspaceTo: %v", err)
 	}
 
 	if got := readBack(t, rootFile); got != "HAND WRITTEN\n" {
 		t.Errorf("the project root's file was rewritten: %q", got)
 	}
-	wsFile := filepath.Join(wsDir, "WHERE.md")
+	wsFile := filepath.Join(ws.Dir(), "WHERE.md")
 	if !zfs.Exists(wsFile) {
 		t.Fatalf("nothing was written into the workspace at %s", wsFile)
 	}
 	if got := readBack(t, wsFile); got != "workspace: feature\n" {
 		t.Errorf("workspace file = %q, want it rendered for \"feature\"", got)
 	}
+}
+
+func TestRunWorkspaceCreate(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+	t.Chdir(root)
+	home := t.TempDir()
+
+	if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat_1-a"}, home, zlock.NewGlobalKeychain(home)); err != nil {
+		t.Fatalf("runWorkspaceCreate: %v", err)
+	}
+	if !zfs.Exists(filepath.Join(root, "workspaces", "feat_1-a", invocation.WorkspaceMarker)) {
+		t.Fatalf("workspace marker was not created")
+	}
+}
+
+func TestRunWorkspaceRm(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feat_1-a"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	t.Chdir(root)
+
+	if err := runWorkspaceRm(discardLogger(), []string{"feat_1-a"}); err != nil {
+		t.Fatalf("runWorkspaceRm: %v", err)
+	}
+	if ws.Exists() {
+		t.Fatalf("workspace directory still exists after runWorkspaceRm")
+	}
+}
+
+func TestRunWorkspaceRm_rejectsInvalidName(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "project")
+	mustDir(t, root)
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+	mustWrite(t, filepath.Join(root, "important.txt"), "keep\n")
+	existing := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "existing"))
+	if err := existing.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	t.Chdir(root)
+
+	cases := map[string]struct {
+		name    string
+		wantErr string
+	}{
+		"empty":           {name: "", wantErr: "workspace name cannot be empty"},
+		"main":            {name: "main", wantErr: `refusing to remove "main"`},
+		"parent dir":      {name: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"grandparent dir": {name: "../..", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"current dir":     {name: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"relative escape": {name: "../project", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"nested slash":    {name: "foo/bar", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"absolute path":   {name: root, wantErr: "only [A-Za-z0-9_-] allowed"},
+		"space":           {name: "my ws", wantErr: "only [A-Za-z0-9_-] allowed"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			err := runWorkspaceRm(discardLogger(), []string{c.name})
+			if err == nil {
+				t.Fatalf("runWorkspaceRm(%q) succeeded, want error containing %q", c.name, c.wantErr)
+			}
+			if !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("runWorkspaceRm(%q) error = %q, want substring %q", c.name, err.Error(), c.wantErr)
+			}
+			if !zfs.Exists(filepath.Join(root, "important.txt")) {
+				t.Fatalf("project root file was deleted by runWorkspaceRm(%q)", c.name)
+			}
+			if !zfs.Exists(filepath.Join(existing.Dir(), invocation.WorkspaceMarker)) {
+				t.Fatalf("existing workspace was deleted by runWorkspaceRm(%q)", c.name)
+			}
+		})
+	}
+}
+
+func TestRunWorkspaceCreate_rejectsInvalidName(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "project")
+	mustDir(t, root)
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+	t.Chdir(root)
+	home := t.TempDir()
+
+	cases := map[string]struct {
+		name    string
+		wantErr string
+	}{
+		"empty":           {name: "", wantErr: "workspace name cannot be empty"},
+		"main":            {name: "main", wantErr: `"main" is the project root`},
+		"parent dir":      {name: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"current dir":     {name: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"relative escape": {name: "../escaped", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"nested slash":    {name: "foo/bar", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"absolute path":   {name: filepath.Join(parent, "abs"), wantErr: "only [A-Za-z0-9_-] allowed"},
+		"space":           {name: "my ws", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"dot":             {name: "feat.1", wantErr: "only [A-Za-z0-9_-] allowed"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{c.name}, home, zlock.NewGlobalKeychain(home))
+			if err == nil {
+				t.Fatalf("runWorkspaceCreate(%q) succeeded, want error containing %q", c.name, c.wantErr)
+			}
+			if !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("runWorkspaceCreate(%q) error = %q, want substring %q", c.name, err.Error(), c.wantErr)
+			}
+			if zfs.Exists(filepath.Join(parent, "escaped")) {
+				t.Fatalf("directory outside workspaces was created for %q", c.name)
+			}
+			if zfs.Exists(filepath.Join(root, "workspaces")) {
+				t.Fatalf("workspaces directory should not be created for invalid name %q", c.name)
+			}
+		})
+	}
+}
+
+func gitRun(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	ztest.AssertSystem(t)
+	c := exec.Command("git", args...)
+	c.Dir = dir
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+func mustWorkspaceName(t *testing.T, raw string) invocation.WorkspaceName {
+	t.Helper()
+	ws, err := invocation.ParseWorkspaceName(raw)
+	if err != nil {
+		t.Fatalf("ParseWorkspaceName(%q): %v", raw, err)
+	}
+	return ws
 }

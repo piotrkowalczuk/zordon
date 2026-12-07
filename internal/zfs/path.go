@@ -1,0 +1,432 @@
+package zfs
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+var (
+	ErrEmptyPath    = errors.New("path cannot be empty")
+	ErrAbsolutePath = errors.New("path must be relative")
+	ErrPathEscape   = errors.New("path escapes base directory")
+	ErrDeniedPath   = errors.New("path denied by policy")
+)
+
+// Path is a sanitized and validated filesystem path produced by a PathBuilder.
+// Because its fields are unexported, callers cannot construct a Path without
+// passing through the builder's strategies.
+type Path struct {
+	lexical string
+	real    string
+}
+
+// String returns the cleaned lexical path (preserving the builder's base
+// spelling and safe for unlinking symlinks without traversing them).
+func (p Path) String() string {
+	return p.revealLexical()
+}
+
+// Real returns the symlink-evaluated path when resolved by a strategy, or the
+// cleaned lexical path otherwise.
+func (p Path) Real() string {
+	_ = p.revealLexical()
+	if p.real != "" {
+		return p.real
+	}
+	return p.lexical
+}
+
+func (p Path) Exists() bool {
+	return Exists(p.revealLexical())
+}
+
+func (p Path) Missing() bool {
+	return Missing(p.revealLexical())
+}
+
+func (p Path) Stat() (FileInfo, error) {
+	return Stat(p.revealLexical())
+}
+
+func (p Path) ReadDir() ([]os.DirEntry, error) {
+	return ReadDir(p.revealLexical())
+}
+
+func (p Path) Read() ([]byte, error) {
+	return Read(p.Real())
+}
+
+func (p Path) WriteAtomic(data []byte) error {
+	return AtomicWrite(p.Real(), data)
+}
+
+func (p Path) WriteAtomicKeepingMode(data []byte) error {
+	return AtomicWriteKeepingMode(p.Real(), data)
+}
+
+func (p Path) EnsureDir() error {
+	return EnsureDir(p.revealLexical())
+}
+
+func (p Path) EnsureSharedDir() error {
+	return EnsureSharedDir(p.revealLexical())
+}
+
+// RemoveTree recursively deletes the lexical path so removing an in-boundary
+// symlink unlinks the link rather than deleting its target.
+func (p Path) RemoveTree() error {
+	return RemoveTree(p.revealLexical())
+}
+
+// PathDraft holds the in-flight state of a path as it moves through a
+// PathBuilder's strategies.
+type PathDraft struct {
+	Base     string
+	Raw      string
+	Path     string
+	Real     string
+	RealBase string
+}
+
+// SetRaw replaces the raw input and recomputes the lexical Path, clearing any
+// cached symlink evaluation.
+func (d *PathDraft) SetRaw(raw string) {
+	d.Raw = raw
+	d.Real = ""
+	d.recompute()
+}
+
+// EnsureReal lazily evaluates existing symlinks in Base and Path via EvalExisting.
+func (d *PathDraft) EnsureReal() error {
+	if d.Base != "" && d.RealBase == "" {
+		rb, err := EvalExisting(d.Base)
+		if err != nil {
+			return fmt.Errorf("zfs: resolve %s: %w", d.Base, err)
+		}
+		d.RealBase = rb
+	}
+	if d.Path != "" && d.Real == "" {
+		rp, err := EvalExisting(d.Path)
+		if err != nil {
+			return fmt.Errorf("zfs: resolve %q: %w", d.Raw, err)
+		}
+		d.Real = rp
+	}
+	return nil
+}
+
+// PathStrategy sanitizes and/or validates a path being constructed by PathBuilder.
+type PathStrategy interface {
+	Apply(d *PathDraft) error
+}
+
+// PathStrategyFunc adapts a function to PathStrategy.
+type PathStrategyFunc func(d *PathDraft) error
+
+func (f PathStrategyFunc) Apply(d *PathDraft) error { return f(d) }
+
+// PathStrategies combines multiple strategies into one reusable PathStrategy
+// executed in order.
+type PathStrategies []PathStrategy
+
+func (ss PathStrategies) Apply(d *PathDraft) error {
+	for _, s := range ss {
+		if s == nil {
+			panic("zfs: PathStrategies contains nil PathStrategy")
+		}
+		if err := s.Apply(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PathBuilder constructs validated Path values using an ordered pipeline of
+// PathStrategy rules. Base may be "" for unanchored paths (such as user home
+// or absolute overrides).
+type PathBuilder struct {
+	base       string
+	strategies PathStrategies
+}
+
+// NewPathBuilder creates a PathBuilder anchored at base (or unanchored when
+// base is empty) with the supplied strategies.
+func NewPathBuilder(base string, strategies ...PathStrategy) PathBuilder {
+	for _, s := range strategies {
+		if s == nil {
+			panic("zfs: NewPathBuilder received nil PathStrategy")
+		}
+	}
+	b := ""
+	if trimmed := strings.TrimSpace(base); trimmed != "" {
+		b = filepath.Clean(trimmed)
+	}
+	return PathBuilder{
+		base:       b,
+		strategies: slices.Clone(strategies),
+	}
+}
+
+// Base returns the cleaned anchor directory ("" if unanchored).
+func (b PathBuilder) Base() string {
+	return b.base
+}
+
+// With returns a copy of b with additional strategies appended.
+func (b PathBuilder) With(strategies ...PathStrategy) PathBuilder {
+	for _, s := range strategies {
+		if s == nil {
+			panic("zfs: PathBuilder.With received nil PathStrategy")
+		}
+	}
+	next := make(PathStrategies, 0, len(b.strategies)+len(strategies))
+	next = append(next, b.strategies...)
+	next = append(next, strategies...)
+	return PathBuilder{
+		base:       b.base,
+		strategies: next,
+	}
+}
+
+// Build joins parts against the builder's base and executes every strategy in
+// order, returning a validated Path or the first error.
+func (b PathBuilder) Build(parts ...string) (Path, error) {
+	raw, err := joinRawParts(parts)
+	if err != nil {
+		return Path{}, err
+	}
+	d := &PathDraft{Base: b.base}
+	d.SetRaw(raw)
+	if err := b.strategies.Apply(d); err != nil {
+		return Path{}, err
+	}
+	if d.Path == "" {
+		return Path{}, fmt.Errorf("zfs: %w", ErrEmptyPath)
+	}
+	return Path{
+		lexical: d.Path,
+		real:    d.Real,
+	}, nil
+}
+
+// UserPath is a preset for user-supplied paths that may point outside a
+// workspace (including "~/" and "../"): trims whitespace, requires non-empty
+// input, and expands a leading tilde.
+func UserPath() PathStrategy {
+	return PathStrategies{TrimSpace(), RequireNonEmpty(), ExpandHome()}
+}
+
+// ConfinedRelative is a preset for manifest-supplied relative paths (including
+// nested paths) that must stay strictly beneath Base, lexically and through symlinks.
+func ConfinedRelative() PathStrategy {
+	return PathStrategies{RequireNonEmpty(), RequireRelative(), Confine(), StrictDescendant()}
+}
+
+// ConfinedChild is a preset for a single direct child entry (no separators)
+// strictly beneath Base, lexically and through symlinks.
+func ConfinedChild() PathStrategy {
+	return PathStrategies{RequireNonEmpty(), SingleSegment(), Confine(), StrictDescendant()}
+}
+
+// TrimSpace strips leading and trailing whitespace from the raw input.
+func TrimSpace() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		d.SetRaw(strings.TrimSpace(d.Raw))
+		return nil
+	})
+}
+
+// ExpandHome expands a leading "~" or "~/" using the current user's home dir.
+func ExpandHome() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if d.Raw != "~" && !strings.HasPrefix(d.Raw, "~/") && !strings.HasPrefix(d.Raw, `~\`) {
+			return nil
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("zfs: expand home in %q: %w", d.Raw, err)
+		}
+		if d.Raw == "~" {
+			d.SetRaw(home)
+			return nil
+		}
+		d.SetRaw(filepath.Join(home, d.Raw[2:]))
+		return nil
+	})
+}
+
+// RequireNonEmpty rejects an empty input path.
+func RequireNonEmpty() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if d.Raw == "" {
+			return fmt.Errorf("zfs: %w", ErrEmptyPath)
+		}
+		return nil
+	})
+}
+
+// RequireRelative rejects absolute inputs.
+func RequireRelative() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if filepath.IsAbs(d.Raw) {
+			return fmt.Errorf("zfs: %q: %w", d.Raw, ErrAbsolutePath)
+		}
+		return nil
+	})
+}
+
+// SingleSegment requires the raw input to be a single path segment (no path
+// separators, not empty, not "." or "..").
+func SingleSegment() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if d.Raw == "" {
+			return fmt.Errorf("zfs: %w", ErrEmptyPath)
+		}
+		if d.Raw == "." || d.Raw == ".." || strings.ContainsAny(d.Raw, `/\`) {
+			return fmt.Errorf("zfs: %q must be a single path segment: %w", d.Raw, ErrPathEscape)
+		}
+		return nil
+	})
+}
+
+// Confine ensures the path stays inside Base both lexically and after symlink
+// evaluation (Base itself is allowed; pair with StrictDescendant to forbid it).
+func Confine() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if d.Base == "" {
+			panic("zfs: Confine requires a PathBuilder with non-empty base")
+		}
+		if !Within(d.Base, d.Path) {
+			return fmt.Errorf("zfs: %q: %w %s", d.Raw, ErrPathEscape, d.Base)
+		}
+		if err := d.EnsureReal(); err != nil {
+			return err
+		}
+		if !Within(d.RealBase, d.Real) {
+			return fmt.Errorf("zfs: %q resolves to %s: %w %s", d.Raw, d.Real, ErrPathEscape, d.RealBase)
+		}
+		return nil
+	})
+}
+
+// StrictDescendant forbids the resolved path from equaling Base itself (both
+// lexically and after symlink evaluation).
+func StrictDescendant() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if d.Base == "" {
+			panic("zfs: StrictDescendant requires a PathBuilder with non-empty base")
+		}
+		if d.Path == d.Base {
+			return fmt.Errorf("zfs: %q: %w %s", d.Raw, ErrPathEscape, d.Base)
+		}
+		if err := d.EnsureReal(); err != nil {
+			return err
+		}
+		if d.Real == d.RealBase {
+			return fmt.Errorf("zfs: %q resolves to %s: %w %s", d.Raw, d.Real, ErrPathEscape, d.RealBase)
+		}
+		return nil
+	})
+}
+
+// DenyNames rejects paths whose final segment matches any of names.
+func DenyNames(names ...string) PathStrategy {
+	denied := slices.Clone(names)
+	return PathStrategyFunc(func(d *PathDraft) error {
+		base := filepath.Base(d.Path)
+		if slices.Contains(denied, base) {
+			return fmt.Errorf("zfs: %q is reserved: %w", base, ErrDeniedPath)
+		}
+		return nil
+	})
+}
+
+// DenySubtree rejects paths landing inside dir (evaluated through symlinks).
+// When the builder is anchored at a Base that lies inside or equals dir (for
+// example, a monorepo primary enclosing a workspace), the rule is skipped so
+// it does not deny the entire base.
+func DenySubtree(dir, reason string) PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if strings.TrimSpace(dir) == "" {
+			return nil
+		}
+		if err := d.EnsureReal(); err != nil {
+			return err
+		}
+		realDir := evalOrClean(dir)
+		if d.RealBase != "" && Within(realDir, d.RealBase) {
+			return nil
+		}
+		if Within(realDir, d.Real) {
+			if reason != "" {
+				return fmt.Errorf("zfs: %q writes into %s (%s): %w", d.Raw, realDir, reason, ErrDeniedPath)
+			}
+			return fmt.Errorf("zfs: %q writes into %s: %w", d.Raw, realDir, ErrDeniedPath)
+		}
+		return nil
+	})
+}
+
+// DenyFile rejects paths resolving to exact file path (evaluated through symlinks).
+func DenyFile(path, reason string) PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if strings.TrimSpace(path) == "" {
+			return nil
+		}
+		if err := d.EnsureReal(); err != nil {
+			return err
+		}
+		realFile := evalOrClean(path)
+		if d.Real == realFile {
+			if reason != "" {
+				return fmt.Errorf("zfs: %q targets %s (%s): %w", d.Raw, realFile, reason, ErrDeniedPath)
+			}
+			return fmt.Errorf("zfs: %q targets %s: %w", d.Raw, realFile, ErrDeniedPath)
+		}
+		return nil
+	})
+}
+
+func (p Path) revealLexical() string {
+	if p.lexical == "" {
+		panic("zfs: zero-value Path used — construct with PathBuilder.Build")
+	}
+	return p.lexical
+}
+
+func (d *PathDraft) recompute() {
+	switch {
+	case d.Raw == "":
+		d.Path = d.Base
+	case d.Base == "" || filepath.IsAbs(d.Raw):
+		d.Path = filepath.Clean(d.Raw)
+	default:
+		d.Path = filepath.Clean(filepath.Join(d.Base, d.Raw))
+	}
+}
+
+func joinRawParts(parts []string) (string, error) {
+	if len(parts) == 0 {
+		return "", nil
+	}
+	if len(parts) == 1 {
+		return parts[0], nil
+	}
+	for _, p := range parts[1:] {
+		if filepath.IsAbs(p) {
+			return "", fmt.Errorf("zfs: %q: %w", p, ErrAbsolutePath)
+		}
+	}
+	return strings.Join(parts, string(filepath.Separator)), nil
+}
+
+func evalOrClean(p string) string {
+	if r, err := EvalExisting(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
+}
