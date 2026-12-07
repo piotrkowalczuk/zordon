@@ -73,7 +73,7 @@ func (w WorkspaceName) Name() string {
 
 // IsMain reports whether this is the implicit project-root workspace.
 func (w WorkspaceName) IsMain() bool {
-	return w.name == "" || w.name == MainWorkspace
+	return w.name == "" || strings.EqualFold(w.name, MainWorkspace)
 }
 
 // IsSet reports whether a workspace name was explicitly supplied.
@@ -262,6 +262,9 @@ func validateWorkspaceName(s string) error {
 		if !ok {
 			return fmt.Errorf("invocation: workspace name %q: only [A-Za-z0-9_-] allowed", s)
 		}
+	}
+	if strings.EqualFold(s, MainWorkspace) && s != MainWorkspace {
+		return fmt.Errorf("invocation: workspace name %q: reserved (collides with %q on case-insensitive filesystems)", s, MainWorkspace)
 	}
 	return nil
 }

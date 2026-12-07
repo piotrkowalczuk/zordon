@@ -122,14 +122,16 @@ func TestPathBuilder_Build_singleSegmentAndDenyNames(t *testing.T) {
 		raw     string
 		wantErr error
 	}{
-		"valid":          {raw: "feature"},
-		"empty":          {raw: "", wantErr: ErrEmptyPath},
-		"main denied":    {raw: "main", wantErr: ErrDeniedPath},
-		"dot":            {raw: ".", wantErr: ErrPathEscape},
-		"dotdot":         {raw: "..", wantErr: ErrPathEscape},
-		"nested slash":   {raw: "a/b", wantErr: ErrPathEscape},
-		"interior climb": {raw: "a/../b", wantErr: ErrPathEscape},
-		"absolute":       {raw: "/etc", wantErr: ErrPathEscape},
+		"valid":           {raw: "feature"},
+		"empty":           {raw: "", wantErr: ErrEmptyPath},
+		"main denied":     {raw: "main", wantErr: ErrDeniedPath},
+		"main mixed case": {raw: "Main", wantErr: ErrDeniedPath},
+		"main upper case": {raw: "MAIN", wantErr: ErrDeniedPath},
+		"dot":             {raw: ".", wantErr: ErrPathEscape},
+		"dotdot":          {raw: "..", wantErr: ErrPathEscape},
+		"nested slash":    {raw: "a/b", wantErr: ErrPathEscape},
+		"interior climb":  {raw: "a/../b", wantErr: ErrPathEscape},
+		"absolute":        {raw: "/etc", wantErr: ErrPathEscape},
 	}
 
 	for hint, c := range cases {

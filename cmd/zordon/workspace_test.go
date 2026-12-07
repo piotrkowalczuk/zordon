@@ -308,6 +308,9 @@ func TestRunWorkspaceRm_rejectsInvalidName(t *testing.T) {
 	mustDir(t, root)
 	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
 	mustWrite(t, filepath.Join(root, "important.txt"), "keep\n")
+	mainState := filepath.Join(root, "workspaces", invocation.MainWorkspace, "state.txt")
+	mustDir(t, filepath.Dir(mainState))
+	mustWrite(t, mainState, "keep\n")
 	existing := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "existing"))
 	if err := existing.Create(); err != nil {
 		t.Fatalf("Create: %v", err)
@@ -321,6 +324,8 @@ func TestRunWorkspaceRm_rejectsInvalidName(t *testing.T) {
 	}{
 		"empty":           {name: "", wantErr: "workspace name cannot be empty"},
 		"main":            {name: "main", wantErr: `refusing to remove "main"`},
+		"main mixed case": {name: "Main", wantErr: "reserved"},
+		"main upper case": {name: "MAIN", wantErr: "reserved"},
 		"parent dir":      {name: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
 		"grandparent dir": {name: "../..", wantErr: "only [A-Za-z0-9_-] allowed"},
 		"current dir":     {name: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
@@ -341,6 +346,9 @@ func TestRunWorkspaceRm_rejectsInvalidName(t *testing.T) {
 			}
 			if !zfs.Exists(filepath.Join(root, "important.txt")) {
 				t.Fatalf("project root file was deleted by runWorkspaceRm(%q)", c.name)
+			}
+			if !zfs.Exists(mainState) {
+				t.Fatalf("main workspace state was deleted by runWorkspaceRm(%q)", c.name)
 			}
 			if !zfs.Exists(filepath.Join(existing.Dir(), invocation.WorkspaceMarker)) {
 				t.Fatalf("existing workspace was deleted by runWorkspaceRm(%q)", c.name)
@@ -364,6 +372,8 @@ func TestRunWorkspaceCreate_rejectsInvalidName(t *testing.T) {
 	}{
 		"empty":           {name: "", wantErr: "workspace name cannot be empty"},
 		"main":            {name: "main", wantErr: `"main" is the project root`},
+		"main mixed case": {name: "Main", wantErr: "reserved"},
+		"main upper case": {name: "MAIN", wantErr: "reserved"},
 		"parent dir":      {name: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
 		"current dir":     {name: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
 		"relative escape": {name: "../escaped", wantErr: "only [A-Za-z0-9_-] allowed"},

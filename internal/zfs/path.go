@@ -376,13 +376,17 @@ func StrictDescendant() PathStrategy {
 	})
 }
 
-// DenyNames rejects paths whose final segment matches any of names.
+// DenyNames rejects paths whose final segment matches any of names
+// (case-insensitively, so reserved names cannot be bypassed on
+// case-insensitive filesystems).
 func DenyNames(names ...string) PathStrategy {
 	denied := slices.Clone(names)
 	return PathStrategyFunc(func(d *PathDraft) error {
 		base := filepath.Base(d.Path)
-		if slices.Contains(denied, base) {
-			return fmt.Errorf("zfs: %q is reserved: %w", base, ErrDeniedPath)
+		for _, name := range denied {
+			if strings.EqualFold(base, name) {
+				return fmt.Errorf("zfs: %q is reserved: %w", base, ErrDeniedPath)
+			}
 		}
 		return nil
 	})

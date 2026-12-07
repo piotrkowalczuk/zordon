@@ -16,16 +16,18 @@ func TestParseWorkspaceName(t *testing.T) {
 		wantMain bool
 		wantErr  string
 	}{
-		"valid simple":   {raw: "feature", wantName: "feature"},
-		"valid symbols":  {raw: "feat_1-A", wantName: "feat_1-A"},
-		"main":           {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
-		"empty":          {raw: "", wantErr: "cannot be empty"},
-		"parent dir":     {raw: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
-		"current dir":    {raw: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
-		"relative climb": {raw: "../escape", wantErr: "only [A-Za-z0-9_-] allowed"},
-		"nested slash":   {raw: "a/b", wantErr: "only [A-Za-z0-9_-] allowed"},
-		"dot in name":    {raw: "feat.1", wantErr: "only [A-Za-z0-9_-] allowed"},
-		"space in name":  {raw: "my ws", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"valid simple":    {raw: "feature", wantName: "feature"},
+		"valid symbols":   {raw: "feat_1-A", wantName: "feat_1-A"},
+		"main":            {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
+		"main mixed case": {raw: "Main", wantErr: "reserved"},
+		"main upper case": {raw: "MAIN", wantErr: "reserved"},
+		"empty":           {raw: "", wantErr: "cannot be empty"},
+		"parent dir":      {raw: "..", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"current dir":     {raw: ".", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"relative climb":  {raw: "../escape", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"nested slash":    {raw: "a/b", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"dot in name":     {raw: "feat.1", wantErr: "only [A-Za-z0-9_-] allowed"},
+		"space in name":   {raw: "my ws", wantErr: "only [A-Za-z0-9_-] allowed"},
 	}
 
 	for hint, c := range cases {
@@ -65,6 +67,8 @@ func TestWorkspaceName_Set(t *testing.T) {
 	}{
 		"empty normalizes to main": {raw: "", wantName: MainWorkspace, wantMain: true},
 		"main":                     {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
+		"main mixed case":          {raw: "Main", wantErr: true},
+		"main upper case":          {raw: "MAIN", wantErr: true},
 		"named":                    {raw: "feat-1_a", wantName: "feat-1_a"},
 		"traversal":                {raw: "..", wantErr: true},
 		"slash":                    {raw: "a/b", wantErr: true},
@@ -326,6 +330,34 @@ func TestWorkspace_Create_andRemove_allowsSymlinkedWorkspacesDir(t *testing.T) {
 	}
 	if zfs.Exists(filepath.Join(fastDisk, "feature")) {
 		t.Fatal("workspace dir still exists after Remove()")
+	}
+}
+
+func TestWorkspace_Remove_protectsMainStateFromCaseVariants(t *testing.T) {
+	root := t.TempDir()
+	proj := NewProject(root)
+	mainData := filepath.Join(proj.WorkspacesDir(), MainWorkspace, "var", "db", "data")
+	if err := zfs.EnsureDir(filepath.Dir(mainData)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.AtomicWrite(mainData, []byte("keep\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, variant := range []string{"Main", "MAIN", "mAiN"} {
+		if _, err := ParseWorkspaceName(variant); err == nil {
+			t.Errorf("ParseWorkspaceName(%q) succeeded, want error", variant)
+		}
+		ws := Workspace{project: proj, name: WorkspaceName{name: variant}}
+		if err := ws.Remove(); !errors.Is(err, ErrMainWorkspace) {
+			t.Errorf("Remove(%q) = %v, want ErrMainWorkspace", variant, err)
+		}
+		if err := ws.Create(); !errors.Is(err, ErrMainWorkspace) {
+			t.Errorf("Create(%q) = %v, want ErrMainWorkspace", variant, err)
+		}
+	}
+	if !zfs.Exists(mainData) {
+		t.Fatal("main workspace state was deleted")
 	}
 }
 
