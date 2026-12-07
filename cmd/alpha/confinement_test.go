@@ -445,6 +445,58 @@ func TestNewRootCommand_panicsOnNilRunFn(t *testing.T) {
 	_ = newRootCommand(nil)
 }
 
+func TestPrepareWorkspace_refusesCommittedExeSymlinkOnFirstCheckout(t *testing.T) {
+	ztest.AssertSystem(t)
+	outside := t.TempDir()
+	repo := initTestGitRepo(t)
+	if err := os.Symlink(outside, filepath.Join(repo, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "sub")
+	runGit(t, repo, "commit", "-q", "-m", "add escaping exe symlink")
+
+	cases := map[string]struct {
+		editable bool
+	}{
+		"clone mode":    {editable: false},
+		"worktree mode": {editable: true},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			stateDir := filepath.Join(t.TempDir(), "workspaces", "feat")
+			checkout := filepath.Join(stateDir, "src", "app")
+			dest := filepath.Join(checkout, "sub")
+			svc := &alphasfile.Service{
+				Toolchain: alphasfile.ToolchainGo,
+				Package: &alphasfile.Package{
+					Toolchain: alphasfile.ToolchainGo,
+					Src:       repo,
+					Exe:       "sub",
+					Editable:  c.editable,
+				},
+				Runtime: &alphasfile.RuntimeConfig{
+					Name:     "app",
+					Checkout: checkout,
+					Dir:      dest,
+				},
+			}
+
+			var logBuf, wireBuf bytes.Buffer
+			log := zlog.New(&logBuf, true)
+			stream := newSafeEncoder(protocol.NewEncoder(&wireBuf))
+
+			got, err := prepareWorkspace(t.Context(), svc, "app", "feat", t.TempDir(), stateDir, stream, log)
+			if !errors.Is(err, zfs.ErrPathEscape) {
+				t.Fatalf("first prepareWorkspace() = (%q, %v), want zfs.ErrPathEscape", got, err)
+			}
+			if !zfs.Exists(filepath.Join(checkout, ".git")) {
+				t.Fatalf("checkout %s was not materialized (err=%v); expected post-checkout verification to catch committed symlink", checkout, err)
+			}
+		})
+	}
+}
+
 func plantSymlink(t *testing.T, stateDir, linkRel, target string) {
 	t.Helper()
 	linkPath := filepath.Join(stateDir, linkRel)

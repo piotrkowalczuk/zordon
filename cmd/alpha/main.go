@@ -4279,23 +4279,8 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 		if svc.Runtime != nil && svc.Runtime.Checkout != "" {
 			checkout = svc.Runtime.Checkout
 		}
-		if stateDir != "" {
-			srcDir, err := zfs.NewPathBuilder(stateDir, zfs.ConfinedRelative()).Build("src")
-			if err != nil {
-				return "", fmt.Errorf("checkout path: %w", err)
-			}
-			srcCheck := zfs.NewPathBuilder(srcDir.String(), zfs.Confine(), zfs.StrictDescendant())
-			if _, err := srcCheck.Check(checkout); err != nil {
-				return "", fmt.Errorf("checkout path: %w", err)
-			}
-			if dest != checkout {
-				if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dest); err != nil {
-					return "", fmt.Errorf("checkout dir: %w", err)
-				}
-				if _, err := srcCheck.Check(dest); err != nil {
-					return "", fmt.Errorf("checkout dir: %w", err)
-				}
-			}
+		if err := verifyCheckoutPaths(stateDir, checkout, dest); err != nil {
+			return "", err
 		}
 		var workspace *source.Workspace
 		if svc.Package.Workspace != nil {
@@ -4319,6 +4304,12 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 			log.Info("alpha", "prepare %s: clone -> %s @ %s (third-party, no worktree)", name, checkout, ref)
 			if err := p.Clone(ctx, checkout, ref, runner); err != nil {
 				return "", fmt.Errorf("git clone: %w", err)
+			}
+			// Re-check after materialization so a symlink committed inside the
+			// repository (e.g. exe offset pointing outside checkout) cannot
+			// escape on the first checkout.
+			if err := verifyCheckoutPaths(stateDir, checkout, dest); err != nil {
+				return "", err
 			}
 			return dest, nil
 		}
@@ -4345,11 +4336,42 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 		if warn != "" {
 			log.Warn("alpha", "prepare %s: %s", name, warn)
 		}
+		if err := verifyCheckoutPaths(stateDir, checkout, dest); err != nil {
+			return "", err
+		}
 		return dest, nil
 	default:
 		log.Info("alpha", "prepare %s: use-only %s (install)", name, svc.Package.Install)
 		return "", nil
 	}
+}
+
+func verifyCheckoutPaths(stateDir, checkout, dest string) error {
+	if stateDir != "" {
+		srcDir, err := zfs.NewPathBuilder(stateDir, zfs.ConfinedRelative()).Build("src")
+		if err != nil {
+			return fmt.Errorf("checkout path: %w", err)
+		}
+		srcCheck := zfs.NewPathBuilder(srcDir.String(), zfs.Confine(), zfs.StrictDescendant())
+		if _, err := srcCheck.Check(checkout); err != nil {
+			return fmt.Errorf("checkout path: %w", err)
+		}
+		if dest != checkout {
+			if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dest); err != nil {
+				return fmt.Errorf("checkout dir: %w", err)
+			}
+			if _, err := srcCheck.Check(dest); err != nil {
+				return fmt.Errorf("checkout dir: %w", err)
+			}
+		}
+		return nil
+	}
+	if dest != checkout {
+		if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dest); err != nil {
+			return fmt.Errorf("checkout dir: %w", err)
+		}
+	}
+	return nil
 }
 
 // prepareBuild runs the service's build step in dest (the worktree from
