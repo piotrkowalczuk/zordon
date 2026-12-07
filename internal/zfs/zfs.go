@@ -464,7 +464,10 @@ func SystemTempDir() string { return os.TempDir() }
 // logic.
 func ZordonHome(override string) string {
 	if override != "" {
-		return override
+		if abs, err := filepath.Abs(override); err == nil {
+			return abs
+		}
+		return filepath.Clean(override)
 	}
 	h, err := os.UserHomeDir()
 	if err != nil {

@@ -257,3 +257,51 @@ func TestPathStrategies_Apply_panicsOnNilStrategy(t *testing.T) {
 	}()
 	_, _ = NewPathBuilder(t.TempDir(), PathStrategies{TrimSpace(), nil}).Build("foo")
 }
+
+func TestPathBuilder_Check_relativeBase(t *testing.T) {
+	work := t.TempDir()
+	outside := t.TempDir()
+	t.Chdir(work)
+
+	relRoot := filepath.Join(".zordon", "mod", "github.com", "acme", "y@c2")
+	sibling := filepath.Join(".zordon", "mod", "github.com", "acme", "other@c1")
+	if err := EnsureDir(relRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(sibling); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(outside, filepath.Join(relRoot, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(relRoot, Confine())
+	cases := map[string]struct {
+		path    string
+		wantErr error
+	}{
+		"root itself":      {path: relRoot},
+		"child inside":     {path: filepath.Join(relRoot, "Alphasfile")},
+		"abs child inside": {path: filepath.Join(work, relRoot, "sub", "Alphasfile")},
+		"sibling checkout": {path: filepath.Join(sibling, "secret"), wantErr: ErrPathEscape},
+		"unrelated rel":    {path: filepath.Join("etc", "passwd"), wantErr: ErrPathEscape},
+		"symlink escape":   {path: filepath.Join(relRoot, "link", "secret"), wantErr: ErrPathEscape},
+		"parent mod file":  {path: filepath.Join(".zordon", "mod", "github.com", "acme", "zordon.mod"), wantErr: ErrPathEscape},
+		"empty":            {path: "", wantErr: ErrPathEscape},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := b.Check(c.path)
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("Check(%q) = %v, want %v", c.path, err, c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Check(%q): %v", c.path, err)
+			}
+		})
+	}
+}

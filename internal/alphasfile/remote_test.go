@@ -727,6 +727,44 @@ func TestReadMod_rejectsAnInvalidModule(t *testing.T) {
 	}
 }
 
+func TestConfined_relativeRoot(t *testing.T) {
+	work := t.TempDir()
+	outside := t.TempDir()
+	t.Chdir(work)
+
+	root := filepath.Join(".zordon", "mod", "github.com", "acme", "y@c2")
+	sibling := filepath.Join(".zordon", "mod", "github.com", "acme", "other@c1")
+	if err := zfs.EnsureDir(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.EnsureDir(sibling); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		path string
+		want bool
+	}{
+		"checkout root":    {path: root, want: true},
+		"inside checkout":  {path: filepath.Join(root, "pkgs", "web", "Alphasfile"), want: true},
+		"sibling checkout": {path: filepath.Join(sibling, "secret"), want: false},
+		"etc passwd":       {path: filepath.Join("etc", "passwd"), want: false},
+		"symlink escape":   {path: filepath.Join(root, "link", "secret"), want: false},
+		"mod above root":   {path: filepath.Join(".zordon", "mod", "github.com", "acme", ModFileName), want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := confined(root, c.path); got != c.want {
+				t.Errorf("confined(%q, %q) = %v, want %v", root, c.path, got, c.want)
+			}
+		})
+	}
+}
+
 // repoFetcher serves repository identities from local git repositories, so
 // remote resolution is exercised without the network.
 type repoFetcher struct {

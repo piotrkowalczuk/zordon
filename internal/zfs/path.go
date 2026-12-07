@@ -90,6 +90,8 @@ type PathDraft struct {
 	Path     string
 	Real     string
 	RealBase string
+
+	joinBase bool
 }
 
 // SetRaw replaces the raw input and recomputes the lexical Path, clearing any
@@ -199,8 +201,49 @@ func (b PathBuilder) Build(parts ...string) (Path, error) {
 	if err != nil {
 		return Path{}, err
 	}
-	d := &PathDraft{Base: b.base}
+	d := &PathDraft{Base: b.base, joinBase: true}
 	d.SetRaw(raw)
+	if err := b.strategies.Apply(d); err != nil {
+		return Path{}, err
+	}
+	if d.Path == "" {
+		return Path{}, fmt.Errorf("zfs: %w", ErrEmptyPath)
+	}
+	return Path{
+		lexical: d.Path,
+		real:    d.Real,
+	}, nil
+}
+
+// Check validates an already-constructed path against the builder's Base and
+// strategies without joining it onto Base. Relative Base or path values are
+// resolved against the current working directory so lexical and symlink checks
+// compare on a common anchor.
+func (b PathBuilder) Check(path string) (Path, error) {
+	base := b.base
+	if base != "" && !filepath.IsAbs(base) {
+		absBase, err := filepath.Abs(base)
+		if err != nil {
+			return Path{}, fmt.Errorf("zfs: resolve %s: %w", base, err)
+		}
+		base = absBase
+	}
+	target := ""
+	if path != "" {
+		target = filepath.Clean(path)
+		if !filepath.IsAbs(target) {
+			absTarget, err := filepath.Abs(target)
+			if err != nil {
+				return Path{}, fmt.Errorf("zfs: resolve %q: %w", path, err)
+			}
+			target = absTarget
+		}
+	}
+	d := &PathDraft{
+		Base: base,
+		Raw:  path,
+		Path: target,
+	}
 	if err := b.strategies.Apply(d); err != nil {
 		return Path{}, err
 	}
@@ -401,7 +444,19 @@ func (p Path) revealLexical() string {
 func (d *PathDraft) recompute() {
 	switch {
 	case d.Raw == "":
-		d.Path = d.Base
+		if d.joinBase {
+			d.Path = d.Base
+		} else {
+			d.Path = ""
+		}
+	case !d.joinBase:
+		p := filepath.Clean(d.Raw)
+		if !filepath.IsAbs(p) {
+			if abs, err := filepath.Abs(p); err == nil {
+				p = abs
+			}
+		}
+		d.Path = p
 	case d.Base == "" || filepath.IsAbs(d.Raw):
 		d.Path = filepath.Clean(d.Raw)
 	default:

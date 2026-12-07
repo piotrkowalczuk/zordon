@@ -21,6 +21,27 @@ func TestZordonHome_overrideWins(t *testing.T) {
 	}
 }
 
+func TestZordonHome_relativeOverrideResolvesToAbs(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+
+	got := ZordonHome(".zordon")
+	if !filepath.IsAbs(got) {
+		t.Fatalf("ZordonHome(.zordon) = %q; want absolute path", got)
+	}
+	gotReal, err := EvalExisting(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReal, err := EvalExisting(filepath.Join(work, ".zordon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReal != wantReal {
+		t.Errorf("ZordonHome(.zordon) resolved = %q; want %q", gotReal, wantReal)
+	}
+}
+
 // Not parallel: it mutates the process working directory.
 func TestChdir(t *testing.T) {
 	orig, err := os.Getwd()
