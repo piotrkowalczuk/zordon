@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -399,6 +400,118 @@ func TestRunWorkspaceCreate_rejectsInvalidName(t *testing.T) {
 				t.Fatalf("workspaces directory should not be created for invalid name %q", c.name)
 			}
 		})
+	}
+}
+
+func TestRunWorkspaceCommands_refuseSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.txt")
+	mustWrite(t, keep, "keep\n")
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  file "claude" {
+    path = "CLAUDE.md"
+    create { body = "generated for ${workspace.name}\n" }
+  }
+}
+
+service "go" "app" {
+  src { path = "." }
+  runtime { cmd = ["./app"] }
+}
+`)
+	mustWrite(t, filepath.Join(root, "main.go"), "package main\n")
+	gitRun(t, root, "init", "-q", "-b", "main")
+	gitRun(t, root, "add", "-A")
+	gitRun(t, root, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
+
+	proj := invocation.NewProject(root)
+	mustDir(t, proj.WorkspacesDir())
+	if err := zfs.Symlink(outside, filepath.Join(proj.WorkspacesDir(), "evil")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+	evil := mustWorkspaceName(t, "evil")
+
+	if err := runWorkspaceApply(discardLogger(), io.Discard, evil, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("runWorkspaceApply(evil) = %v, want zfs.ErrPathEscape", err)
+	}
+	if err := runWorkspaceServiceAdd(t.Context(), discardLogger(), io.Discard, evil, []string{"app"}, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("runWorkspaceServiceAdd(evil) = %v, want zfs.ErrPathEscape", err)
+	}
+	if err := runWorkspaceServiceRm(t.Context(), discardLogger(), io.Discard, evil, []string{"app"}, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("runWorkspaceServiceRm(evil) = %v, want zfs.ErrPathEscape", err)
+	}
+	if err := runWorkspaceRm(discardLogger(), []string{"evil"}); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("runWorkspaceRm(evil) = %v, want zfs.ErrPathEscape", err)
+	}
+
+	if zfs.Exists(filepath.Join(outside, "CLAUDE.md")) {
+		t.Fatal("CLAUDE.md was written outside workspace")
+	}
+	if zfs.Exists(filepath.Join(outside, "src")) {
+		t.Fatal("src checkout was created outside workspace")
+	}
+	if !zfs.Exists(keep) {
+		t.Fatal("outside keep.txt was deleted")
+	}
+}
+
+func TestRunWorkspaceService_refusesSymlinkedSrcEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.txt")
+	mustWrite(t, keep, "keep\n")
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+service "go" "app" {
+  src { path = "." }
+  runtime { cmd = ["./app"] }
+}
+`)
+	mustWrite(t, filepath.Join(root, "main.go"), "package main\n")
+	gitRun(t, root, "init", "-q", "-b", "main")
+	gitRun(t, root, "add", "-A")
+	gitRun(t, root, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
+
+	proj := invocation.NewProject(root)
+	wsSrcLink := mustWorkspaceName(t, "src_link")
+	if err := proj.Workspace(wsSrcLink).Create(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(outside, filepath.Join(proj.Workspace(wsSrcLink).Dir(), "src")); err != nil {
+		t.Fatal(err)
+	}
+
+	wsAppLink := mustWorkspaceName(t, "app_link")
+	if err := proj.Workspace(wsAppLink).Create(); err != nil {
+		t.Fatal(err)
+	}
+	mustDir(t, filepath.Join(proj.Workspace(wsAppLink).Dir(), "src"))
+	if err := zfs.Symlink(outside, filepath.Join(proj.Workspace(wsAppLink).Dir(), "src", "app")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	for _, wsName := range []invocation.WorkspaceName{wsSrcLink, wsAppLink} {
+		if err := runWorkspaceServiceAdd(t.Context(), discardLogger(), io.Discard, wsName, []string{"app"}, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
+			t.Errorf("runWorkspaceServiceAdd(%s) = %v, want zfs.ErrPathEscape", wsName.Name(), err)
+		}
+		if err := runWorkspaceServiceRm(t.Context(), discardLogger(), io.Discard, wsName, []string{"app"}, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
+			t.Errorf("runWorkspaceServiceRm(%s) = %v, want zfs.ErrPathEscape", wsName.Name(), err)
+		}
+	}
+	if !zfs.Exists(keep) {
+		t.Fatal("outside keep.txt was deleted")
+	}
+	if zfs.Exists(filepath.Join(outside, "app")) {
+		t.Fatal("worktree was created outside workspace")
 	}
 }
 

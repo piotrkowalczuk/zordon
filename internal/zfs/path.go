@@ -107,32 +107,16 @@ func (d *PathDraft) SetRaw(raw string) {
 // relative and absolute anchors.
 func (d *PathDraft) EnsureReal() error {
 	if d.Base != "" && d.RealBase == "" {
-		base := d.Base
-		if !filepath.IsAbs(base) {
-			absBase, err := filepath.Abs(base)
-			if err != nil {
-				return fmt.Errorf("zfs: resolve %s: %w", d.Base, err)
-			}
-			base = absBase
-		}
-		rb, err := EvalExisting(base)
+		rb, err := evalExistingAbs(d.Base)
 		if err != nil {
-			return fmt.Errorf("zfs: resolve %s: %w", d.Base, err)
+			return err
 		}
 		d.RealBase = rb
 	}
 	if d.Path != "" && d.Real == "" {
-		p := d.Path
-		if !filepath.IsAbs(p) {
-			absP, err := filepath.Abs(p)
-			if err != nil {
-				return fmt.Errorf("zfs: resolve %q: %w", d.Raw, err)
-			}
-			p = absP
-		}
-		rp, err := EvalExisting(p)
+		rp, err := evalExistingAbs(d.Path)
 		if err != nil {
-			return fmt.Errorf("zfs: resolve %q: %w", d.Raw, err)
+			return err
 		}
 		d.Real = rp
 	}
@@ -290,7 +274,7 @@ func ConfinedRelative() PathStrategy {
 // ConfinedChild is a preset for a single direct child entry (no separators)
 // strictly beneath Base, lexically and through symlinks.
 func ConfinedChild() PathStrategy {
-	return PathStrategies{RequireNonEmpty(), SingleSegment(), Confine(), StrictDescendant()}
+	return PathStrategies{RequireNonEmpty(), SingleSegment(), Confine(), DirectChild()}
 }
 
 // TrimSpace strips leading and trailing whitespace from the raw input.
@@ -402,18 +386,47 @@ func StrictDescendant() PathStrategy {
 	})
 }
 
+// DirectChild requires the path to be an immediate child of Base (depth 1),
+// both lexically and after symlink evaluation.
+func DirectChild() PathStrategy {
+	return PathStrategyFunc(func(d *PathDraft) error {
+		if d.Base == "" {
+			panic("zfs: DirectChild requires a PathBuilder with non-empty base")
+		}
+		base, target, err := alignAnchors(d.Base, d.Path)
+		if err != nil {
+			return err
+		}
+		if target == "" || target == base || filepath.Dir(target) != base {
+			return fmt.Errorf("zfs: %q: %w %s", d.Raw, ErrPathEscape, d.Base)
+		}
+		if err := d.EnsureReal(); err != nil {
+			return err
+		}
+		if d.Real == d.RealBase || filepath.Dir(d.Real) != d.RealBase {
+			return fmt.Errorf("zfs: %q resolves to %s: %w %s", d.Raw, d.Real, ErrPathEscape, d.RealBase)
+		}
+		return nil
+	})
+}
+
 // DenyNames rejects paths whose final segment matches any of names
 // (case-insensitively, so reserved names cannot be bypassed on
-// case-insensitive filesystems). When symlinks have been resolved, the
-// resolved final segment is checked as well.
+// case-insensitive filesystems). Evaluates symlinks so an alias resolving to a
+// reserved name is rejected regardless of strategy order.
 func DenyNames(names ...string) PathStrategy {
 	denied := slices.Clone(names)
 	return PathStrategyFunc(func(d *PathDraft) error {
-		base := filepath.Base(d.Path)
-		for _, name := range denied {
-			if strings.EqualFold(base, name) {
-				return fmt.Errorf("zfs: %q is reserved: %w", base, ErrDeniedPath)
+		if d.Path != "" {
+			base := filepath.Base(d.Path)
+			for _, name := range denied {
+				if strings.EqualFold(base, name) {
+					return fmt.Errorf("zfs: %q is reserved: %w", base, ErrDeniedPath)
+				}
 			}
+		}
+		if err := d.EnsureReal(); err != nil {
+			return err
 		}
 		if d.Real != "" {
 			realBase := filepath.Base(d.Real)
@@ -439,11 +452,14 @@ func DenySubtree(dir, reason string) PathStrategy {
 		if err := d.EnsureReal(); err != nil {
 			return err
 		}
-		realDir := evalOrClean(dir)
+		realDir, err := evalExistingAbs(dir)
+		if err != nil {
+			return err
+		}
 		if d.RealBase != "" && Within(realDir, d.RealBase) {
 			return nil
 		}
-		if Within(realDir, d.Real) {
+		if d.Real != "" && Within(realDir, d.Real) {
 			if reason != "" {
 				return fmt.Errorf("zfs: %q writes into %s (%s): %w", d.Raw, realDir, reason, ErrDeniedPath)
 			}
@@ -462,8 +478,11 @@ func DenyFile(path, reason string) PathStrategy {
 		if err := d.EnsureReal(); err != nil {
 			return err
 		}
-		realFile := evalOrClean(path)
-		if d.Real == realFile {
+		realFile, err := evalExistingAbs(path)
+		if err != nil {
+			return err
+		}
+		if d.Real != "" && d.Real == realFile {
 			if reason != "" {
 				return fmt.Errorf("zfs: %q targets %s (%s): %w", d.Raw, realFile, reason, ErrDeniedPath)
 			}
@@ -543,14 +562,17 @@ func alignAnchors(base, target string) (string, string, error) {
 	return base, target, nil
 }
 
-func evalOrClean(p string) string {
+func evalExistingAbs(p string) (string, error) {
 	if !filepath.IsAbs(p) {
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", fmt.Errorf("zfs: resolve %s: %w", p, err)
 		}
+		p = abs
 	}
-	if r, err := EvalExisting(p); err == nil {
-		return r
+	r, err := EvalExisting(p)
+	if err != nil {
+		return "", fmt.Errorf("zfs: resolve %s: %w", p, err)
 	}
-	return filepath.Clean(p)
+	return r, nil
 }

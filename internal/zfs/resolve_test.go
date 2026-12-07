@@ -177,3 +177,52 @@ func TestEvalExisting_danglingSymlinks(t *testing.T) {
 		t.Fatal("EvalExisting on cyclic dangling symlink succeeded, want error")
 	}
 }
+
+func TestEvalExisting_danglingSymlinkWithDotDotAndRegularFile(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	outsideSub := filepath.Join(outside, "sub")
+	if err := EnsureDir(outsideSub); err != nil {
+		t.Fatal(err)
+	}
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// POSIX resolves "a" before "..", so "a/../missing" lands in outside/missing,
+	// not base/missing.
+	if err := Symlink(outsideSub, filepath.Join(base, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.FromSlash("a/../missing"), filepath.Join(base, "dotdot-escape")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := EvalExisting(filepath.Join(base, "dotdot-escape"))
+	if err != nil {
+		t.Fatalf("EvalExisting(dotdot-escape): %v", err)
+	}
+	if want := filepath.Join(realOutside, "missing"); got != want {
+		t.Errorf("EvalExisting(dotdot-escape) = %q, want %q", got, want)
+	}
+
+	// Traversing ".." past a missing component cannot pretend to land back in base.
+	missingDotDot := outside + string(filepath.Separator) + filepath.FromSlash("nonexistent/../ok")
+	if err := Symlink(missingDotDot, filepath.Join(base, "missing-dotdot")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EvalExisting(filepath.Join(base, "missing-dotdot")); err == nil {
+		t.Error("EvalExisting(missing-dotdot) succeeded, want error")
+	}
+
+	// Traversing through a regular file via a symlink must fail.
+	if err := AtomicWrite(filepath.Join(base, "plain"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join("plain", "child"), filepath.Join(base, "through-file")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EvalExisting(filepath.Join(base, "through-file")); err == nil {
+		t.Error("EvalExisting(through-file) succeeded, want error")
+	}
+}

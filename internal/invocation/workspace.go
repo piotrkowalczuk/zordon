@@ -188,8 +188,23 @@ func (w Workspace) StateDir() string {
 	return filepath.Join(w.project.WorkspacesDir(), name)
 }
 
+// Path returns the validated zfs.Path for this workspace's working directory:
+// the project root for "main", or a confined child under <root>/workspaces for
+// a named workspace (rejecting symlink escapes and reserved aliases).
+func (w Workspace) Path() (zfs.Path, error) {
+	root := w.project.revealRoot()
+	if w.name.IsMain() {
+		return zfs.NewPathBuilder(root).Build()
+	}
+	return w.project.workspacePathBuilder().Build(w.name.Name())
+}
+
 func (w Workspace) Exists() bool {
-	return zfs.Exists(w.Dir())
+	p, err := w.Path()
+	if err != nil {
+		return false
+	}
+	return p.Exists()
 }
 
 // Create materializes a named workspace directory and writes its .workspace marker.
@@ -198,7 +213,7 @@ func (w Workspace) Create() error {
 	if w.name.IsMain() {
 		return fmt.Errorf("invocation: %w", ErrMainWorkspace)
 	}
-	dir, err := w.project.workspacePathBuilder().Build(w.name.Name())
+	dir, err := w.Path()
 	if err != nil {
 		return err
 	}
@@ -221,7 +236,7 @@ func (w Workspace) Remove() error {
 	if w.name.IsMain() {
 		return fmt.Errorf("invocation: %w", ErrMainWorkspace)
 	}
-	dir, err := w.project.workspacePathBuilder().Build(w.name.Name())
+	dir, err := w.Path()
 	if err != nil {
 		return err
 	}
@@ -241,7 +256,11 @@ func (w Workspace) Invocation() (*InvocationState, error) {
 		return nil, fmt.Errorf("invocation: %w at %s", ErrNoAlphasfile, absRoot)
 	}
 	ws := NewProject(absRoot).Workspace(w.name)
-	return build(ws.Dir(), absRoot, ws.name.Name()), nil
+	dir, err := ws.Path()
+	if err != nil {
+		return nil, err
+	}
+	return build(dir.String(), absRoot, ws.name.Name()), nil
 }
 
 func (p Project) revealRoot() string {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
@@ -140,7 +141,7 @@ func workspaceFileBuilder(inv *invocation.InvocationState, protected []string) z
 	}
 	// In main the workspace dir is the project root, so the whole workspaces/
 	// tree sits underneath it — and none of it is main's to write to.
-	if inv.Workspace == invocation.MainWorkspace {
+	if strings.EqualFold(inv.Workspace, invocation.MainWorkspace) {
 		rules = append(rules, zfs.DenySubtree(inv.Project().WorkspacesDir(), "belongs to the workspaces themselves"))
 	}
 	for _, sub := range reservedStateDirs {

@@ -82,6 +82,31 @@ func TestZordonHome_defaultsToUserHomeZordon(t *testing.T) {
 	}
 }
 
+func TestZordonHome_expandsTildeAndTrimsWhitespace(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal("UserHomeDir unavailable on this platform")
+	}
+
+	cases := map[string]struct {
+		override string
+		want     string
+	}{
+		"tilde root":      {override: "~", want: filepath.Clean(home)},
+		"tilde subdir":    {override: "~/custom", want: filepath.Join(home, "custom")},
+		"padded tilde":    {override: "  ~/spaced  ", want: filepath.Join(home, "spaced")},
+		"whitespace only": {override: "   ", want: filepath.Join(home, ".zordon")},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := ZordonHome(c.override); got != c.want {
+				t.Errorf("ZordonHome(%q) = %q, want %q", c.override, got, c.want)
+			}
+		})
+	}
+}
+
 func TestFileDescriptor_setAndValidate(t *testing.T) {
 	cases := map[string]struct {
 		in      string

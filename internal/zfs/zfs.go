@@ -463,11 +463,15 @@ func SystemTempDir() string { return os.TempDir() }
 // prefix), not by this function — keeps env reads out of business
 // logic.
 func ZordonHome(override string) string {
-	if override != "" {
-		if abs, err := filepath.Abs(override); err == nil {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		p, err := NewPathBuilder("", UserPath()).Build(trimmed)
+		if err != nil {
+			return ""
+		}
+		if abs, err := filepath.Abs(p.String()); err == nil {
 			return abs
 		}
-		return filepath.Clean(override)
+		return p.String()
 	}
 	h, err := os.UserHomeDir()
 	if err != nil {
@@ -522,54 +526,15 @@ func Resolve(base, rel string) (path string, ok bool) {
 // wants to see through symlinks cannot use it directly. Pair this with Within
 // to ask "where does this path REALLY land?" rather than "what does it spell?".
 func EvalExisting(path string) (string, error) {
-	const maxSymlinkHops = 40
-	path = filepath.Clean(path)
-	rest := ""
-	hops := 0
-	for {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			if rest == "" {
-				return resolved, nil
-			}
-			return filepath.Join(resolved, rest), nil
-		}
-		if !IsMissingErr(err) {
-			return "", err
-		}
-		// filepath.EvalSymlinks returns ErrNotExist for a dangling symlink
-		// too. Follow the link itself so containment checks see where it
-		// points instead of treating it as a missing regular entry.
-		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			hops++
-			if hops > maxSymlinkHops {
-				return "", fmt.Errorf("zfs: too many symlinks resolving %s", path)
-			}
-			target, rerr := os.Readlink(path)
-			if rerr != nil {
-				return "", rerr
-			}
-			if !filepath.IsAbs(target) {
-				dir := filepath.Dir(path)
-				if realDir, derr := filepath.EvalSymlinks(dir); derr == nil {
-					dir = realDir
-				}
-				target = filepath.Join(dir, target)
-			}
-			if rest != "" {
-				target = filepath.Join(target, rest)
-			}
-			path = filepath.Clean(target)
-			rest = ""
-			continue
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return filepath.Join(path, rest), nil
-		}
-		rest = filepath.Join(filepath.Base(path), rest)
-		path = parent
+	if path == "" {
+		return ".", nil
 	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, nil
+	} else if !IsMissingErr(err) {
+		return "", err
+	}
+	return evalExistingWalk(path)
 }
 
 // Within reports whether path is base itself or lies beneath it. Both are
@@ -855,4 +820,107 @@ func readLockPID(f *os.File) int {
 		return 0
 	}
 	return pid
+}
+
+// evalExistingWalk resolves symlinks left-to-right across existing components
+// and appends any non-existent tail. Resolving component-by-component avoids
+// collapsing "symlink/.." lexically before seeing where "symlink" leads.
+func evalExistingWalk(path string) (string, error) {
+	const maxSymlinkHops = 40
+
+	cur, queue := splitPathSegments(path)
+	hops := 0
+	missing := false
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+
+		switch seg {
+		case ".":
+			if cur == "" {
+				cur = "."
+			}
+			continue
+		case "..":
+			if missing {
+				return "", fmt.Errorf("zfs: %s traverses missing component before '..': %w", path, os.ErrNotExist)
+			}
+			cur = stepParent(cur)
+			continue
+		}
+
+		if missing {
+			cur = filepath.Join(cur, seg)
+			continue
+		}
+
+		next := seg
+		if cur != "" {
+			next = filepath.Join(cur, seg)
+		}
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if IsMissingErr(err) {
+				cur = next
+				missing = true
+				continue
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("zfs: too many symlinks resolving %s", path)
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			tAnchor, tSegs := splitPathSegments(target)
+			if tAnchor != "" {
+				cur = tAnchor
+			}
+			queue = append(tSegs, queue...)
+			continue
+		}
+		if len(queue) > 0 && !fi.IsDir() {
+			return "", &os.PathError{Op: "lstat", Path: next, Err: syscall.ENOTDIR}
+		}
+		cur = next
+	}
+	if cur == "" {
+		return ".", nil
+	}
+	return cur, nil
+}
+
+func splitPathSegments(p string) (anchor string, segs []string) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		anchor = vol + string(filepath.Separator)
+	} else {
+		anchor = vol
+	}
+	start := 0
+	for i := 0; i <= len(rest); i++ {
+		if i == len(rest) || os.IsPathSeparator(rest[i]) {
+			if i > start {
+				segs = append(segs, rest[start:i])
+			}
+			start = i + 1
+		}
+	}
+	return anchor, segs
+}
+
+func stepParent(cur string) string {
+	if cur == "" || cur == "." {
+		return ".."
+	}
+	if cur == ".." || strings.HasSuffix(cur, string(filepath.Separator)+"..") {
+		return filepath.Join(cur, "..")
+	}
+	return filepath.Dir(cur)
 }

@@ -2,6 +2,7 @@ package alphasfile
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -762,6 +763,40 @@ func TestConfined_relativeRoot(t *testing.T) {
 				t.Errorf("confined(%q, %q) = %v, want %v", root, c.path, got, c.want)
 			}
 		})
+	}
+}
+
+func TestNewIdentitySource_normalizesHome(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal("UserHomeDir unavailable on this platform")
+	}
+
+	srcTilde, err := newIdentitySource(LoadOptions{Home: "  ~/custom-zordon  "})
+	if err != nil {
+		t.Fatalf("newIdentitySource(tilde): %v", err)
+	}
+	if want := filepath.Join(home, "custom-zordon"); srcTilde.opts.Home != want {
+		t.Errorf("Home = %q, want %q", srcTilde.opts.Home, want)
+	}
+
+	srcBlank, err := newIdentitySource(LoadOptions{Home: "   "})
+	if err != nil {
+		t.Fatalf("newIdentitySource(blank): %v", err)
+	}
+	if srcBlank.opts.Home != "" {
+		t.Errorf("Home = %q, want empty", srcBlank.opts.Home)
+	}
+
+	srcRel, err := newIdentitySource(LoadOptions{Home: ".zordon"})
+	if err != nil {
+		t.Fatalf("newIdentitySource(rel): %v", err)
+	}
+	if !filepath.IsAbs(srcRel.opts.Home) {
+		t.Errorf("Home = %q, want absolute", srcRel.opts.Home)
 	}
 }
 

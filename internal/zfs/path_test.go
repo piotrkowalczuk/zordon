@@ -411,3 +411,79 @@ func TestPathBuilder_Build_danglingSymlinksAndReservedAlias(t *testing.T) {
 		t.Errorf("Build(alias-main) = %v, want ErrDeniedPath", err)
 	}
 }
+
+func TestPathBuilder_Build_denyNamesOrderIndependent(t *testing.T) {
+	base := t.TempDir()
+	if err := EnsureDir(filepath.Join(base, "main")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink("main", filepath.Join(base, "alias-main")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink("MAIN", filepath.Join(base, "alias-upper")); err != nil {
+		t.Fatal(err)
+	}
+
+	// DenyNames placed before Confine must still evaluate symlinks.
+	b := NewPathBuilder(base, DenyNames("main"), ConfinedChild())
+	for _, name := range []string{"alias-main", "alias-upper"} {
+		if _, err := b.Build(name); !errors.Is(err, ErrDeniedPath) {
+			t.Errorf("Build(%q) = %v, want ErrDeniedPath", name, err)
+		}
+	}
+}
+
+func TestPathBuilder_Build_directChildRejectsNestedAndDotDotSymlinks(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	if err := EnsureDir(filepath.Join(outside, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "main", "var")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "other", "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join("main", "var"), filepath.Join(base, "into-main-sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join("MAIN", "missing-sub"), filepath.Join(base, "into-upper-main-sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join("other", "sub"), filepath.Join(base, "into-other-sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(outside, "sub"), filepath.Join(base, "outlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.FromSlash("outlink/../missing"), filepath.Join(base, "dotdot-escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink("other", filepath.Join(base, "sibling-alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(base, ConfinedChild(), DenyNames("main"))
+
+	if _, err := b.Build("feature"); err != nil {
+		t.Fatalf("Build(feature): %v", err)
+	}
+	if _, err := b.Build("sibling-alias"); err != nil {
+		t.Fatalf("Build(sibling-alias): %v", err)
+	}
+	for _, name := range []string{"into-main-sub", "into-upper-main-sub", "into-other-sub", "dotdot-escape"} {
+		if _, err := b.Build(name); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Build(%q) = %v, want ErrPathEscape", name, err)
+		}
+	}
+}
+
+func TestPathBuilder_DirectChild_panicsWithoutBase(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("DirectChild() without base did not panic")
+		}
+	}()
+	_, _ = NewPathBuilder("", DirectChild()).Build("foo")
+}

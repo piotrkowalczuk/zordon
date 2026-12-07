@@ -119,12 +119,18 @@ type reqScope struct {
 }
 
 func newIdentitySource(opts LoadOptions) (*identitySource, error) {
-	if opts.Home != "" && !filepath.IsAbs(opts.Home) {
-		absHome, err := filepath.Abs(opts.Home)
+	if trimmed := strings.TrimSpace(opts.Home); trimmed != "" {
+		p, err := zfs.NewPathBuilder("", zfs.UserPath()).Build(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("alphasfile: resolve home %q: %w", opts.Home, err)
+		}
+		absHome, err := filepath.Abs(p.String())
 		if err != nil {
 			return nil, fmt.Errorf("alphasfile: resolve home %q: %w", opts.Home, err)
 		}
 		opts.Home = absHome
+	} else {
+		opts.Home = ""
 	}
 	lock, err := readLock(opts.LockPath)
 	if err != nil {

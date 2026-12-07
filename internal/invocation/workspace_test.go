@@ -281,14 +281,24 @@ func TestWorkspace_zeroPanics(t *testing.T) {
 
 func TestWorkspace_Create_andRemove_refusesSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
+	writeAlphasfile(t, root)
 	outside := t.TempDir()
+	outsideSub := filepath.Join(outside, "sub")
+	if err := zfs.EnsureDir(outsideSub); err != nil {
+		t.Fatal(err)
+	}
 	keep := filepath.Join(outside, "keep.txt")
 	if err := zfs.AtomicWrite(keep, []byte("keep\n")); err != nil {
 		t.Fatal(err)
 	}
 
 	proj := NewProject(root)
-	if err := zfs.EnsureDir(proj.WorkspacesDir()); err != nil {
+	mainVar := filepath.Join(proj.WorkspacesDir(), MainWorkspace, "var")
+	if err := zfs.EnsureDir(mainVar); err != nil {
+		t.Fatal(err)
+	}
+	mainKeep := filepath.Join(mainVar, "state.txt")
+	if err := zfs.AtomicWrite(mainKeep, []byte("keep\n")); err != nil {
 		t.Fatal(err)
 	}
 	if err := zfs.Symlink(outside, filepath.Join(proj.WorkspacesDir(), "evil")); err != nil {
@@ -300,35 +310,62 @@ func TestWorkspace_Create_andRemove_refusesSymlinkEscape(t *testing.T) {
 	if err := zfs.Symlink(MainWorkspace, filepath.Join(proj.WorkspacesDir(), "alias")); err != nil {
 		t.Fatal(err)
 	}
-
-	ws := proj.Workspace(mustParseWorkspaceName(t, "evil"))
-	if err := ws.Create(); !errors.Is(err, zfs.ErrPathEscape) {
-		t.Errorf("Create() on escaping symlink = %v, want zfs.ErrPathEscape", err)
+	if err := zfs.Symlink(filepath.Join(MainWorkspace, "var"), filepath.Join(proj.WorkspacesDir(), "main_sub")); err != nil {
+		t.Fatal(err)
 	}
-	if err := ws.Remove(); !errors.Is(err, zfs.ErrPathEscape) {
-		t.Errorf("Remove() on escaping symlink = %v, want zfs.ErrPathEscape", err)
+	if err := zfs.Symlink(filepath.Join("MAIN", "missing"), filepath.Join(proj.WorkspacesDir(), "main_upper_sub")); err != nil {
+		t.Fatal(err)
 	}
-
-	dangling := proj.Workspace(mustParseWorkspaceName(t, "dangling"))
-	if err := dangling.Create(); !errors.Is(err, zfs.ErrPathEscape) {
-		t.Errorf("Create() on dangling escaping symlink = %v, want zfs.ErrPathEscape", err)
+	if err := zfs.Symlink(outsideSub, filepath.Join(proj.WorkspacesDir(), "outsub")); err != nil {
+		t.Fatal(err)
 	}
-	if err := dangling.Remove(); !errors.Is(err, zfs.ErrPathEscape) {
-		t.Errorf("Remove() on dangling escaping symlink = %v, want zfs.ErrPathEscape", err)
+	if err := zfs.Symlink(filepath.FromSlash("outsub/../missing"), filepath.Join(proj.WorkspacesDir(), "dotdot_escape")); err != nil {
+		t.Fatal(err)
 	}
 
-	alias := proj.Workspace(mustParseWorkspaceName(t, "alias"))
-	if err := alias.Create(); !errors.Is(err, zfs.ErrDeniedPath) {
-		t.Errorf("Create() on symlink to main = %v, want zfs.ErrDeniedPath", err)
+	cases := map[string]struct {
+		name    string
+		wantErr error
+	}{
+		"escaping symlink":        {name: "evil", wantErr: zfs.ErrPathEscape},
+		"dangling escape":         {name: "dangling", wantErr: zfs.ErrPathEscape},
+		"symlink to main":         {name: "alias", wantErr: zfs.ErrDeniedPath},
+		"symlink into main sub":   {name: "main_sub", wantErr: zfs.ErrPathEscape},
+		"dangling into MAIN sub":  {name: "main_upper_sub", wantErr: zfs.ErrPathEscape},
+		"dotdot through out link": {name: "dotdot_escape", wantErr: zfs.ErrPathEscape},
 	}
-	if err := alias.Remove(); !errors.Is(err, zfs.ErrDeniedPath) {
-		t.Errorf("Remove() on symlink to main = %v, want zfs.ErrDeniedPath", err)
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			ws := proj.Workspace(mustParseWorkspaceName(t, c.name))
+			if _, err := ws.Path(); !errors.Is(err, c.wantErr) {
+				t.Errorf("Path() = %v, want %v", err, c.wantErr)
+			}
+			if ws.Exists() {
+				t.Errorf("Exists() = true, want false")
+			}
+			if err := ws.Create(); !errors.Is(err, c.wantErr) {
+				t.Errorf("Create() = %v, want %v", err, c.wantErr)
+			}
+			if err := ws.Remove(); !errors.Is(err, c.wantErr) {
+				t.Errorf("Remove() = %v, want %v", err, c.wantErr)
+			}
+			if _, err := ws.Invocation(); !errors.Is(err, c.wantErr) {
+				t.Errorf("Invocation() = %v, want %v", err, c.wantErr)
+			}
+		})
 	}
 	if !zfs.Exists(keep) {
 		t.Fatal("outside target file was deleted")
 	}
 	if zfs.Exists(filepath.Join(outside, WorkspaceMarker)) {
 		t.Fatal("workspace marker was written outside project")
+	}
+	if !zfs.Exists(mainKeep) {
+		t.Fatal("main workspace state was deleted")
+	}
+	if zfs.Exists(filepath.Join(mainVar, WorkspaceMarker)) {
+		t.Fatal("workspace marker was written into main workspace state")
 	}
 }
 
