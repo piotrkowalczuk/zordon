@@ -65,13 +65,13 @@ func TestWorkspaceName_Set(t *testing.T) {
 		wantMain bool
 		wantErr  bool
 	}{
-		"empty normalizes to main": {raw: "", wantName: MainWorkspace, wantMain: true},
-		"main":                     {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
-		"main mixed case":          {raw: "Main", wantErr: true},
-		"main upper case":          {raw: "MAIN", wantErr: true},
-		"named":                    {raw: "feat-1_a", wantName: "feat-1_a"},
-		"traversal":                {raw: "..", wantErr: true},
-		"slash":                    {raw: "a/b", wantErr: true},
+		"empty":           {raw: "", wantErr: true},
+		"main":            {raw: MainWorkspace, wantName: MainWorkspace, wantMain: true},
+		"main mixed case": {raw: "Main", wantErr: true},
+		"main upper case": {raw: "MAIN", wantErr: true},
+		"named":           {raw: "feat-1_a", wantName: "feat-1_a"},
+		"traversal":       {raw: "..", wantErr: true},
+		"slash":           {raw: "a/b", wantErr: true},
 	}
 
 	for hint, c := range cases {
@@ -81,6 +81,9 @@ func TestWorkspaceName_Set(t *testing.T) {
 			if c.wantErr {
 				if err == nil {
 					t.Fatalf("Set(%q) succeeded, want error", c.raw)
+				}
+				if ws.IsSet() {
+					t.Errorf("IsSet() = true after failed Set(%q), want false", c.raw)
 				}
 				return
 			}

@@ -19,7 +19,8 @@ var (
 // WorkspaceName is a validated workspace identifier: either MainWorkspace
 // ("main", also represented by the zero value) or a named label matching
 // [A-Za-z0-9_-]+. Implements flag.Value so cmd/ binaries bind it directly as a
-// flag.
+// flag; Set rejects empty strings so an unset or empty flag cannot masquerade
+// as an explicit main workspace selection.
 //
 // Because the underlying field is unexported, callers outside package
 // invocation cannot construct an unvalidated name.
@@ -28,7 +29,6 @@ type WorkspaceName struct {
 }
 
 // ParseWorkspaceName validates a non-empty workspace name ([A-Za-z0-9_-]+).
-// Unlike Set (flag.Value), an empty string is rejected.
 func ParseWorkspaceName(s string) (WorkspaceName, error) {
 	if s == "" {
 		return WorkspaceName{}, errors.New("invocation: workspace name cannot be empty")
@@ -52,14 +52,11 @@ func (w *WorkspaceName) String() string {
 }
 
 func (w *WorkspaceName) Set(s string) error {
-	if s == "" {
-		w.name = MainWorkspace
-		return nil
-	}
-	if err := validateWorkspaceName(s); err != nil {
+	parsed, err := ParseWorkspaceName(s)
+	if err != nil {
 		return err
 	}
-	w.name = s
+	*w = parsed
 	return nil
 }
 

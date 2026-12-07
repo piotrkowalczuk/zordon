@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 )
@@ -76,11 +77,11 @@ type InvocationState struct {
 // uses the live src tree in place). In named workspaces: nil OwnedServices ⇒
 // legacy "all owned" default (struct-literal callers in tests); non-nil ⇒
 // explicit set membership (the production path, populated from disk in
-// build()). The MainWorkspace check uses the literal "main" string only —
-// an empty Workspace is treated as a (degenerate) named workspace, matching
-// the historical eval semantics relied on by oracle tests.
+// build()). MainWorkspace is matched case-insensitively; an empty Workspace is
+// still treated as a (degenerate) named workspace, matching the historical
+// eval semantics relied on by oracle tests.
 func (i *InvocationState) OwnsService(svc string) bool {
-	if i == nil || i.Workspace == MainWorkspace {
+	if i == nil || strings.EqualFold(i.Workspace, MainWorkspace) {
 		return false
 	}
 	if i.OwnedServices == nil {
@@ -93,6 +94,25 @@ func (i *InvocationState) OwnsService(svc string) bool {
 // this invocation.
 func (i *InvocationState) CheckoutPath(svc string) string {
 	return filepath.Join(i.StateDir, "src", svc)
+}
+
+// ConfinedStatePath builds a relative path inside StateDir, rejecting absolute
+// segments, parent traversal, and symlink escapes out of StateDir.
+func (i *InvocationState) ConfinedStatePath(parts ...string) (zfs.Path, error) {
+	if i == nil || strings.TrimSpace(i.StateDir) == "" {
+		return zfs.Path{}, errors.New("invocation: state directory is empty")
+	}
+	return zfs.NewPathBuilder(i.StateDir, zfs.ConfinedRelative()).Build(parts...)
+}
+
+// ConfinedCheckoutPath builds <StateDir>/src/<svc>, validating that src stays
+// inside StateDir and the service checkout stays strictly beneath src.
+func (i *InvocationState) ConfinedCheckoutPath(svc string) (zfs.Path, error) {
+	srcDir, err := i.ConfinedStatePath("src")
+	if err != nil {
+		return zfs.Path{}, err
+	}
+	return zfs.NewPathBuilder(srcDir.String(), zfs.ConfinedRelative()).Build(filepath.FromSlash(svc))
 }
 
 // BinDir is where build outputs land for this invocation — deliberately
@@ -134,82 +154,56 @@ func (i *InvocationState) SocketPath() string {
 // AlphaLogPath lives in the (in-tree) state dir.
 func (i *InvocationState) AlphaLogPath() string { return filepath.Join(i.StateDir, "alpha.log") }
 
-// workspaceBoundary walks up from cwd to the nearest workspace boundary: a dir
-// directly under `workspaces/` (path-authoritative) or one carrying a
-// .workspace marker. Returns that dir and its name; ok=false (workspace "main")
-// if the filesystem root is reached without crossing one.
-//
-// The boundary is what makes `.workspace` load-bearing: it is checked at EVERY
-// level of the climb, not just at cwd, so running from anywhere inside a
-// workspace subtree (a service checkout, a nested dir) resolves to that
-// workspace — and, being the first boundary hit, it shadows any Alphasfile that
-// lives deeper (e.g. one a checked-out service repo carries).
-func workspaceBoundary(cwd string) (wsDir, workspace string, ok bool) {
-	for d := filepath.Clean(cwd); ; {
-		if filepath.Base(filepath.Dir(d)) == WorkspacesDirName || zfs.Exists(filepath.Join(d, WorkspaceMarker)) {
-			return d, filepath.Base(d), true
-		}
-		parent := filepath.Dir(d)
-		if parent == d {
-			return "", MainWorkspace, false
-		}
-		d = parent
-	}
-}
-
 // ResolveInvocation walks up from cwd to determine the run's identity, the way
 // git resolves a repo from any subdir:
 //
 //   - workspace: the nearest ancestor workspace boundary (workspaceBoundary);
 //     "main" if none.
-//   - root: the nearest Alphasfile AT OR ABOVE that boundary (or at/above cwd
-//     when there is no boundary). Searching from the boundary — never below it
-//     — is what stops a service checkout's own Alphasfile from being adopted as
-//     a project root and materializing a nested stack (issue #73).
+//   - root: the nearest Alphasfile strictly above that boundary (or at/above
+//     cwd when there is no boundary). Searching strictly above the boundary
+//     stops a service checkout's or rogue workspace Alphasfile from being
+//     adopted as a project root and materializing a nested stack (issue #73).
 //   - invocationDir: the instance-identity seed (FsHash). It is the workspace
 //     dir when in a workspace, else the root — so EVERY subdir of a project
 //     resolves to the same instance instead of forking one per cwd.
 //
-// Errors only when no Alphasfile exists at or above the resolved start.
+// Named workspace boundaries are validated for syntax, reserved/main collision,
+// and symlink confinement before returning.
 func ResolveInvocation(cwd string) (root, workspace, invocationDir string, err error) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return "", "", "", err
 	}
-	wsDir, ws, inWorkspace := workspaceBoundary(abs)
-	start := abs
-	invocationDir = abs
+	wsDir, wsRoot, inWorkspace := workspaceBoundary(abs)
 	if inWorkspace {
-		start = wsDir
-		invocationDir = wsDir
-	}
-	for d := start; ; {
-		if zfs.Exists(filepath.Join(d, AlphasfileName)) {
-			if !inWorkspace {
-				invocationDir = d
+		wsName, err := ParseWorkspaceName(filepath.Base(wsDir))
+		if err != nil {
+			return "", "", "", err
+		}
+		if wsName.IsMain() {
+			return "", "", "", fmt.Errorf("invocation: %w (%s is the %q state directory, not a named workspace; run from %s instead)", ErrMainWorkspace, wsDir, MainWorkspace, wsRoot)
+		}
+		wsPath, err := NewProject(wsRoot).Workspace(wsName).Path()
+		if err != nil {
+			return "", "", "", err
+		}
+		if wsDir != wsPath.String() {
+			if _, err := zfs.NewPathBuilder(wsRoot, zfs.Confine(), zfs.StrictDescendant()).Check(wsDir); err != nil {
+				return "", "", "", err
 			}
-			return d, ws, invocationDir, nil
+		}
+		return wsRoot, wsName.Name(), wsDir, nil
+	}
+	for d := abs; ; {
+		if zfs.Exists(filepath.Join(d, AlphasfileName)) {
+			return d, MainWorkspace, d, nil
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
-			return "", "", "", fmt.Errorf("invocation: %w at or above %s", ErrNoAlphasfile, start)
+			return "", "", "", fmt.Errorf("invocation: %w at or above %s", ErrNoAlphasfile, abs)
 		}
 		d = parent
 	}
-}
-
-// shortSum returns the first 16 hex chars of sha256(parts joined by 0-byte).
-// Joining with NUL keeps boundaries unambiguous so two distinct inputs can
-// never collide by concatenation.
-func shortSum(parts ...[]byte) string {
-	h := sha256.New()
-	for i, p := range parts {
-		if i > 0 {
-			h.Write([]byte{0})
-		}
-		h.Write(p)
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // NewInvocationState builds the leaf invocation for a run started from cwd. It
@@ -248,6 +242,53 @@ func ConfigHash(afBytes, parentCtx []byte) string {
 	return shortSum(afBytes, parentCtx)
 }
 
+// workspaceBoundary walks up from abs to the nearest workspace boundary.
+// A conventional <root>/workspaces/<name> boundary (grandparent carries
+// Alphasfile) takes precedence over any .workspace marker nested deeper inside
+// it, such as a marker committed in a checked-out service repo. Otherwise, the
+// nearest ancestor carrying .workspace without an Alphasfile of its own and
+// with an enclosing Alphasfile strictly above it is returned.
+func workspaceBoundary(abs string) (wsDir, root string, ok bool) {
+	var markerDir, markerRoot string
+	for d := filepath.Clean(abs); ; {
+		parent := filepath.Dir(d)
+		if parent != d && filepath.Base(parent) == WorkspacesDirName {
+			grandparent := filepath.Dir(parent)
+			if grandparent != parent && zfs.Exists(filepath.Join(grandparent, AlphasfileName)) {
+				return d, grandparent, true
+			}
+		}
+		if markerDir != "" && markerRoot == "" && zfs.Exists(filepath.Join(d, AlphasfileName)) {
+			markerRoot = d
+		}
+		if markerDir == "" && zfs.Exists(filepath.Join(d, WorkspaceMarker)) && !zfs.Exists(filepath.Join(d, AlphasfileName)) {
+			markerDir = d
+		}
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	if markerDir != "" && markerRoot != "" {
+		return markerDir, markerRoot, true
+	}
+	return "", "", false
+}
+
+// shortSum returns the first 16 hex chars of sha256(parts joined by 0-byte).
+// Joining with NUL keeps boundaries unambiguous so two distinct inputs can
+// never collide by concatenation.
+func shortSum(parts ...[]byte) string {
+	h := sha256.New()
+	for i, p := range parts {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		h.Write(p)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
 func build(dir, root, ws string) *InvocationState {
 	stateDir := filepath.Join(root, WorkspacesDirName, ws)
 	fsh := shortSum([]byte(dir))
@@ -275,7 +316,7 @@ func build(dir, root, ws string) *InvocationState {
 // (irrelevant — main never forks) and for a fresh workspace with no
 // materialized services (== "ownership unknown", legacy default).
 func scanOwnedServices(stateDir, ws string) map[string]bool {
-	if ws == "" || ws == MainWorkspace {
+	if ws == "" || strings.EqualFold(ws, MainWorkspace) {
 		return nil
 	}
 	owned := map[string]bool{}
