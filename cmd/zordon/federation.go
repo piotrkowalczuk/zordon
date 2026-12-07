@@ -246,6 +246,7 @@ func runStart(ctx context.Context, log *zlog.Logger, out io.Writer, alphaBin, al
 	cfg := startConfig{
 		alphaBin:    alphaBin,
 		alphaLog:    alphaLog,
+		zordonHome:  zordonHome,
 		timeout:     timeout,
 		failfast:    failfast,
 		verbose:     verbose,
@@ -394,6 +395,7 @@ func runClean(ctx context.Context, log *zlog.Logger, alphaBin, alphaLog string, 
 	cfg := startConfig{
 		alphaBin:    alphaBin,
 		alphaLog:    alphaLog,
+		zordonHome:  zordonHome,
 		timeout:     timeout,
 		verbose:     verbose,
 		agent:       agent,
@@ -469,7 +471,7 @@ func cleanLeaf(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfile, p
 
 	ctxLevel, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	if err := spawnAlpha(cfg.alphaBin, levelLog, sock, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env); err != nil {
+	if err := spawnAlpha(cfg.alphaBin, levelLog, sock, cfg.zordonHome, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env); err != nil {
 		return fmt.Errorf("%s: %w", lvl.afPath, err)
 	}
 	if err := control.WaitListening(ctxLevel, sock); err != nil {

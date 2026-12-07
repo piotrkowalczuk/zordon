@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/peterbourgon/ff/v4"
+	"github.com/peterbourgon/ff/v4/ffhelp"
+
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
@@ -512,6 +515,374 @@ service "go" "app" {
 	}
 	if zfs.Exists(filepath.Join(outside, "app")) {
 		t.Fatal("worktree was created outside workspace")
+	}
+}
+
+func TestRootCommand_workspaceApplyIgnoresEnvVar(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  file "where" {
+    path = "WHERE.md"
+    create { body = "workspace: ${workspace.name}\n" }
+  }
+}
+`)
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feature"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	rootFile := filepath.Join(root, "WHERE.md")
+	wsFile := filepath.Join(ws.Dir(), "WHERE.md")
+	home := t.TempDir()
+
+	t.Run("ZORDON_WORKSPACE=main ignored inside workspace", func(t *testing.T) {
+		mustWrite(t, rootFile, "HAND WRITTEN\n")
+		_ = zfs.RemoveTree(wsFile)
+		t.Chdir(ws.Dir())
+		t.Setenv("ZORDON_WORKSPACE", "main")
+		t.Setenv("ZORDON_HOME", home)
+
+		cmd, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmd.ParseAndRun(t.Context(), []string{"workspace", "apply"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+			t.Fatalf("workspace apply: %v", err)
+		}
+		if got := readBack(t, wsFile); got != "workspace: feature\n" {
+			t.Errorf("workspace file = %q, want feature", got)
+		}
+		if got := readBack(t, rootFile); got != "HAND WRITTEN\n" {
+			t.Errorf("project root file was overwritten: %q", got)
+		}
+	})
+
+	t.Run("empty ZORDON_WORKSPACE ignored inside workspace", func(t *testing.T) {
+		mustWrite(t, rootFile, "HAND WRITTEN\n")
+		_ = zfs.RemoveTree(wsFile)
+		t.Chdir(ws.Dir())
+		t.Setenv("ZORDON_WORKSPACE", "")
+		t.Setenv("ZORDON_HOME", home)
+
+		cmd, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmd.ParseAndRun(t.Context(), []string{"workspace", "apply"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+			t.Fatalf("workspace apply: %v", err)
+		}
+		if got := readBack(t, wsFile); got != "workspace: feature\n" {
+			t.Errorf("workspace file = %q, want feature", got)
+		}
+		if got := readBack(t, rootFile); got != "HAND WRITTEN\n" {
+			t.Errorf("project root file was overwritten: %q", got)
+		}
+	})
+
+	t.Run("explicit --workspace=main still targets main", func(t *testing.T) {
+		mustWrite(t, rootFile, "HAND WRITTEN\n")
+		t.Chdir(ws.Dir())
+		t.Setenv("ZORDON_WORKSPACE", "feature")
+		t.Setenv("ZORDON_HOME", home)
+
+		cmd, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmd.ParseAndRun(t.Context(), []string{"workspace", "apply", "--workspace=main"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+			t.Fatalf("workspace apply --workspace=main: %v", err)
+		}
+		if got := readBack(t, rootFile); got != "workspace: main\n" {
+			t.Errorf("project root file = %q, want main", got)
+		}
+	})
+
+	t.Run("explicit empty --workspace returns error", func(t *testing.T) {
+		t.Chdir(ws.Dir())
+		t.Setenv("ZORDON_WORKSPACE", "feature")
+		t.Setenv("ZORDON_HOME", home)
+
+		cmdEq, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmdEq.ParseAndRun(t.Context(), []string{"workspace", "apply", "--workspace="}, ff.WithEnvVarPrefix("ZORDON")); err == nil {
+			t.Fatal("workspace apply --workspace= succeeded, want error")
+		}
+
+		cmdSep, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		err := cmdSep.ParseAndRun(t.Context(), []string{"workspace", "apply", "--workspace", ""}, ff.WithEnvVarPrefix("ZORDON"))
+		if err == nil || !strings.Contains(err.Error(), "workspace name cannot be empty") {
+			t.Fatalf("workspace apply --workspace \"\" err = %v, want empty workspace name error", err)
+		}
+	})
+}
+
+func TestRootCommand_workspaceServiceIgnoresEnvVar(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+service "go" "api" {
+  src { path = "." }
+  runtime { cmd = ["./api"] }
+}
+`)
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feature"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	home := t.TempDir()
+
+	for _, action := range []string{"add", "rm"} {
+		t.Run("service "+action+" ignores ZORDON_WORKSPACE", func(t *testing.T) {
+			t.Chdir(root)
+			t.Setenv("ZORDON_WORKSPACE", "feature")
+			t.Setenv("ZORDON_HOME", home)
+
+			cmd, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+			err := cmd.ParseAndRun(t.Context(), []string{"workspace", "service", action, "--services=api"}, ff.WithEnvVarPrefix("ZORDON"))
+			if err == nil || !strings.Contains(err.Error(), "--workspace=<name>") {
+				t.Fatalf("workspace service %s err = %v, want error asking for --workspace=<name>", action, err)
+			}
+		})
+	}
+}
+
+func TestRootCommand_workspaceHelpOmitsMainDefault(t *testing.T) {
+	root, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+	wsCmd := findSubcommand(root, "workspace")
+	if wsCmd == nil {
+		t.Fatal("workspace subcommand not found")
+	}
+	applyCmd := findSubcommand(wsCmd, "apply")
+	if applyCmd == nil {
+		t.Fatal("workspace apply subcommand not found")
+	}
+	svcCmd := findSubcommand(wsCmd, "service")
+	if svcCmd == nil {
+		t.Fatal("workspace service subcommand not found")
+	}
+
+	targets := map[string]*ff.Command{
+		"apply":       applyCmd,
+		"service add": findSubcommand(svcCmd, "add"),
+		"service rm":  findSubcommand(svcCmd, "rm"),
+	}
+	for name, cmd := range targets {
+		t.Run(name, func(t *testing.T) {
+			if cmd == nil {
+				t.Fatalf("subcommand %q not found", name)
+			}
+			help := ffhelp.Command(cmd).String()
+			if !strings.Contains(help, "--workspace") {
+				t.Errorf("help for %s missing --workspace:\n%s", name, help)
+			}
+			if strings.Contains(help, "(default: main)") {
+				t.Errorf("help for %s unexpectedly prints (default: main):\n%s", name, help)
+			}
+		})
+	}
+}
+
+func TestRunWorkspaceCreate_prevalidatesBeforeCreating(t *testing.T) {
+	t.Run("invalid workspace file path leaves no workspace dir", func(t *testing.T) {
+		root := t.TempDir()
+		af := filepath.Join(root, invocation.AlphasfileName)
+		mustWrite(t, af, `
+workspace {
+  file "bad" {
+    path = "src/app/LEAKED.md"
+    create { body = "nope\n" }
+  }
+}
+`)
+		t.Chdir(root)
+		home := t.TempDir()
+		kc := zlock.NewGlobalKeychain(home)
+
+		err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat"}, home, kc)
+		if err == nil {
+			t.Fatal("runWorkspaceCreate succeeded with invalid workspace file path, want error")
+		}
+		wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+		if zfs.Exists(wsDir) {
+			t.Fatalf("failed create left workspace directory behind at %s", wsDir)
+		}
+
+		mustWrite(t, af, `
+workspace {
+  file "good" {
+    path = "CLAUDE.md"
+    create { body = "ok\n" }
+  }
+}
+`)
+		if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat"}, home, kc); err != nil {
+			t.Fatalf("retry with valid manifest failed: %v", err)
+		}
+		if got := readBack(t, filepath.Join(wsDir, "CLAUDE.md")); got != "ok\n" {
+			t.Errorf("CLAUDE.md = %q, want ok", got)
+		}
+	})
+
+	t.Run("bad service pick leaves no workspace dir", func(t *testing.T) {
+		root := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+service "go" "app" {
+  src { path = "." }
+  runtime { cmd = ["./app"] }
+}
+`)
+		mustWrite(t, filepath.Join(root, "main.go"), "package main\n")
+		gitRun(t, root, "init", "-q", "-b", "main")
+		gitRun(t, root, "add", "-A")
+		gitRun(t, root, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
+
+		t.Chdir(root)
+		home := t.TempDir()
+		kc := zlock.NewGlobalKeychain(home)
+
+		err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "does-not-exist"}, home, kc)
+		if err == nil {
+			t.Fatal("runWorkspaceCreate succeeded with unknown service, want error")
+		}
+		wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+		if zfs.Exists(wsDir) {
+			t.Fatalf("failed create left workspace directory behind at %s", wsDir)
+		}
+
+		if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "app"}, home, kc); err != nil {
+			t.Fatalf("retry with valid service failed: %v", err)
+		}
+		if !zfs.Exists(filepath.Join(wsDir, "src", "app", ".git")) {
+			t.Fatal("expected worktree checkout after retry")
+		}
+	})
+}
+
+func TestRunWorkspaceCreate_rollsBackOnCheckoutFailure(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  file "claude" {
+    path = "CLAUDE.md"
+    create { body = "generated\n" }
+  }
+}
+
+service "go" "app" {
+  src { path = "." }
+  runtime { cmd = ["./app"] }
+}
+`)
+	mustWrite(t, filepath.Join(root, "main.go"), "package main\n")
+	gitRun(t, root, "init", "-q", "-b", "main")
+	gitRun(t, root, "add", "-A")
+	gitRun(t, root, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "app@nonexistent-ref"}, home, kc)
+	if err == nil {
+		t.Fatal("runWorkspaceCreate succeeded with nonexistent ref, want error")
+	}
+	wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+	if zfs.Exists(wsDir) {
+		t.Fatalf("checkout failure did not roll back workspace directory %s", wsDir)
+	}
+
+	if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "app"}, home, kc); err != nil {
+		t.Fatalf("retry after rollback failed: %v", err)
+	}
+	if !zfs.Exists(filepath.Join(wsDir, "src", "app", ".git")) {
+		t.Fatal("expected worktree checkout after retry")
+	}
+}
+
+func TestRunWorkspaceCreate_existingWorkspaceUntouched(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feat"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	keep := filepath.Join(ws.Dir(), "keep.txt")
+	mustWrite(t, keep, "important\n")
+
+	t.Chdir(root)
+	home := t.TempDir()
+	err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat"}, home, zlock.NewGlobalKeychain(home))
+	if !errors.Is(err, invocation.ErrWorkspaceExists) {
+		t.Fatalf("runWorkspaceCreate(existing) = %v, want %v", err, invocation.ErrWorkspaceExists)
+	}
+	if got := readBack(t, keep); got != "important\n" {
+		t.Errorf("existing workspace file = %q, want untouched", got)
+	}
+}
+
+func TestRunWorkspaceServiceRm_rejectsNonWorkspaceableService(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+component "tools" {
+  service "go" "lint" {
+    runtime { cmd = ["lint"] }
+  }
+}
+
+service "go" "tool" {
+  runtime { cmd = ["tool"] }
+}
+
+service "go" "pkgtool" {
+  package = "example.com/pkgtool@v1"
+  runtime { cmd = ["pkgtool"] }
+}
+`)
+	feat := mustWorkspaceName(t, "feat")
+	ws := invocation.NewProject(root).Workspace(feat)
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, rel := range []string{"tool", "pkgtool", filepath.Join("tools", "lint")} {
+		mustWrite(t, filepath.Join(ws.Dir(), "src", rel, "keep.txt"), "keep\n")
+	}
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	for _, svc := range []string{"tool", "pkgtool"} {
+		t.Run(svc, func(t *testing.T) {
+			err := runWorkspaceServiceRm(t.Context(), discardLogger(), io.Discard, feat, []string{svc}, home, kc)
+			if err == nil {
+				t.Fatalf("runWorkspaceServiceRm(%q) succeeded, want error", svc)
+			}
+			if !strings.Contains(err.Error(), "no git/dir primary") {
+				t.Errorf("error = %v, want no git/dir primary message", err)
+			}
+			if !zfs.Exists(filepath.Join(ws.Dir(), "src", svc, "keep.txt")) {
+				t.Errorf("existing src/%s/keep.txt was deleted", svc)
+			}
+		})
+	}
+
+	t.Run("module skips non-workspaceable members", func(t *testing.T) {
+		err := runWorkspaceServiceRm(t.Context(), discardLogger(), io.Discard, feat, []string{"tools"}, home, kc)
+		if err == nil {
+			t.Fatal("runWorkspaceServiceRm(tools) succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "no service of") {
+			t.Errorf("error = %v, want no service checked out message", err)
+		}
+		if !zfs.Exists(filepath.Join(ws.Dir(), "src", "tools", "lint", "keep.txt")) {
+			t.Error("existing src/tools/lint/keep.txt was deleted")
+		}
+	})
+}
+
+func TestWorkspaceTargets_rejectsLeadingDashRev(t *testing.T) {
+	cases := map[string]string{
+		"upload-pack option": "web@--upload-pack=evil",
+		"short flag":         "web@-b",
+		"single dash":        "web@-",
+	}
+	for hint, pick := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if _, err := workspaceTargets(workspaceMetas(), []string{pick}); err == nil {
+				t.Fatalf("workspaceTargets(%q) succeeded, want rejection", pick)
+			}
+		})
 	}
 }
 

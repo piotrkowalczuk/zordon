@@ -132,3 +132,61 @@ func TestJoinOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestRootCommand_zordonHomeError(t *testing.T) {
+	cases := map[string][]string{
+		"unset HOME with status":  {"status"},
+		"tilde home with no HOME": {"--home", "~/x", "status"},
+	}
+
+	for hint, args := range cases {
+		t.Run(hint, func(t *testing.T) {
+			t.Setenv("HOME", "")
+			t.Setenv("ZORDON_HOME", "")
+
+			root, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+			err := root.ParseAndRun(t.Context(), args, ff.WithEnvVarPrefix("ZORDON"))
+			if err == nil {
+				t.Fatalf("ParseAndRun(%v) succeeded with unset HOME, want error", args)
+			}
+		})
+	}
+}
+
+func TestAlphaRunArgs(t *testing.T) {
+	cases := map[string]struct {
+		home string
+		want []string
+	}{
+		"forwards home when set": {
+			home: "/tmp/custom-zordon-home",
+			want: []string{
+				"run",
+				"--socket", "/tmp/alpha.sock",
+				"--log-file", "/tmp/alpha.log",
+				"--mise.version", "2026.10.4",
+				"--build.maxcpu", "4",
+				"--home", "/tmp/custom-zordon-home",
+			},
+		},
+		"omits home when empty": {
+			home: "",
+			want: []string{
+				"run",
+				"--socket", "/tmp/alpha.sock",
+				"--log-file", "/tmp/alpha.log",
+				"--mise.version", "2026.10.4",
+				"--build.maxcpu", "4",
+			},
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got := alphaRunArgs("/tmp/alpha.sock", "/tmp/alpha.log", c.home, "2026.10.4", 4)
+			if !slices.Equal(got, c.want) {
+				t.Errorf("alphaRunArgs = %v, want %v", got, c.want)
+			}
+		})
+	}
+}

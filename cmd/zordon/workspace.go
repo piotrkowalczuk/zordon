@@ -64,23 +64,68 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 		return err
 	}
 	ws := proj.Workspace(name)
+	dir, err := ws.Path()
+	if err != nil {
+		return err
+	}
+	if dir.Exists() {
+		return fmt.Errorf("%w: %q at %s", invocation.ErrWorkspaceExists, name.Name(), dir.String())
+	}
+
+	inv, err := ws.Invocation()
+	if err != nil {
+		return err
+	}
+	af := ws.Project().Alphasfile()
+	spec, err := alphasfile.RenderWorkspace(af, inv)
+	if err != nil {
+		return err
+	}
+	metas, err := parseServices(zordonHome, kc, af)
+	if err != nil {
+		return err
+	}
+	fileTargets, err := planWorkspaceFiles(spec, inv, serviceSourceDirsFromMetas(metas))
+	if err != nil {
+		return err
+	}
+	picks := args[1:]
+	checkoutItems, err := planCheckoutServices(spec, ws, metas, picks, zordonHome)
+	if err != nil {
+		return err
+	}
+
 	if err := ws.Create(); err != nil {
 		return err
 	}
 	log.Info("zordon", "created workspace %q", name.Name())
 
+	rollback := func(checkoutFailed bool) {
+		if rmErr := ws.Remove(); rmErr != nil {
+			log.Warn("zordon", "rollback workspace %q failed: %v", name.Name(), rmErr)
+		}
+		if checkoutFailed {
+			log.Info("zordon", "note: run `git worktree prune` in affected primaries to drop stale registrations")
+		}
+	}
+
 	// Generated files land BEFORE the checkouts: an agent or a dev container
 	// reads them the moment the directory exists, and while src/ is still
 	// absent nothing can accidentally be written into a service's git tree.
-	spec, err := applyWorkspaceTo(log, out, ws, zordonHome, kc)
-	if err != nil {
+	if err := writeWorkspaceFiles(spec, fileTargets, log, out); err != nil {
+		rollback(false)
 		return err
 	}
 
 	// Materialize source checkouts. With no service args, every workspaceable
 	// service gets a working tree (so the whole project is editable in this
 	// workspace); pass names (optionally svc@rev) to scope it down.
-	if err := checkoutServices(ctx, log, spec, ws, args[1:], zordonHome, kc); err != nil {
+	if len(checkoutItems) == 0 {
+		if len(picks) == 0 {
+			log.Info("zordon", "no workspaceable services (all run from $PATH); nothing to check out")
+		}
+	} else if err := executeCheckoutPlan(ctx, log, checkoutItems); err != nil {
+		rollback(true)
 		return err
 	}
 	fmt.Fprintf(out, "workspace ready. Bring it up with:\n  cd %s && zordon start\n", ws.Dir())
@@ -182,6 +227,10 @@ func serviceSourceDirs(afPath, zordonHome string, kc zlock.GlobalKeychain) ([]st
 	if err != nil {
 		return nil, err
 	}
+	return serviceSourceDirsFromMetas(metas), nil
+}
+
+func serviceSourceDirsFromMetas(metas []*alphasfile.ServiceMeta) []string {
 	var out []string
 	for _, m := range metas {
 		if m.Package == nil {
@@ -191,7 +240,7 @@ func serviceSourceDirs(afPath, zordonHome string, kc zlock.GlobalKeychain) ([]st
 			out = append(out, src)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func runWorkspaceRm(log *zlog.Logger, args []string) error {
@@ -281,6 +330,11 @@ func workspaceTargets(metas []*alphasfile.ServiceMeta, picks []string) ([]checko
 	seen := map[string]bool{}
 	for _, raw := range picks {
 		pick, rev, _ := strings.Cut(raw, "@")
+		if rev != "" {
+			if err := source.CheckRef(rev); err != nil {
+				return nil, fmt.Errorf("%q: %w", raw, err)
+			}
+		}
 		sel, err := resolvePick(all, pick)
 		switch {
 		case errors.Is(err, errUnknownPick):
@@ -363,18 +417,27 @@ func runWorkspaceServiceRm(ctx context.Context, log *zlog.Logger, out io.Writer,
 		case err != nil:
 			return err
 		case sel.single:
-			dest, err := srcBuilder.Build(filepath.FromSlash(sel.names[0]))
+			svcName := sel.names[0]
+			m := byName[svcName]
+			if m == nil || m.Package == nil || !m.Workspaceable() {
+				return fmt.Errorf("service %q has no git/dir primary; nothing to remove (it runs from $PATH)", svcName)
+			}
+			dest, err := srcBuilder.Build(filepath.FromSlash(svcName))
 			if err != nil {
-				return fmt.Errorf("%s: %w", sel.names[0], err)
+				return fmt.Errorf("%s: %w", svcName, err)
 			}
 			if !dest.Exists() {
-				return fmt.Errorf("service %q is not checked out in workspace %q", sel.names[0], name.Name())
+				return fmt.Errorf("service %q is not checked out in workspace %q", svcName, name.Name())
 			}
-			remove = append(remove, rmTarget{svc: sel.names[0], dest: dest})
+			remove = append(remove, rmTarget{svc: svcName, dest: dest})
 			continue
 		}
 		n := len(remove)
 		for _, svcName := range sel.names {
+			m := byName[svcName]
+			if m == nil || m.Package == nil || !m.Workspaceable() {
+				continue
+			}
 			dest, err := srcBuilder.Build(filepath.FromSlash(svcName))
 			if err != nil {
 				return fmt.Errorf("%s: %w", svcName, err)
@@ -389,6 +452,9 @@ func runWorkspaceServiceRm(ctx context.Context, log *zlog.Logger, out io.Writer,
 	}
 	for _, item := range remove {
 		m := byName[item.svc]
+		if m == nil || m.Package == nil || !m.Workspaceable() {
+			return fmt.Errorf("service %q has no git/dir primary; nothing to remove (it runs from $PATH)", item.svc)
+		}
 		dest := item.dest.String()
 		p, err := source.NewPrimary(zordonHome, m.Package.Git, m.Package.Src, m.Ref(), nil)
 		if err != nil {
@@ -412,20 +478,39 @@ func runWorkspaceServiceRm(ctx context.Context, log *zlog.Logger, out io.Writer,
 // `workspace { branch }` template — so start reuses these checkouts (and
 // monorepo services sharing one primary don't collide on a shared branch).
 func checkoutServices(ctx context.Context, log *zlog.Logger, spec *alphasfile.WorkspaceSpec, ws invocation.Workspace, picks []string, zordonHome string, kc zlock.GlobalKeychain) error {
-	wsPath, err := ws.Path()
+	metas, err := parseServices(zordonHome, kc, ws.Project().Alphasfile())
 	if err != nil {
 		return err
+	}
+	items, err := planCheckoutServices(spec, ws, metas, picks, zordonHome)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 && len(picks) == 0 {
+		log.Info("zordon", "no workspaceable services (all run from $PATH); nothing to check out")
+		return nil
+	}
+	return executeCheckoutPlan(ctx, log, items)
+}
+
+type checkoutItem struct {
+	svc     string
+	ref     string
+	branch  string
+	dest    string
+	primary source.Primary
+}
+
+func planCheckoutServices(spec *alphasfile.WorkspaceSpec, ws invocation.Workspace, metas []*alphasfile.ServiceMeta, picks []string, zordonHome string) ([]checkoutItem, error) {
+	wsPath, err := ws.Path()
+	if err != nil {
+		return nil, err
 	}
 	srcDir, err := zfs.NewPathBuilder(wsPath.String(), zfs.ConfinedRelative()).Build("src")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	srcBuilder := zfs.NewPathBuilder(srcDir.String(), zfs.ConfinedRelative())
-	af := ws.Project().Alphasfile()
-	metas, err := parseServices(zordonHome, kc, af)
-	if err != nil {
-		return err
-	}
 	byName := make(map[string]*alphasfile.ServiceMeta, len(metas))
 	for _, m := range metas {
 		byName[m.Name] = m
@@ -435,12 +520,12 @@ func checkoutServices(ctx context.Context, log *zlog.Logger, spec *alphasfile.Wo
 	// as a git failure partway through.
 	branches, err := spec.BranchesFor(metas)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var targets []checkoutTarget
 	if len(picks) > 0 {
 		if targets, err = workspaceTargets(metas, picks); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		// No args ⇒ every workspaceable service gets a checkout.
@@ -450,31 +535,23 @@ func checkoutServices(ctx context.Context, log *zlog.Logger, spec *alphasfile.Wo
 			}
 		}
 		if len(targets) == 0 {
-			log.Info("zordon", "no workspaceable services (all run from $PATH); nothing to check out")
-			return nil
+			return nil, nil
 		}
 	}
-	dests := make([]string, len(targets))
+	af := ws.Project().Alphasfile()
+	items := make([]checkoutItem, len(targets))
 	for i, target := range targets {
 		destPath, err := srcBuilder.Build(filepath.FromSlash(target.svc))
 		if err != nil {
-			return fmt.Errorf("%s: %w", target.svc, err)
+			return nil, fmt.Errorf("%s: %w", target.svc, err)
 		}
-		dests[i] = destPath.String()
-	}
-	runner := func(ctx context.Context, c *exec.Cmd) error {
-		c.Stdout = os.Stderr // keep stdout clean
-		c.Stderr = os.Stderr
-		return c.Run()
-	}
-	for i, target := range targets {
 		svc, rev := target.svc, target.rev
 		m := byName[svc]
 		if m == nil {
-			return fmt.Errorf("no service %q in %s", svc, af)
+			return nil, fmt.Errorf("no service %q in %s", svc, af)
 		}
 		if !m.Workspaceable() {
-			return fmt.Errorf("service %q has no git/dir primary; nothing to check out (it runs from $PATH)", svc)
+			return nil, fmt.Errorf("service %q has no git/dir primary; nothing to check out (it runs from $PATH)", svc)
 		}
 		ref := m.Ref()
 		if rev != "" {
@@ -486,25 +563,41 @@ func checkoutServices(ctx context.Context, log *zlog.Logger, spec *alphasfile.Wo
 		}
 		p, err := source.NewPrimary(zordonHome, m.Package.Git, m.Package.Src, ref, workspace)
 		if err != nil {
-			return fmt.Errorf("%s: %w", svc, err)
+			return nil, fmt.Errorf("%s: %w", svc, err)
 		}
-		log.Info("zordon", "%s: ensuring primary (%s)", svc, p.Kind)
-		if err := p.Ensure(ctx, runner); err != nil {
-			return fmt.Errorf("%s: ensure primary: %w", svc, err)
+		items[i] = checkoutItem{
+			svc:     svc,
+			ref:     ref,
+			branch:  branches[svc],
+			dest:    destPath.String(),
+			primary: p,
 		}
-		dest := dests[i]
-		refMsg := ref
+	}
+	return items, nil
+}
+
+func executeCheckoutPlan(ctx context.Context, log *zlog.Logger, items []checkoutItem) error {
+	runner := func(ctx context.Context, c *exec.Cmd) error {
+		c.Stdout = os.Stderr // keep stdout clean
+		c.Stderr = os.Stderr
+		return c.Run()
+	}
+	for _, item := range items {
+		log.Info("zordon", "%s: ensuring primary (%s)", item.svc, item.primary.Kind)
+		if err := item.primary.Ensure(ctx, runner); err != nil {
+			return fmt.Errorf("%s: ensure primary: %w", item.svc, err)
+		}
+		refMsg := item.ref
 		if refMsg == "" {
 			refMsg = "HEAD"
 		}
-		branch := branches[svc]
-		log.Info("zordon", "%s: git worktree add %s @ %s (branch %s)", svc, dest, refMsg, branch)
-		warn, err := p.AddWorktree(ctx, dest, branch, runner)
+		log.Info("zordon", "%s: git worktree add %s @ %s (branch %s)", item.svc, item.dest, refMsg, item.branch)
+		warn, err := item.primary.AddWorktree(ctx, item.dest, item.branch, runner)
 		if err != nil {
-			return fmt.Errorf("%s: %w", svc, err)
+			return fmt.Errorf("%s: %w", item.svc, err)
 		}
 		if warn != "" {
-			log.Warn("zordon", "%s: %s", svc, warn)
+			log.Warn("zordon", "%s: %s", item.svc, warn)
 		}
 	}
 	return nil

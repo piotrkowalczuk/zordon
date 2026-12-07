@@ -89,6 +89,9 @@ func NewFederationState(zordonHome string, kc zlock.GlobalKeychain) (*Federation
 		if err != nil {
 			return nil, err
 		}
+		if _, err := inv.WorkspaceName(); err != nil {
+			return nil, err
+		}
 		levels = append(levels, ChainLevel{
 			afPath: afPath,
 			tree:   tree,
@@ -154,6 +157,7 @@ func adoptedBlock(st *protocol.StateInfo) alphasfile.BlockComputedState {
 type startConfig struct {
 	alphaBin    string
 	alphaLog    string
+	zordonHome  string
 	timeout     time.Duration
 	failfast    bool
 	verbose     bool
@@ -251,7 +255,7 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 
 	ctxLevel, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	if err := spawnAlpha(cfg.alphaBin, levelLog, sock, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env); err != nil {
+	if err := spawnAlpha(cfg.alphaBin, levelLog, sock, cfg.zordonHome, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env); err != nil {
 		return nil, fmt.Errorf("%s: %w", lvl.afPath, err)
 	}
 	if err := control.WaitListening(ctxLevel, sock); err != nil {

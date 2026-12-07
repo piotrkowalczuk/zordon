@@ -29,15 +29,29 @@ import (
 var reservedStateDirs = []string{"src", "bin", "etc", "var"}
 
 // reservedStateFiles are zordon's own bookkeeping inside a workspace dir.
-var reservedStateFiles = []string{invocation.WorkspaceMarker, "zordon.lock", "alpha.lock", "alpha.log"}
+var reservedStateFiles = []string{
+	invocation.WorkspaceMarker,
+	alphasfile.LockFileName,
+	"alpha.lock",
+	"alpha.log",
+	upstreamFileName,
+}
 
 // applyWorkspaceFiles materializes every declared file for one workspace.
 //
 // Paths are validated up front, before a single byte is written: a manifest
 // with one bad path leaves the workspace untouched rather than half-written.
 func applyWorkspaceFiles(spec *alphasfile.WorkspaceSpec, inv *invocation.InvocationState, protected []string, log *zlog.Logger, out io.Writer) error {
+	targets, err := planWorkspaceFiles(spec, inv, protected)
+	if err != nil {
+		return err
+	}
+	return writeWorkspaceFiles(spec, targets, log, out)
+}
+
+func planWorkspaceFiles(spec *alphasfile.WorkspaceSpec, inv *invocation.InvocationState, protected []string) ([]zfs.Path, error) {
 	if spec == nil || len(spec.Files) == 0 {
-		return nil
+		return nil, nil
 	}
 	builder := workspaceFileBuilder(inv, protected)
 	targets := make([]zfs.Path, len(spec.Files))
@@ -45,16 +59,25 @@ func applyWorkspaceFiles(spec *alphasfile.WorkspaceSpec, inv *invocation.Invocat
 	for i, f := range spec.Files {
 		target, err := resolveWorkspaceFilePath(builder, inv.Dir, f.Path)
 		if err != nil {
-			return fmt.Errorf("workspace.file %q: %w", f.Name, err)
+			return nil, fmt.Errorf("workspace.file %q: %w", f.Name, err)
 		}
 		abs := target.Real()
 		if prev, dup := seen[abs]; dup {
-			return fmt.Errorf("workspace.file %q and %q both target %s; declaration order would decide the result", prev, f.Name, abs)
+			return nil, fmt.Errorf("workspace.file %q and %q both target %s; declaration order would decide the result", prev, f.Name, abs)
 		}
 		seen[abs] = f.Name
 		targets[i] = target
 	}
+	return targets, nil
+}
 
+func writeWorkspaceFiles(spec *alphasfile.WorkspaceSpec, targets []zfs.Path, log *zlog.Logger, out io.Writer) error {
+	if spec == nil || len(spec.Files) == 0 {
+		return nil
+	}
+	if len(targets) != len(spec.Files) {
+		panic(fmt.Sprintf("zordon: writeWorkspaceFiles target count %d does not match file count %d", len(targets), len(spec.Files)))
+	}
 	changed := 0
 	for i, f := range spec.Files {
 		did, err := writeWorkspaceFile(f, targets[i], log, out)
@@ -135,6 +158,7 @@ func changeVerb(op alphasfile.WorkspaceFileOp, existed bool) string {
 }
 
 func workspaceFileBuilder(inv *invocation.InvocationState, protected []string) zfs.PathBuilder {
+	proj := inv.Project()
 	rules := zfs.PathStrategies{zfs.ConfinedRelative()}
 	for _, src := range protected {
 		rules = append(rules, zfs.DenySubtree(src, "a service's source tree; declare a file{} block inside that service instead"))
@@ -142,7 +166,18 @@ func workspaceFileBuilder(inv *invocation.InvocationState, protected []string) z
 	// In main the workspace dir is the project root, so the whole workspaces/
 	// tree sits underneath it — and none of it is main's to write to.
 	if strings.EqualFold(inv.Workspace, invocation.MainWorkspace) {
-		rules = append(rules, zfs.DenySubtree(inv.Project().WorkspacesDir(), "belongs to the workspaces themselves"))
+		rules = append(rules, zfs.DenySubtree(proj.WorkspacesDir(), "belongs to the workspaces themselves"))
+	}
+	rules = append(rules,
+		zfs.DenyFile(proj.Alphasfile(), "zordon's own "+invocation.AlphasfileName),
+		zfs.DenyFile(filepath.Join(proj.Root(), alphasfile.LockFileName), "zordon's own "+alphasfile.LockFileName),
+		zfs.DenySubtree(filepath.Join(proj.Root(), ".git"), "git metadata"),
+	)
+	if filepath.Clean(inv.Dir) != proj.Root() {
+		rules = append(rules,
+			zfs.DenyFile(filepath.Join(inv.Dir, invocation.AlphasfileName), "zordon's own "+invocation.AlphasfileName),
+			zfs.DenySubtree(filepath.Join(inv.Dir, ".git"), "git metadata"),
+		)
 	}
 	for _, sub := range reservedStateDirs {
 		rules = append(rules, zfs.DenySubtree(filepath.Join(inv.StateDir, sub), sub+"/, which zordon and its services own; declare a file{} block inside the service instead"))

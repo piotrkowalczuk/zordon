@@ -57,6 +57,9 @@ type Workspace struct {
 // ZORDON_HOME, defaulted to ~/.zordon at startup) used for bare-clone
 // paths; pass "" only when no git primary is involved.
 func NewPrimary(zordonHome, git, dir, ref string, workspace *Workspace) (Primary, error) {
+	if err := checkOptionalRef(ref); err != nil {
+		return Primary{}, err
+	}
 	switch {
 	case dir != "":
 		abs, err := expandAbs(dir)
@@ -429,6 +432,12 @@ func (p Primary) AddWorktree(ctx context.Context, dest, branch string, run Runne
 	if run == nil {
 		return "", errors.New("source.AddWorktree: nil runner")
 	}
+	if err := checkOptionalRef(p.Ref); err != nil {
+		return "", err
+	}
+	if err := checkOptionalRef(branch); err != nil {
+		return "", err
+	}
 	gitDir := p.primaryPath()
 	switch state, reason := p.inspectDest(ctx, dest, branch); state {
 	case destCanonical:
@@ -540,6 +549,9 @@ func (p Primary) Clone(ctx context.Context, dest, ref string, run Runner) error 
 	if run == nil {
 		return errors.New("source.Clone: nil runner")
 	}
+	if err := checkOptionalRef(ref); err != nil {
+		return err
+	}
 	want := ref
 	if want == "" {
 		want = "HEAD"
@@ -626,4 +638,11 @@ func (p Primary) RemoveWorktree(ctx context.Context, dest string, run Runner) er
 		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", dest))
 	}
 	return zfs.RemoveTree(dest)
+}
+
+func checkOptionalRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	return CheckRef(ref)
 }

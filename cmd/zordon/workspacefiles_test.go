@@ -488,6 +488,73 @@ func TestApplyWorkspaceFiles_validatesBeforeWriting(t *testing.T) {
 	}
 }
 
+func TestWorkspaceFilePath_rejectsReservedMetadataAndCaseVariants(t *testing.T) {
+	t.Run("named workspace", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+		mustDir(t, filepath.Join(inv.Dir, "src", "app"))
+		if err := zfs.Symlink(filepath.Join(inv.Dir, "SRC", "app"), filepath.Join(inv.Dir, "alias")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Controls ensure the deny rules are selective.
+		for _, okRel := range []string{"CLAUDE.md", ".gitignore"} {
+			if _, err := workspaceFilePath(inv, nil, okRel); err != nil {
+				t.Fatalf("control workspaceFilePath(%q) failed: %v", okRel, err)
+			}
+		}
+
+		rejected := map[string]string{
+			"upstream.json":            upstreamFileName,
+			"UPSTREAM.JSON":            "UPSTREAM.JSON",
+			"uppercase marker":         ".WORKSPACE",
+			"uppercase src":            "SRC/app/LEAKED.md",
+			"normalized uppercase src": "src/../SRC/x",
+			"symlink into uppercase":   "alias/LEAKED.md",
+			"workspace Alphasfile":     invocation.AlphasfileName,
+			"workspace ALPHASFILE":     "ALPHASFILE",
+			"workspace git hook":       ".git/hooks/pre-commit",
+			"workspace uppercase git":  ".GIT/config",
+		}
+		for hint, rel := range rejected {
+			t.Run(hint, func(t *testing.T) {
+				if _, err := workspaceFilePath(inv, nil, rel); err == nil {
+					t.Fatalf("workspaceFilePath(%q) succeeded, want refusal", rel)
+				}
+			})
+		}
+	})
+
+	t.Run("main workspace", func(t *testing.T) {
+		root := t.TempDir()
+		inv := mainWorkspaceInv(root)
+		mustDir(t, inv.StateDir)
+
+		for _, okRel := range []string{"CLAUDE.md", ".gitignore"} {
+			if _, err := workspaceFilePath(inv, nil, okRel); err != nil {
+				t.Fatalf("control workspaceFilePath(%q) in main failed: %v", okRel, err)
+			}
+		}
+
+		rejected := map[string]string{
+			"Alphasfile":    invocation.AlphasfileName,
+			"ALPHASFILE":    "ALPHASFILE",
+			"zordon.lock":   alphasfile.LockFileName,
+			"ZORDON.LOCK":   "ZORDON.LOCK",
+			"git hook":      ".git/hooks/pre-commit",
+			"uppercase git": ".GIT/config",
+		}
+		for hint, rel := range rejected {
+			t.Run(hint, func(t *testing.T) {
+				if _, err := workspaceFilePath(inv, nil, rel); err == nil {
+					t.Fatalf("workspaceFilePath(%q) in main succeeded, want refusal", rel)
+				}
+			})
+		}
+	})
+}
+
 func discardLogger() *zlog.Logger { return zlog.New(io.Discard, false) }
 
 func namedWorkspaceInv(root, name string) *invocation.InvocationState {
