@@ -134,3 +134,46 @@ func TestWithin(t *testing.T) {
 		})
 	}
 }
+
+func TestEvalExisting_danglingSymlinks(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Symlink(filepath.Join(outside, "new.txt"), filepath.Join(base, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(outside, "missing-dir"), filepath.Join(base, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := EvalExisting(filepath.Join(base, "escape.txt"))
+	if err != nil {
+		t.Fatalf("EvalExisting(escape.txt): %v", err)
+	}
+	if want := filepath.Join(realOutside, "new.txt"); got != want {
+		t.Errorf("EvalExisting(escape.txt) = %q, want %q", got, want)
+	}
+
+	got, err = EvalExisting(filepath.Join(base, "escape-dir", "sub", "f.txt"))
+	if err != nil {
+		t.Fatalf("EvalExisting(escape-dir/sub/f.txt): %v", err)
+	}
+	if want := filepath.Join(realOutside, "missing-dir", "sub", "f.txt"); got != want {
+		t.Errorf("EvalExisting(escape-dir/sub/f.txt) = %q, want %q", got, want)
+	}
+
+	// Cyclic dangling symlinks must return an error rather than loop forever.
+	if err := Symlink(filepath.Join(base, "b", "x"), filepath.Join(base, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(base, "a", "y"), filepath.Join(base, "b")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EvalExisting(filepath.Join(base, "a")); err == nil {
+		t.Fatal("EvalExisting on cyclic dangling symlink succeeded, want error")
+	}
+}

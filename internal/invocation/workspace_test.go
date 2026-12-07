@@ -294,6 +294,12 @@ func TestWorkspace_Create_andRemove_refusesSymlinkEscape(t *testing.T) {
 	if err := zfs.Symlink(outside, filepath.Join(proj.WorkspacesDir(), "evil")); err != nil {
 		t.Fatal(err)
 	}
+	if err := zfs.Symlink(filepath.Join(outside, "missing"), filepath.Join(proj.WorkspacesDir(), "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(MainWorkspace, filepath.Join(proj.WorkspacesDir(), "alias")); err != nil {
+		t.Fatal(err)
+	}
 
 	ws := proj.Workspace(mustParseWorkspaceName(t, "evil"))
 	if err := ws.Create(); !errors.Is(err, zfs.ErrPathEscape) {
@@ -301,6 +307,22 @@ func TestWorkspace_Create_andRemove_refusesSymlinkEscape(t *testing.T) {
 	}
 	if err := ws.Remove(); !errors.Is(err, zfs.ErrPathEscape) {
 		t.Errorf("Remove() on escaping symlink = %v, want zfs.ErrPathEscape", err)
+	}
+
+	dangling := proj.Workspace(mustParseWorkspaceName(t, "dangling"))
+	if err := dangling.Create(); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("Create() on dangling escaping symlink = %v, want zfs.ErrPathEscape", err)
+	}
+	if err := dangling.Remove(); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Errorf("Remove() on dangling escaping symlink = %v, want zfs.ErrPathEscape", err)
+	}
+
+	alias := proj.Workspace(mustParseWorkspaceName(t, "alias"))
+	if err := alias.Create(); !errors.Is(err, zfs.ErrDeniedPath) {
+		t.Errorf("Create() on symlink to main = %v, want zfs.ErrDeniedPath", err)
+	}
+	if err := alias.Remove(); !errors.Is(err, zfs.ErrDeniedPath) {
+		t.Errorf("Remove() on symlink to main = %v, want zfs.ErrDeniedPath", err)
 	}
 	if !zfs.Exists(keep) {
 		t.Fatal("outside target file was deleted")

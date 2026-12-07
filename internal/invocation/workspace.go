@@ -63,9 +63,9 @@ func (w *WorkspaceName) Set(s string) error {
 	return nil
 }
 
-// Name returns the workspace label (MainWorkspace for the zero value).
+// Name returns the workspace label (MainWorkspace for the zero value or any main variant).
 func (w WorkspaceName) Name() string {
-	if w.name == "" {
+	if w.IsMain() {
 		return MainWorkspace
 	}
 	return w.name

@@ -102,17 +102,35 @@ func (d *PathDraft) SetRaw(raw string) {
 	d.recompute()
 }
 
-// EnsureReal lazily evaluates existing symlinks in Base and Path via EvalExisting.
+// EnsureReal lazily evaluates existing symlinks in Base and Path via EvalExisting,
+// normalizing relative paths to absolute first so symlink comparisons never mix
+// relative and absolute anchors.
 func (d *PathDraft) EnsureReal() error {
 	if d.Base != "" && d.RealBase == "" {
-		rb, err := EvalExisting(d.Base)
+		base := d.Base
+		if !filepath.IsAbs(base) {
+			absBase, err := filepath.Abs(base)
+			if err != nil {
+				return fmt.Errorf("zfs: resolve %s: %w", d.Base, err)
+			}
+			base = absBase
+		}
+		rb, err := EvalExisting(base)
 		if err != nil {
 			return fmt.Errorf("zfs: resolve %s: %w", d.Base, err)
 		}
 		d.RealBase = rb
 	}
 	if d.Path != "" && d.Real == "" {
-		rp, err := EvalExisting(d.Path)
+		p := d.Path
+		if !filepath.IsAbs(p) {
+			absP, err := filepath.Abs(p)
+			if err != nil {
+				return fmt.Errorf("zfs: resolve %q: %w", d.Raw, err)
+			}
+			p = absP
+		}
+		rp, err := EvalExisting(p)
 		if err != nil {
 			return fmt.Errorf("zfs: resolve %q: %w", d.Raw, err)
 		}
@@ -343,7 +361,11 @@ func Confine() PathStrategy {
 		if d.Base == "" {
 			panic("zfs: Confine requires a PathBuilder with non-empty base")
 		}
-		if !Within(d.Base, d.Path) {
+		base, target, err := alignAnchors(d.Base, d.Path)
+		if err != nil {
+			return err
+		}
+		if !Within(base, target) {
 			return fmt.Errorf("zfs: %q: %w %s", d.Raw, ErrPathEscape, d.Base)
 		}
 		if err := d.EnsureReal(); err != nil {
@@ -363,7 +385,11 @@ func StrictDescendant() PathStrategy {
 		if d.Base == "" {
 			panic("zfs: StrictDescendant requires a PathBuilder with non-empty base")
 		}
-		if d.Path == d.Base {
+		base, target, err := alignAnchors(d.Base, d.Path)
+		if err != nil {
+			return err
+		}
+		if target == base {
 			return fmt.Errorf("zfs: %q: %w %s", d.Raw, ErrPathEscape, d.Base)
 		}
 		if err := d.EnsureReal(); err != nil {
@@ -378,7 +404,8 @@ func StrictDescendant() PathStrategy {
 
 // DenyNames rejects paths whose final segment matches any of names
 // (case-insensitively, so reserved names cannot be bypassed on
-// case-insensitive filesystems).
+// case-insensitive filesystems). When symlinks have been resolved, the
+// resolved final segment is checked as well.
 func DenyNames(names ...string) PathStrategy {
 	denied := slices.Clone(names)
 	return PathStrategyFunc(func(d *PathDraft) error {
@@ -386,6 +413,14 @@ func DenyNames(names ...string) PathStrategy {
 		for _, name := range denied {
 			if strings.EqualFold(base, name) {
 				return fmt.Errorf("zfs: %q is reserved: %w", base, ErrDeniedPath)
+			}
+		}
+		if d.Real != "" {
+			realBase := filepath.Base(d.Real)
+			for _, name := range denied {
+				if strings.EqualFold(realBase, name) {
+					return fmt.Errorf("zfs: %q resolves to reserved %q: %w", d.Raw, realBase, ErrDeniedPath)
+				}
 			}
 		}
 		return nil
@@ -475,15 +510,45 @@ func joinRawParts(parts []string) (string, error) {
 	if len(parts) == 1 {
 		return parts[0], nil
 	}
-	for _, p := range parts[1:] {
-		if filepath.IsAbs(p) {
+	var nonEmpty []string
+	for i, p := range parts {
+		if i > 0 && filepath.IsAbs(p) {
 			return "", fmt.Errorf("zfs: %q: %w", p, ErrAbsolutePath)
 		}
+		if p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
 	}
-	return strings.Join(parts, string(filepath.Separator)), nil
+	return strings.Join(nonEmpty, string(filepath.Separator)), nil
+}
+
+func alignAnchors(base, target string) (string, string, error) {
+	if target == "" || filepath.IsAbs(base) == filepath.IsAbs(target) {
+		return base, target, nil
+	}
+	if !filepath.IsAbs(base) {
+		absBase, err := filepath.Abs(base)
+		if err != nil {
+			return "", "", fmt.Errorf("zfs: resolve %s: %w", base, err)
+		}
+		base = absBase
+	}
+	if !filepath.IsAbs(target) {
+		absTarget, err := filepath.Abs(target)
+		if err != nil {
+			return "", "", fmt.Errorf("zfs: resolve %s: %w", target, err)
+		}
+		target = absTarget
+	}
+	return base, target, nil
 }
 
 func evalOrClean(p string) string {
+	if !filepath.IsAbs(p) {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+	}
 	if r, err := EvalExisting(p); err == nil {
 		return r
 	}

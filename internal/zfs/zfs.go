@@ -522,8 +522,10 @@ func Resolve(base, rel string) (path string, ok bool) {
 // wants to see through symlinks cannot use it directly. Pair this with Within
 // to ask "where does this path REALLY land?" rather than "what does it spell?".
 func EvalExisting(path string) (string, error) {
+	const maxSymlinkHops = 40
 	path = filepath.Clean(path)
 	rest := ""
+	hops := 0
 	for {
 		resolved, err := filepath.EvalSymlinks(path)
 		if err == nil {
@@ -534,6 +536,32 @@ func EvalExisting(path string) (string, error) {
 		}
 		if !IsMissingErr(err) {
 			return "", err
+		}
+		// filepath.EvalSymlinks returns ErrNotExist for a dangling symlink
+		// too. Follow the link itself so containment checks see where it
+		// points instead of treating it as a missing regular entry.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("zfs: too many symlinks resolving %s", path)
+			}
+			target, rerr := os.Readlink(path)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				dir := filepath.Dir(path)
+				if realDir, derr := filepath.EvalSymlinks(dir); derr == nil {
+					dir = realDir
+				}
+				target = filepath.Join(dir, target)
+			}
+			if rest != "" {
+				target = filepath.Join(target, rest)
+			}
+			path = filepath.Clean(target)
+			rest = ""
+			continue
 		}
 		parent := filepath.Dir(path)
 		if parent == path {

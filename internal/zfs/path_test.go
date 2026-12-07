@@ -307,3 +307,107 @@ func TestPathBuilder_Check_relativeBase(t *testing.T) {
 		})
 	}
 }
+
+func TestPathBuilder_Build_emptyPartsDoNotBecomeAbsolute(t *testing.T) {
+	base := t.TempDir()
+	b := NewPathBuilder(base, UserPath())
+
+	if got, err := b.Build("", ""); !errors.Is(err, ErrEmptyPath) {
+		t.Errorf("Build(\"\", \"\") = (%v, %v), want ErrEmptyPath", got, err)
+	}
+	got, err := b.Build("", "foo")
+	if err != nil {
+		t.Fatalf("Build(\"\", \"foo\"): %v", err)
+	}
+	if want := filepath.Join(base, "foo"); got.String() != want {
+		t.Errorf("Build(\"\", \"foo\") = %q, want %q", got.String(), want)
+	}
+	if _, err := b.Build("", "/etc/passwd"); !errors.Is(err, ErrAbsolutePath) {
+		t.Errorf("Build(\"\", \"/etc/passwd\") = %v, want ErrAbsolutePath", err)
+	}
+}
+
+func TestPathBuilder_Build_relativeBaseMixedDenyAndSymlink(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+
+	if err := EnsureDir(filepath.Join("ws", "docs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join("ws", "src", "app")); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink pointing to an absolute path inside the relative base.
+	if err := Symlink(filepath.Join(work, "ws", "docs"), filepath.Join("ws", "abs-in-ws")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(
+		"ws",
+		ConfinedRelative(),
+		DenySubtree(filepath.Join(work, "ws", "src"), "abs deny subtree"),
+		DenyFile(filepath.Join(work, "ws", ".workspace"), "abs deny file"),
+	)
+
+	if _, err := b.Build("abs-in-ws/README.md"); err != nil {
+		t.Fatalf("Build(abs-in-ws/README.md) with relative base failed: %v", err)
+	}
+	if _, err := b.Build("src/app/LEAKED.md"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("Build(src/app/LEAKED.md) = %v, want ErrDeniedPath", err)
+	}
+	if _, err := b.Build(".workspace"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("Build(.workspace) = %v, want ErrDeniedPath", err)
+	}
+
+	// Mirror: absolute base with relative DenySubtree / DenyFile.
+	absB := NewPathBuilder(
+		filepath.Join(work, "ws"),
+		ConfinedRelative(),
+		DenySubtree(filepath.Join("ws", "src"), "rel deny subtree"),
+		DenyFile(filepath.Join("ws", ".workspace"), "rel deny file"),
+	)
+	if _, err := absB.Build("src/app/LEAKED.md"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("absB.Build(src/app/LEAKED.md) = %v, want ErrDeniedPath", err)
+	}
+	if _, err := absB.Build(".workspace"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("absB.Build(.workspace) = %v, want ErrDeniedPath", err)
+	}
+}
+
+func TestPathBuilder_Build_danglingSymlinksAndReservedAlias(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+
+	if err := EnsureDir(filepath.Join(base, "src", "app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "main")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(outside, "missing.txt"), filepath.Join(base, "dangling-out.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(base, "src", "app", "new.md"), filepath.Join(base, "dangling-src.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink("main", filepath.Join(base, "alias-main")); err != nil {
+		t.Fatal(err)
+	}
+
+	fileB := NewPathBuilder(
+		base,
+		ConfinedRelative(),
+		DenySubtree(filepath.Join(base, "src"), "service checkouts"),
+	)
+	if _, err := fileB.Build("dangling-out.txt"); !errors.Is(err, ErrPathEscape) {
+		t.Errorf("Build(dangling-out.txt) = %v, want ErrPathEscape", err)
+	}
+	if _, err := fileB.Build("dangling-src.md"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("Build(dangling-src.md) = %v, want ErrDeniedPath", err)
+	}
+
+	childB := NewPathBuilder(base, ConfinedChild(), DenyNames("main"))
+	if _, err := childB.Build("alias-main"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("Build(alias-main) = %v, want ErrDeniedPath", err)
+	}
+}
