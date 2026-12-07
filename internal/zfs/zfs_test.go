@@ -16,7 +16,11 @@ import (
 )
 
 func TestZordonHome_overrideWins(t *testing.T) {
-	if got := ZordonHome("/from/flag"); got != "/from/flag" {
+	got, err := ZordonHome("/from/flag")
+	if err != nil {
+		t.Fatalf("ZordonHome(/from/flag): %v", err)
+	}
+	if got != "/from/flag" {
 		t.Errorf("ZordonHome(/from/flag) = %q; want explicit override to win", got)
 	}
 }
@@ -25,7 +29,10 @@ func TestZordonHome_relativeOverrideResolvesToAbs(t *testing.T) {
 	work := t.TempDir()
 	t.Chdir(work)
 
-	got := ZordonHome(".zordon")
+	got, err := ZordonHome(".zordon")
+	if err != nil {
+		t.Fatalf("ZordonHome(.zordon): %v", err)
+	}
 	if !filepath.IsAbs(got) {
 		t.Fatalf("ZordonHome(.zordon) = %q; want absolute path", got)
 	}
@@ -77,7 +84,11 @@ func TestZordonHome_defaultsToUserHomeZordon(t *testing.T) {
 		t.Fatal("UserHomeDir unavailable on this platform")
 	}
 	want := filepath.Join(home, ".zordon")
-	if got := ZordonHome(""); got != want {
+	got, err := ZordonHome("")
+	if err != nil {
+		t.Fatalf("ZordonHome(\"\"): %v", err)
+	}
+	if got != want {
 		t.Errorf("ZordonHome(\"\") = %q; want %q", got, want)
 	}
 }
@@ -100,10 +111,44 @@ func TestZordonHome_expandsTildeAndTrimsWhitespace(t *testing.T) {
 
 	for hint, c := range cases {
 		t.Run(hint, func(t *testing.T) {
-			if got := ZordonHome(c.override); got != c.want {
+			got, err := ZordonHome(c.override)
+			if err != nil {
+				t.Fatalf("ZordonHome(%q): %v", c.override, err)
+			}
+			if got != c.want {
 				t.Errorf("ZordonHome(%q) = %q, want %q", c.override, got, c.want)
 			}
 		})
+	}
+}
+
+func TestZordonHome_unsetHomeReturnsError(t *testing.T) {
+	t.Setenv("HOME", "")
+
+	cases := map[string]string{
+		"empty":           "",
+		"whitespace only": "   ",
+		"tilde root":      "~",
+		"tilde subdir":    "~/x",
+	}
+	for hint, override := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, err := ZordonHome(override)
+			if err == nil {
+				t.Fatalf("ZordonHome(%q) = (%q, nil), want error with unset HOME", override, got)
+			}
+			if got != "" {
+				t.Errorf("ZordonHome(%q) returned path %q alongside error %v", override, got, err)
+			}
+		})
+	}
+
+	got, err := ZordonHome("/explicit/home")
+	if err != nil {
+		t.Fatalf("ZordonHome(/explicit/home) with unset HOME: %v", err)
+	}
+	if got != "/explicit/home" {
+		t.Errorf("ZordonHome(/explicit/home) = %q, want /explicit/home", got)
 	}
 }
 

@@ -451,10 +451,12 @@ func SystemTempDir() string { return os.TempDir() }
 
 // ZordonHome resolves the directory holding zordon's host-wide state
 // (shared mise install, toolchain cache, port registry, bare-clone
-// mirrors). Resolution order: explicit override wins; otherwise
-// <UserHomeDir>/.zordon. Empty result only when UserHomeDir itself
-// fails — callers degrade gracefully (no registry, no shared cache)
-// rather than panicking.
+// mirrors). A non-empty override (after trimming whitespace) wins: a
+// leading "~" or "~/" is expanded against the user's home directory and
+// the result is resolved to an absolute path. An empty override defaults
+// to <UserHomeDir>/.zordon. Returns an error when the home directory
+// cannot be determined or the override cannot be resolved to an absolute
+// path.
 //
 // This is the ONLY function that resolves the home path. Per-binary
 // `main()` calls it once at startup with the flag value; everything
@@ -462,22 +464,23 @@ func SystemTempDir() string { return os.TempDir() }
 // var bridge (ZORDON_HOME) is handled by the flag library (ff env-
 // prefix), not by this function — keeps env reads out of business
 // logic.
-func ZordonHome(override string) string {
+func ZordonHome(override string) (string, error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
 		p, err := NewPathBuilder("", UserPath()).Build(trimmed)
 		if err != nil {
-			return ""
+			return "", err
 		}
-		if abs, err := filepath.Abs(p.String()); err == nil {
-			return abs
+		abs, err := filepath.Abs(p.String())
+		if err != nil {
+			return "", fmt.Errorf("zfs: resolve zordon home %q: %w", p.String(), err)
 		}
-		return p.String()
+		return abs, nil
 	}
 	h, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("zfs: resolve user home dir: %w", err)
 	}
-	return filepath.Join(h, ".zordon")
+	return filepath.Join(h, ".zordon"), nil
 }
 
 // AtomicWriteKeepingMode is AtomicWrite that leaves an existing file's
@@ -525,6 +528,11 @@ func Resolve(base, rel string) (path string, ok bool) {
 // normal case for a file about to be created — so a containment check that
 // wants to see through symlinks cannot use it directly. Pair this with Within
 // to ask "where does this path REALLY land?" rather than "what does it spell?".
+//
+// Resolution follows POSIX semantics left-to-right: symlinks are expanded
+// before applying "..", traversing ".." past a missing component returns
+// os.ErrNotExist, traversing through a non-directory returns syscall.ENOTDIR,
+// and symlink loops return an error.
 func EvalExisting(path string) (string, error) {
 	if path == "" {
 		return ".", nil
