@@ -629,15 +629,23 @@ func readCloneRef(dest string) (string, bool) {
 	return strings.TrimSpace(string(b)), true
 }
 
-// RemoveWorktree detaches a worktree from its primary and deletes the tree.
+// RemoveWorktree unlocks, detaches, and deletes a worktree from its primary.
 func (p Primary) RemoveWorktree(ctx context.Context, dest string, run Runner) error {
 	if run == nil {
 		return errors.New("source.RemoveWorktree: nil runner")
 	}
-	if gd := p.primaryPath(); gd != "" {
+	gd := p.primaryPath()
+	if gd != "" {
+		// Unlock before remove/prune so an interrupted AddWorktree (created with
+		// --lock --no-checkout) does not leave an unprunable locked registration.
+		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "unlock", dest))
 		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", dest))
 	}
-	return zfs.RemoveTree(dest)
+	err := zfs.RemoveTree(dest)
+	if gd != "" {
+		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "prune"))
+	}
+	return err
 }
 
 func checkOptionalRef(ref string) error {

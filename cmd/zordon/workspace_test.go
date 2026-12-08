@@ -886,6 +886,162 @@ func TestWorkspaceTargets_rejectsLeadingDashRev(t *testing.T) {
 	}
 }
 
+func TestRunWorkspaceCreate_rollsBackPartialCheckoutWorktrees(t *testing.T) {
+	ztest.AssertSystem(t)
+
+	root := t.TempDir()
+	repo1 := filepath.Join(root, "repos", "svc1")
+	repo2 := filepath.Join(root, "repos", "svc2")
+	initGitRepo(t, repo1, map[string]string{"main.go": "package main\n"})
+	initGitRepo(t, repo2, map[string]string{"main.go": "package main\n"})
+
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+service "go" "svc1" {
+  src { path = "./repos/svc1" }
+  runtime { cmd = ["./svc1"] }
+}
+
+service "go" "svc2" {
+  src { path = "./repos/svc2" }
+  runtime { cmd = ["./svc2"] }
+}
+`)
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "svc1", "svc2@nonexistent-ref"}, home, kc)
+	if err == nil {
+		t.Fatal("runWorkspaceCreate succeeded with nonexistent ref for svc2, want error")
+	}
+	if !strings.Contains(err.Error(), "svc2") {
+		t.Errorf("error = %v, want svc2 checkout failure", err)
+	}
+
+	wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+	if zfs.Exists(wsDir) {
+		t.Fatalf("workspace directory still exists after rollback: %s", wsDir)
+	}
+	assertOnlyPrimaryWorktree(t, repo1)
+	assertOnlyPrimaryWorktree(t, repo2)
+
+	if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "svc1", "svc2"}, home, kc); err != nil {
+		t.Fatalf("retry runWorkspaceCreate after rollback failed: %v", err)
+	}
+	for _, svc := range []string{"svc1", "svc2"} {
+		if !zfs.Exists(filepath.Join(wsDir, "src", svc, ".git")) {
+			t.Fatalf("expected %s worktree checkout after retry", svc)
+		}
+	}
+}
+
+func TestRunWorkspaceCreate_rollsBackLockedWorktreeFailure(t *testing.T) {
+	ztest.AssertSystem(t)
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "repos", "app")
+	initGitRepo(t, repo, map[string]string{
+		".gitattributes": "*.fail filter=boom\n",
+		"x.fail":         "payload\n",
+		"main.go":        "package main\n",
+	})
+	// Required failing smudge filter lets `git worktree add --lock --no-checkout`
+	// succeed and then fails `git checkout` while the worktree is still locked.
+	gitRun(t, repo, "config", "filter.boom.smudge", "false")
+	gitRun(t, repo, "config", "filter.boom.required", "true")
+
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+service "go" "app" {
+  src { path = "./repos/app" }
+  runtime { cmd = ["./app"] }
+}
+`)
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "app"}, home, kc)
+	if err == nil {
+		t.Fatal("runWorkspaceCreate succeeded despite failing checkout filter, want error")
+	}
+	if !strings.Contains(err.Error(), "git checkout:") {
+		t.Fatalf("error = %v, want failure after worktree add --lock (git checkout)", err)
+	}
+
+	wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+	if zfs.Exists(wsDir) {
+		t.Fatalf("workspace directory still exists after rollback: %s", wsDir)
+	}
+	assertOnlyPrimaryWorktree(t, repo)
+
+	gitRun(t, repo, "config", "--unset", "filter.boom.required")
+	gitRun(t, repo, "config", "--unset", "filter.boom.smudge")
+
+	if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "app"}, home, kc); err != nil {
+		t.Fatalf("retry runWorkspaceCreate after clearing filter failed: %v", err)
+	}
+	if !zfs.Exists(filepath.Join(wsDir, "src", "app", ".git")) {
+		t.Fatal("expected app worktree checkout after retry")
+	}
+}
+
+func TestRunWorkspaceServiceAdd_cleansLockedFailedWorktree(t *testing.T) {
+	ztest.AssertSystem(t)
+
+	root := t.TempDir()
+	repo1 := filepath.Join(root, "repos", "svc1")
+	repo2 := filepath.Join(root, "repos", "svc2")
+	initGitRepo(t, repo1, map[string]string{"main.go": "package main\n"})
+	initGitRepo(t, repo2, map[string]string{
+		".gitattributes": "*.fail filter=boom\n",
+		"x.fail":         "payload\n",
+		"main.go":        "package main\n",
+	})
+	gitRun(t, repo2, "config", "filter.boom.smudge", "false")
+	gitRun(t, repo2, "config", "filter.boom.required", "true")
+
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+service "go" "svc1" {
+  src { path = "./repos/svc1" }
+  runtime { cmd = ["./svc1"] }
+}
+
+service "go" "svc2" {
+  src { path = "./repos/svc2" }
+  runtime { cmd = ["./svc2"] }
+}
+`)
+
+	t.Chdir(root)
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	if err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat", "svc1"}, home, kc); err != nil {
+		t.Fatalf("runWorkspaceCreate: %v", err)
+	}
+	wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+	userEdit := filepath.Join(wsDir, "src", "svc1", "user.txt")
+	mustWrite(t, userEdit, "keep\n")
+
+	feat := mustWorkspaceName(t, "feat")
+	err := runWorkspaceServiceAdd(t.Context(), discardLogger(), io.Discard, feat, []string{"svc1", "svc2"}, home, kc)
+	if err == nil {
+		t.Fatal("runWorkspaceServiceAdd succeeded despite failing checkout filter, want error")
+	}
+	if !strings.Contains(err.Error(), "git checkout:") {
+		t.Fatalf("error = %v, want failure after worktree add --lock (git checkout)", err)
+	}
+	if zfs.Exists(filepath.Join(wsDir, "src", "svc2")) {
+		t.Fatal("failed svc2 worktree directory was left behind")
+	}
+	assertOnlyPrimaryWorktree(t, repo2)
+	if got := readBack(t, userEdit); got != "keep\n" {
+		t.Errorf("existing svc1 worktree was disturbed: %q", got)
+	}
+}
+
 func gitRun(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	ztest.AssertSystem(t)
@@ -903,4 +1059,51 @@ func mustWorkspaceName(t *testing.T, raw string) invocation.WorkspaceName {
 		t.Fatalf("ParseWorkspaceName(%q): %v", raw, err)
 	}
 	return ws
+}
+
+func initGitRepo(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	mustDir(t, dir)
+	for rel, body := range files {
+		mustWrite(t, filepath.Join(dir, rel), body)
+	}
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
+}
+
+func assertOnlyPrimaryWorktree(t *testing.T, repo string) {
+	t.Helper()
+	ztest.AssertSystem(t)
+	out, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").Output()
+	if err != nil {
+		t.Fatalf("git worktree list: %v", err)
+	}
+	list := string(out)
+	var worktrees []string
+	for line := range strings.SplitSeq(list, "\n") {
+		if wt, ok := strings.CutPrefix(line, "worktree "); ok {
+			worktrees = append(worktrees, wt)
+		}
+		if line == "locked" || strings.HasPrefix(line, "locked ") || line == "prunable" || strings.HasPrefix(line, "prunable ") {
+			t.Fatalf("unexpected locked/prunable worktree state for %s:\n%s", repo, list)
+		}
+	}
+	if len(worktrees) != 1 {
+		t.Fatalf("expected only primary worktree for %s, got:\n%s", repo, list)
+	}
+	if entries, err := zfs.ReadDir(filepath.Join(repo, ".git", "worktrees")); err == nil && len(entries) > 0 {
+		t.Fatalf("leftover admin entries in %s/.git/worktrees: %d", repo, len(entries))
+	}
+	wantRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", repo, err)
+	}
+	gotRepo, err := filepath.EvalSymlinks(worktrees[0])
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", worktrees[0], err)
+	}
+	if gotRepo != wantRepo {
+		t.Fatalf("remaining worktree = %q, want primary %q", gotRepo, wantRepo)
+	}
 }

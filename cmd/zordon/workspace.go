@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
@@ -100,12 +102,10 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	}
 	log.Info("zordon", "created workspace %q", name.Name())
 
-	rollback := func(checkoutFailed bool) {
+	rollback := func(attempted []checkoutItem) {
+		cleanupWorktrees(ctx, log, attempted)
 		if rmErr := ws.Remove(); rmErr != nil {
 			log.Warn("zordon", "rollback workspace %q failed: %v", name.Name(), rmErr)
-		}
-		if checkoutFailed {
-			log.Info("zordon", "note: run `git worktree prune` in affected primaries to drop stale registrations")
 		}
 	}
 
@@ -113,7 +113,7 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	// reads them the moment the directory exists, and while src/ is still
 	// absent nothing can accidentally be written into a service's git tree.
 	if err := writeWorkspaceFiles(spec, fileTargets, log, out); err != nil {
-		rollback(false)
+		rollback(nil)
 		return err
 	}
 
@@ -124,8 +124,8 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 		if len(picks) == 0 {
 			log.Info("zordon", "no workspaceable services (all run from $PATH); nothing to check out")
 		}
-	} else if err := executeCheckoutPlan(ctx, log, checkoutItems); err != nil {
-		rollback(true)
+	} else if attempted, _, err := executeCheckoutPlan(ctx, log, checkoutItems); err != nil {
+		rollback(attempted)
 		return err
 	}
 	fmt.Fprintf(out, "workspace ready. Bring it up with:\n  cd %s && zordon start\n", ws.Dir())
@@ -490,7 +490,14 @@ func checkoutServices(ctx context.Context, log *zlog.Logger, spec *alphasfile.Wo
 		log.Info("zordon", "no workspaceable services (all run from $PATH); nothing to check out")
 		return nil
 	}
-	return executeCheckoutPlan(ctx, log, items)
+	_, failed, err := executeCheckoutPlan(ctx, log, items)
+	if err != nil {
+		if failed != nil {
+			cleanupWorktrees(ctx, log, []checkoutItem{*failed})
+		}
+		return err
+	}
+	return nil
 }
 
 type checkoutItem struct {
@@ -565,6 +572,9 @@ func planCheckoutServices(spec *alphasfile.WorkspaceSpec, ws invocation.Workspac
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", svc, err)
 		}
+		if err := source.CheckRef(branches[svc]); err != nil {
+			return nil, fmt.Errorf("%s: %w", svc, err)
+		}
 		items[i] = checkoutItem{
 			svc:     svc,
 			ref:     ref,
@@ -576,17 +586,21 @@ func planCheckoutServices(spec *alphasfile.WorkspaceSpec, ws invocation.Workspac
 	return items, nil
 }
 
-func executeCheckoutPlan(ctx context.Context, log *zlog.Logger, items []checkoutItem) error {
+func executeCheckoutPlan(ctx context.Context, log *zlog.Logger, items []checkoutItem) ([]checkoutItem, *checkoutItem, error) {
 	runner := func(ctx context.Context, c *exec.Cmd) error {
 		c.Stdout = os.Stderr // keep stdout clean
 		c.Stderr = os.Stderr
 		return c.Run()
 	}
+	attempted := make([]checkoutItem, 0, len(items))
 	for _, item := range items {
 		log.Info("zordon", "%s: ensuring primary (%s)", item.svc, item.primary.Kind)
 		if err := item.primary.Ensure(ctx, runner); err != nil {
-			return fmt.Errorf("%s: ensure primary: %w", item.svc, err)
+			return attempted, nil, fmt.Errorf("%s: ensure primary: %w", item.svc, err)
 		}
+		// Track before AddWorktree so a mid-checkout failure while the worktree
+		// is still locked is included in rollback cleanup.
+		attempted = append(attempted, item)
 		refMsg := item.ref
 		if refMsg == "" {
 			refMsg = "HEAD"
@@ -594,11 +608,30 @@ func executeCheckoutPlan(ctx context.Context, log *zlog.Logger, items []checkout
 		log.Info("zordon", "%s: git worktree add %s @ %s (branch %s)", item.svc, item.dest, refMsg, item.branch)
 		warn, err := item.primary.AddWorktree(ctx, item.dest, item.branch, runner)
 		if err != nil {
-			return fmt.Errorf("%s: %w", item.svc, err)
+			failed := item
+			return attempted, &failed, fmt.Errorf("%s: %w", item.svc, err)
 		}
 		if warn != "" {
 			log.Warn("zordon", "%s: %s", item.svc, warn)
 		}
 	}
-	return nil
+	return attempted, nil, nil
+}
+
+func cleanupWorktrees(ctx context.Context, log *zlog.Logger, items []checkoutItem) {
+	if len(items) == 0 {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	quietRunner := func(ctx context.Context, c *exec.Cmd) error {
+		c.Stdout = io.Discard
+		c.Stderr = io.Discard
+		return c.Run()
+	}
+	for _, item := range slices.Backward(items) {
+		if err := item.primary.RemoveWorktree(cleanupCtx, item.dest, quietRunner); err != nil {
+			log.Warn("zordon", "rollback worktree %s failed: %v", item.svc, err)
+		}
+	}
 }
