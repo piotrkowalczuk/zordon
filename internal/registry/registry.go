@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,11 +47,13 @@ import (
 // port uniqueness at registry level. Lookup by port is best-effort:
 // the first match wins.
 type Entry struct {
-	Port    int       `json:"port"`
-	FsHash  string    `json:"fs_hash"`
-	Service string    `json:"service"`
-	PGID    int       `json:"pgid"`
-	TS      time.Time `json:"ts"`
+	Port      int       `json:"port"`
+	FsHash    string    `json:"fs_hash"`
+	Service   string    `json:"service"`
+	PGID      int       `json:"pgid"`
+	TS        time.Time `json:"ts"`
+	BootID    string    `json:"boot_id,omitempty"`
+	ProcStart string    `json:"proc_start,omitempty"`
 }
 
 // Logger is the subset of zlog.Logger the registry needs — broken out
@@ -65,8 +68,20 @@ type Logger interface {
 // (FsHash, Service) are replaced — a service restart shouldn't leave
 // two stale rows.
 func Register(kc zlock.GlobalKeychain, zordonHome string, e Entry) error {
+	if e.PGID <= 1 {
+		return fmt.Errorf("registry: invalid pgid %d (must be > 1)", e.PGID)
+	}
+	if e.PGID == syscall.Getpgrp() {
+		return fmt.Errorf("registry: refusing to register own process group %d", e.PGID)
+	}
 	if e.TS.IsZero() {
 		e.TS = time.Now().UTC()
+	}
+	if e.BootID == "" {
+		e.BootID = currentBootID()
+	}
+	if e.ProcStart == "" {
+		e.ProcStart = processStartID(e.PGID)
 	}
 	return withFile(kc, zordonHome, func(entries []Entry) ([]Entry, error) {
 		entries = dropByService(entries, e.FsHash, e.Service)
@@ -121,9 +136,9 @@ func ListByFsHash(kc zlock.GlobalKeychain, zordonHome, fsHash string) ([]Entry, 
 // alpha startup BEFORE binding the control socket so the new alpha doesn't
 // collide with squatters from the previous (dead) one.
 //
-// Entries whose pgid is already gone (process exited cleanly between
-// registration and now) are removed without signal — there's nothing
-// to reap.
+// Entries whose pgid is invalid (<= 1 or our own process group), from a prior
+// boot, recycled to a newer process, or already gone are pruned without
+// signaling.
 func ReapByFsHash(kc zlock.GlobalKeychain, zordonHome, fsHash string, grace time.Duration, log Logger) error {
 	var ours []Entry
 	if err := withFile(kc, zordonHome, func(entries []Entry) ([]Entry, error) {
@@ -140,8 +155,30 @@ func ReapByFsHash(kc zlock.GlobalKeychain, zordonHome, fsHash string, grace time
 		return err
 	}
 
+	selfPGID := syscall.Getpgrp()
+	curBoot := currentBootID()
 	var alive []Entry
 	for _, e := range ours {
+		if e.PGID <= 1 || e.PGID == selfPGID {
+			if log != nil {
+				log.Warn("registry", "orphan reaper: skipping invalid pgid=%d (%s)", e.PGID, e.Service)
+			}
+			continue
+		}
+		if curBoot != "" && e.BootID != "" && e.BootID != curBoot {
+			if log != nil {
+				log.Warn("registry", "orphan reaper: skipping stale pgid=%d (%s) from previous boot", e.PGID, e.Service)
+			}
+			continue
+		}
+		if e.ProcStart != "" {
+			if curStart := processStartID(e.PGID); curStart != "" && curStart != e.ProcStart {
+				if log != nil {
+					log.Warn("registry", "orphan reaper: skipping recycled pgid=%d (%s)", e.PGID, e.Service)
+				}
+				continue
+			}
+		}
 		if syscall.Kill(-e.PGID, 0) != nil {
 			continue
 		}
@@ -267,4 +304,19 @@ func writeEntries(path string, entries []Entry) error {
 		return fmt.Errorf("registry: %w", err)
 	}
 	return nil
+}
+
+// parseLinuxProcStart extracts field 22 (starttime in clock ticks since boot)
+// from a /proc/<pid>/stat line, anchoring on the last ')' because comm may
+// contain spaces and parentheses.
+func parseLinuxProcStart(stat string) string {
+	idx := strings.LastIndexByte(stat, ')')
+	if idx < 0 || idx+1 >= len(stat) {
+		return ""
+	}
+	fields := strings.Fields(stat[idx+1:])
+	if len(fields) <= 19 {
+		return ""
+	}
+	return fields[19]
 }

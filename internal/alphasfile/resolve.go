@@ -12,9 +12,12 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/hashicorp/hcl/v2/hclparse"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/zclconf/go-cty/cty"
 
-	"github.com/piotrkowalczuk/zordon/internal/source"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 )
 
@@ -30,10 +33,10 @@ const (
 // Fetcher gets the repositories that imports name by identity.
 type Fetcher interface {
 	// Resolve returns the commit ref points at now, fetching as needed.
-	Resolve(repo, ref string) (commit string, err error)
+	Resolve(repo zgit.Repo, ref zgit.Ref) (commit zgit.Commit, err error)
 	// Materialize checks repo out at commit into dest, reusing a finished
 	// checkout of the same commit.
-	Materialize(repo, commit, dest string) error
+	Materialize(repo zgit.Repo, commit zgit.Commit, dest string) error
 }
 
 // LoadOptions tunes how LoadTreeWith follows imports.
@@ -69,9 +72,39 @@ type LockChange struct {
 	New  string
 }
 
-// resolved is where an import points: a file or a package directory on
-// disk, the identity the config hash records for it, the checkout root a
-// remote file's relative paths must stay inside, and where it came from.
+// ReadWorkFile returns the search directories of a zordon.work file,
+// absolute, in declaration order. Relative directories resolve against the
+// file's own directory.
+func ReadWorkFile(path string) ([]string, error) {
+	b, err := zfs.Read(path)
+	if err != nil {
+		return nil, err
+	}
+	file, diags := hclparse.NewParser().ParseHCL(b, path)
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("zordon.work: %s", diags.Error())
+	}
+	var doc workDoc
+	if diags := gohcl.DecodeBody(file.Body, nil, &doc); diags.HasErrors() {
+		return nil, fmt.Errorf("zordon.work: %s", diags.Error())
+	}
+	seen := map[string]hcl.Range{}
+	out := make([]string, 0, len(doc.Search))
+	for _, s := range doc.Search {
+		dir := filepath.Clean(resolveSrcDir(filepath.Dir(path), s.Dir))
+		info, err := zfs.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%s: search %q: %s is not a directory", s.DefRange, s.Dir, dir)
+		}
+		if prev, dup := seen[dir]; dup {
+			return nil, fmt.Errorf("%s: search %q repeats the entry at %s", s.DefRange, s.Dir, prev)
+		}
+		seen[dir] = s.DefRange
+		out = append(out, dir)
+	}
+	return out, nil
+}
+
 type resolved struct {
 	path     string
 	identity string
@@ -80,9 +113,6 @@ type resolved struct {
 	origin   string
 }
 
-// importSource resolves an import block to a file or a package directory.
-// visit sees every loaded file, the entrypoint first, before any of its
-// imports is resolved.
 type importSource interface {
 	visit(f *treeFile) error
 	resolve(importer *treeFile, imp *importBlock) (resolved, error)
@@ -97,25 +127,28 @@ type identitySource struct {
 	entry       *reqScope
 	entryDirect map[string]bool
 	changes     []LockChange
-	// fresh maps (vcsRepo, ref) to the commit resolved during this load, so
-	// an update fetches each once and every import of it reads the same commit.
-	fresh map[sourceKey]string
+	fresh       map[repoRefKey]zgit.Commit
 }
 
 type refUse struct {
-	ref string
+	ref zgit.Ref
 	at  hcl.Range
 }
 
-// reqScope is where a file takes the versions of its remote imports from:
-// the zordon.mod of its module, or its own require blocks when no
-// zordon.mod is above it.
+type parsedRequire struct {
+	block *requireBlock
+	ref   zgit.Ref
+}
+
 type reqScope struct {
-	// where names the place in messages, and hint where a missing require
-	// goes.
 	where string
 	hint  string
-	reqs  map[string]*requireBlock
+	reqs  map[string]*parsedRequire
+}
+
+type repoRefKey struct {
+	repo zgit.Repo
+	ref  zgit.Ref
 }
 
 func newIdentitySource(opts LoadOptions) (*identitySource, error) {
@@ -143,7 +176,7 @@ func newIdentitySource(opts LoadOptions) (*identitySource, error) {
 		mods:        map[string]*modFile{},
 		scopes:      map[*treeFile]*reqScope{},
 		entryDirect: map[string]bool{},
-		fresh:       map[sourceKey]string{},
+		fresh:       map[repoRefKey]zgit.Commit{},
 	}, nil
 }
 
@@ -175,8 +208,8 @@ func (s *identitySource) visit(f *treeFile) error {
 		s.entry = sc
 		for _, imp := range f.root.allImports() {
 			if !isLocalPath(imp.Path) {
-				if repo, sub, _, err := source.SplitIdentity(imp.Path); err == nil {
-					if key, _ := matchRequire(sc.reqs, repo, sub); key != "" {
+				if id, err := zgit.ParseIdentity(imp.Path); err == nil {
+					if key, _ := matchRequire(sc.reqs, id.Repo().String(), id.Sub()); key != "" {
 						s.entryDirect[key] = true
 					}
 				}
@@ -197,18 +230,22 @@ func (s *identitySource) resolve(importer *treeFile, imp *importBlock) (resolved
 }
 
 func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, rawPath string) (resolved, error) {
-	repo, sub, ref, err := source.SplitIdentity(rawPath)
+	parsed, err := zgit.ParseIdentity(rawPath)
 	if err != nil {
 		return resolved{}, fmt.Errorf("%s: %s %q is neither a local path (those start with ./, ../, / or ~/) nor a remote identity such as github.com/owner/repo/dir: %w", imp.DefRange, imp.keyword, imp.Path, err)
 	}
+	repo := parsed.Repo()
+	repoStr := repo.String()
+	sub := parsed.Sub()
 	sc := s.scopes[importer]
-	if ref != "" {
-		return resolved{}, fmt.Errorf("%s: %s %q: a version is not part of an import path; drop @%s and add require %q { ref = %q } %s", imp.DefRange, imp.keyword, imp.Path, ref, repo, ref, sc.hint)
+	if !parsed.Ref().IsEmpty() {
+		refStr := parsed.Ref().String()
+		return resolved{}, fmt.Errorf("%s: %s %q: a version is not part of an import path; drop @%s and add require %q { ref = %q } %s", imp.DefRange, imp.keyword, imp.Path, refStr, repoStr, refStr, sc.hint)
 	}
-	reqKey, req := matchRequire(sc.reqs, repo, sub)
-	entryKey, entryReq := matchRequire(s.entry.reqs, repo, sub)
-	hasSubpathReq := (reqKey != "" && reqKey != repo) || (entryKey != "" && entryKey != repo)
-	if res, ok := sameCheckout(importer, repo, sub); ok {
+	reqKey, req := matchRequire(sc.reqs, repoStr, sub)
+	entryKey, entryReq := matchRequire(s.entry.reqs, repoStr, sub)
+	hasSubpathReq := (reqKey != "" && reqKey != repoStr) || (entryKey != "" && entryKey != repoStr)
+	if res, ok := sameCheckout(importer, repoStr, sub); ok {
 		if !hasSubpathReq {
 			return confinedResult(imp, res)
 		}
@@ -220,29 +257,28 @@ func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, raw
 		reqKey, req = entryKey, entryReq
 	}
 	if req == nil {
-		return resolved{}, fmt.Errorf("%s: %s %q: no version of %s is required here; add require %q { ref = \"<branch, tag or commit>\" } %s, or run zordon pkg get %s@<ref>", imp.DefRange, imp.keyword, imp.Path, repo, repo, sc.hint, repo)
+		return resolved{}, fmt.Errorf("%s: %s %q: no version of %s is required here; add require %q { ref = \"<branch, tag or commit>\" } %s, or run zordon pkg get %s@<ref>", imp.DefRange, imp.keyword, imp.Path, repoStr, repoStr, sc.hint, repoStr)
 	}
-	id := strings.TrimSuffix(repo+"/"+sub, "/")
+	id := parsed.Path()
 	if res, ok, err := s.search(imp, id); err != nil || ok {
-		// A pin the search stands in for survives a rewrite of the lock.
 		if ok {
 			for k := range s.lock.repos {
-				if k.repo == reqKey || k.repo == repo {
+				if k.repo == reqKey || k.repo == repoStr {
 					s.lock.used[k] = true
 				}
 			}
 		}
 		return res, err
 	}
-	ref, at := req.Ref, req.DefRange
+	ref, at := req.ref, req.block.DefRange
 	if sc != s.entry {
 		if entryReq != nil {
 			if len(entryKey) > len(reqKey) || !s.entryDirect[entryKey] {
-				reqKey, ref = entryKey, entryReq.Ref
+				reqKey, ref = entryKey, entryReq.ref
 			}
 		} else {
 			if prev, seen := s.refs[reqKey]; seen && prev.ref != ref {
-				return resolved{}, fmt.Errorf("%s: require %q asks for ref %q, but %s asks for %q; one stack uses one version of a repository, so pin it in %s", req.DefRange, reqKey, ref, prev.at, prev.ref, s.entry.where)
+				return resolved{}, fmt.Errorf("%s: require %q asks for ref %q, but %s asks for %q; one stack uses one version of a repository, so pin it in %s", req.block.DefRange, reqKey, ref.String(), prev.at, prev.ref.String(), s.entry.where)
 			}
 			s.refs[reqKey] = refUse{ref: ref, at: at}
 		}
@@ -254,21 +290,21 @@ func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, raw
 	if s.opts.Home == "" {
 		return resolved{}, fmt.Errorf("%s: %s %q: remote imports need a zordon home for their checkouts", imp.DefRange, imp.keyword, imp.Path)
 	}
-	dest := filepath.Join(s.opts.Home, "mod", filepath.FromSlash(repo)+"@"+commit)
+	dest := filepath.Join(s.opts.Home, "mod", filepath.FromSlash(repoStr)+"@"+commit.String())
 	if s.opts.Fetcher == nil {
 		if !zfs.Exists(dest) {
-			return resolved{}, fmt.Errorf("%s: %s %q: %s@%s is not checked out and fetching is off", imp.DefRange, imp.keyword, imp.Path, repo, shortCommit(commit))
+			return resolved{}, fmt.Errorf("%s: %s %q: %s@%s is not checked out and fetching is off", imp.DefRange, imp.keyword, imp.Path, repoStr, commit.Short())
 		}
 	} else if err := s.opts.Fetcher.Materialize(repo, commit, dest); err != nil {
 		return resolved{}, fmt.Errorf("%s: %s %q: %w", imp.DefRange, imp.keyword, imp.Path, err)
 	}
-	repoAt := repo + "@" + commit
+	repoAt := repoStr + "@" + commit.String()
 	return confinedResult(imp, resolved{
 		path:     filepath.Join(dest, filepath.FromSlash(sub)),
 		identity: repoAt + "//" + sub,
 		confine:  dest,
 		repoAt:   repoAt,
-		origin:   repo + "@" + shortCommit(commit),
+		origin:   repoStr + "@" + commit.Short(),
 	})
 }
 
@@ -279,9 +315,6 @@ func confinedResult(imp *importBlock, res resolved) (resolved, error) {
 	return res, nil
 }
 
-// resolveLocal resolves a path relative to the importing file. Inside a
-// remote checkout it must stay inside that checkout, so a fetched file can
-// never read the machine it runs on.
 func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (resolved, error) {
 	p := filepath.Clean(resolveSrcDir(importer.dir, imp.Path))
 	if importer.confine == "" {
@@ -315,9 +348,6 @@ func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (res
 	}, nil
 }
 
-// confined reports whether p lies inside root, both as spelled and where its
-// symlinks really lead, so a link committed to a fetched repository cannot
-// reach the machine.
 func confined(root, p string) bool {
 	if root == "" {
 		return false
@@ -326,9 +356,6 @@ func confined(root, p string) bool {
 	return err == nil
 }
 
-// search finds id in the zordon.work search directories: a directory whose
-// zordon.mod module is a prefix of id, or a root laid out as
-// <host>/<owner>/<repo>. Two directories providing id is an error.
 func (s *identitySource) search(imp *importBlock, id string) (resolved, bool, error) {
 	type hit struct{ dir, path, how string }
 	var hits []hit
@@ -374,11 +401,11 @@ func (s *identitySource) modOf(dir string) (string, error) {
 }
 
 func (s *identitySource) subModOf(dir, id string) (string, string, error) {
-	_, sub, _, err := source.SplitIdentity(id)
-	if err != nil || sub == "" {
+	parsed, err := zgit.ParseIdentity(id)
+	if err != nil || parsed.Sub() == "" {
 		return "", "", nil
 	}
-	for cur := sub; cur != ""; {
+	for cur := parsed.Sub(); cur != ""; {
 		subDir := filepath.Join(dir, filepath.FromSlash(cur))
 		mod, err := s.modOf(subDir)
 		if err != nil {
@@ -397,7 +424,6 @@ func (s *identitySource) subModOf(dir, id string) (string, string, error) {
 	return "", "", nil
 }
 
-// modIn reads dir/zordon.mod once; nil when the directory has none.
 func (s *identitySource) modIn(dir string) (*modFile, error) {
 	if mod, ok := s.mods[dir]; ok {
 		return mod, nil
@@ -410,8 +436,6 @@ func (s *identitySource) modIn(dir string) (*modFile, error) {
 	return mod, nil
 }
 
-// modAbove finds the nearest zordon.mod at or above dir. Inside a remote
-// checkout the search stops at the checkout's root.
 func (s *identitySource) modAbove(dir, confine string) (*modFile, error) {
 	for {
 		if p := filepath.Join(dir, ModFileName); confine != "" && !confined(confine, p) {
@@ -429,8 +453,6 @@ func (s *identitySource) modAbove(dir, confine string) (*modFile, error) {
 	}
 }
 
-// sameCheckout resolves an identity that names the repository the importer
-// was itself fetched from: the same checkout, not a second version.
 func sameCheckout(importer *treeFile, repo, sub string) (resolved, bool) {
 	own, _, ok := strings.Cut(importer.repoAt, "@")
 	if !ok || own != repo {
@@ -445,8 +467,7 @@ func sameCheckout(importer *treeFile, repo, sub string) (resolved, bool) {
 	}, true
 }
 
-// matchRequire finds the longest prefix match for repo[/sub] in reqs.
-func matchRequire(reqs map[string]*requireBlock, repo, sub string) (string, *requireBlock) {
+func matchRequire(reqs map[string]*parsedRequire, repo, sub string) (string, *parsedRequire) {
 	if len(reqs) == 0 {
 		return "", nil
 	}
@@ -466,62 +487,64 @@ func matchRequire(reqs map[string]*requireBlock, repo, sub string) (string, *req
 	}
 }
 
-func requireMap(blocks []*requireBlock) (map[string]*requireBlock, error) {
-	out := map[string]*requireBlock{}
+func requireMap(blocks []*requireBlock) (map[string]*parsedRequire, error) {
+	out := map[string]*parsedRequire{}
 	for _, rb := range blocks {
-		repo, sub, ref, err := source.SplitIdentity(rb.Repo)
-		key := repo
-		if sub != "" {
-			key = repo + "/" + sub
-		}
+		id, err := zgit.ParseIdentity(rb.Repo)
 		switch {
 		case err != nil:
 			return nil, fmt.Errorf("%s: require %q: %w", rb.DefRange, rb.Repo, err)
-		case ref != "" || key != rb.Repo:
-			return nil, fmt.Errorf("%s: require %q: name the repository alone, such as %q, and put the version in ref", rb.DefRange, rb.Repo, key)
+		case !id.Ref().IsEmpty() || id.Path() != rb.Repo:
+			return nil, fmt.Errorf("%s: require %q: name the repository alone, such as %q, and put the version in ref", rb.DefRange, rb.Repo, id.Path())
 		case strings.TrimSpace(rb.Ref) == "":
 			return nil, fmt.Errorf("%s: require %q: ref names a branch, tag or commit and cannot be empty", rb.DefRange, rb.Repo)
 		}
-		if err := source.CheckRef(rb.Ref); err != nil {
+		ref, err := zgit.ParseRef(rb.Ref)
+		if err != nil {
 			return nil, fmt.Errorf("%s: require %q: %w", rb.DefRange, rb.Repo, err)
 		}
+		key := id.Path()
 		if prev, dup := out[key]; dup {
-			return nil, fmt.Errorf("%s: require %q repeats the require at %s", rb.DefRange, rb.Repo, prev.DefRange)
+			return nil, fmt.Errorf("%s: require %q repeats the require at %s", rb.DefRange, rb.Repo, prev.block.DefRange)
 		}
-		out[key] = rb
+		out[key] = &parsedRequire{block: rb, ref: ref}
 	}
 	return out, nil
 }
 
-func (s *identitySource) commitFor(reqKey, vcsRepo, ref string, imp *importBlock) (string, error) {
+func (s *identitySource) commitFor(reqKey string, vcsRepo zgit.Repo, ref zgit.Ref, imp *importBlock) (zgit.Commit, error) {
 	k := sourceKey{repo: reqKey, ref: ref}
-	fk := sourceKey{repo: vcsRepo, ref: ref}
+	fk := repoRefKey{repo: vcsRepo, ref: ref}
 	commit, locked := s.lock.repos[k]
-	if locked && (!s.updating(reqKey, vcsRepo) || s.fresh[fk] != "") {
+	if locked && (!s.updating(reqKey, vcsRepo.String()) || !s.fresh[fk].IsZero()) {
 		s.lock.used[k] = true
 		return commit, nil
 	}
-	if c := s.fresh[fk]; c != "" {
+	if c := s.fresh[fk]; !c.IsZero() {
 		commit = c
 	} else {
 		if s.opts.Fetcher == nil {
-			return "", fmt.Errorf("%s: %s %q: %s@%s is not in %s and fetching is off", imp.DefRange, imp.keyword, imp.Path, reqKey, ref, LockFileName)
+			return zgit.Commit{}, fmt.Errorf("%s: %s %q: %s@%s is not in %s and fetching is off", imp.DefRange, imp.keyword, imp.Path, reqKey, ref.String(), LockFileName)
 		}
 		var err error
 		commit, err = s.opts.Fetcher.Resolve(vcsRepo, ref)
 		if err != nil {
-			return "", fmt.Errorf("%s: %s %q: %w", imp.DefRange, imp.keyword, imp.Path, err)
+			return zgit.Commit{}, fmt.Errorf("%s: %s %q: %w", imp.DefRange, imp.keyword, imp.Path, err)
 		}
 		s.fresh[fk] = commit
 	}
 	old := s.lock.repos[k]
-	if old == "" {
+	if old.IsZero() {
 		if init, ok := s.lock.initial[reqKey]; ok && !s.lock.used[sourceKey{repo: reqKey, ref: init.ref}] {
 			old = init.commit
 		}
 	}
 	if !locked || s.lock.repos[k] != commit {
-		s.changes = append(s.changes, LockChange{Repo: reqKey, Ref: ref, Old: old, New: commit})
+		oldStr := ""
+		if !old.IsZero() {
+			oldStr = old.String()
+		}
+		s.changes = append(s.changes, LockChange{Repo: reqKey, Ref: ref.String(), Old: oldStr, New: commit.String()})
 		s.lock.dirty = true
 	}
 	s.lock.repos[k] = commit
@@ -535,23 +558,21 @@ func (s *identitySource) updating(reqKey, vcsRepo string) bool {
 
 type lockFile struct {
 	path    string
-	repos   map[sourceKey]string
+	repos   map[sourceKey]zgit.Commit
 	initial map[string]lockEntry
 	used    map[sourceKey]bool
-	sources map[sourceKey]string
+	sources map[sourceKey]zgit.Commit
 	dirty   bool
 }
 
-// sourceKey names a git source in the lock: the repository a service builds
-// from and the ref it follows, HEAD when it names no branch.
 type sourceKey struct {
 	repo string
-	ref  string
+	ref  zgit.Ref
 }
 
 type lockEntry struct {
-	ref    string
-	commit string
+	ref    zgit.Ref
+	commit zgit.Commit
 }
 
 type lockDoc struct {
@@ -570,10 +591,10 @@ type lockDoc struct {
 func readLock(path string) (*lockFile, error) {
 	l := &lockFile{
 		path:    path,
-		repos:   map[sourceKey]string{},
+		repos:   map[sourceKey]zgit.Commit{},
 		initial: map[string]lockEntry{},
 		used:    map[sourceKey]bool{},
-		sources: map[sourceKey]string{},
+		sources: map[sourceKey]zgit.Commit{},
 	}
 	if path == "" || !zfs.Exists(path) {
 		return l, nil
@@ -591,24 +612,37 @@ func readLock(path string) (*lockFile, error) {
 		return nil, fmt.Errorf("%s: %s", LockFileName, diags.Error())
 	}
 	for _, r := range doc.Repos {
-		if !source.IsCommit(r.Commit) {
+		if err := validateLockRepo(r.Repo, true); err != nil {
+			return nil, fmt.Errorf("%s: repo %q: %w; remove the entry and run zordon pkg update", path, r.Repo, err)
+		}
+		ref, err := zgit.ParseOptionalRef(r.Ref)
+		if err != nil {
+			return nil, fmt.Errorf("%s: repo %q: %w; remove the entry and run zordon pkg update", path, r.Repo, err)
+		}
+		commit, err := zgit.ParseCommit(r.Commit)
+		if err != nil {
 			return nil, fmt.Errorf("%s: repo %q: commit %q is not a commit hash; remove the entry and run zordon pkg update", path, r.Repo, r.Commit)
 		}
-		l.repos[sourceKey{repo: r.Repo, ref: r.Ref}] = r.Commit
-		l.initial[r.Repo] = lockEntry{ref: r.Ref, commit: r.Commit}
+		l.repos[sourceKey{repo: r.Repo, ref: ref}] = commit
+		l.initial[r.Repo] = lockEntry{ref: ref, commit: commit}
 	}
 	for _, s := range doc.Sources {
-		if !source.IsCommit(s.Commit) {
+		if err := validateLockRepo(s.Repo, false); err != nil {
+			return nil, fmt.Errorf("%s: source %q: %w; remove the entry and run zordon start --pull=srv", path, s.Repo, err)
+		}
+		ref, err := zgit.ParseOptionalRef(s.Ref)
+		if err != nil {
+			return nil, fmt.Errorf("%s: source %q: %w; remove the entry and run zordon start --pull=srv", path, s.Repo, err)
+		}
+		commit, err := zgit.ParseCommit(s.Commit)
+		if err != nil {
 			return nil, fmt.Errorf("%s: source %q: commit %q is not a commit hash; remove the entry and run zordon start --pull=srv", path, s.Repo, s.Commit)
 		}
-		l.sources[sourceKey{repo: s.Repo, ref: s.Ref}] = s.Commit
+		l.sources[sourceKey{repo: s.Repo, ref: ref}] = commit
 	}
 	return l, nil
 }
 
-// lockPins serializes reading and rewriting the lock across zordon processes,
-// see zlock.GlobalKeychain.LockPins. Without a lock or a keychain there is
-// nothing to serialize.
 func lockPins(opts LoadOptions) (func(), error) {
 	if opts.LockPath == "" || opts.Keychain == (zlock.GlobalKeychain{}) {
 		return func() {}, nil
@@ -616,13 +650,15 @@ func lockPins(opts LoadOptions) (func(), error) {
 	return opts.Keychain.LockPins(context.Background(), opts.LockPath)
 }
 
-// write rewrites the lock, sorted: the repositories this load used when
-// pruneRepos is set, every repository it holds otherwise, and every source.
-// A load of the tree knows which repositories the stack imports but nothing
-// of the services' sources; pinning the sources knows the reverse.
 func (l *lockFile) write(pruneRepos bool) error {
-	var b strings.Builder
-	b.WriteString("# Generated by zordon. Commit it; `zordon pkg update` moves the pins.\n")
+	f := hclwrite.NewEmptyFile()
+	body := f.Body()
+	body.AppendUnstructuredTokens(hclwrite.Tokens{
+		{
+			Type:  hclsyntax.TokenComment,
+			Bytes: []byte("# Generated by zordon. Commit it; `zordon pkg update` moves the pins.\n"),
+		},
+	})
 	repos := make([]sourceKey, 0, len(l.repos))
 	for k := range l.repos {
 		if !pruneRepos || l.used[k] {
@@ -630,18 +666,24 @@ func (l *lockFile) write(pruneRepos bool) error {
 		}
 	}
 	slices.SortFunc(repos, func(a, b sourceKey) int {
-		return cmp.Or(strings.Compare(a.repo, b.repo), strings.Compare(a.ref, b.ref))
+		return cmp.Or(strings.Compare(a.repo, b.repo), strings.Compare(a.ref.String(), b.ref.String()))
 	})
 	for _, k := range repos {
-		fmt.Fprintf(&b, "\nrepo %q {\n  ref    = %q\n  commit = %q\n}\n", k.repo, k.ref, l.repos[k])
+		body.AppendNewline()
+		blk := body.AppendNewBlock("repo", []string{k.repo})
+		blk.Body().SetAttributeValue("ref", cty.StringVal(k.ref.String()))
+		blk.Body().SetAttributeValue("commit", cty.StringVal(l.repos[k].String()))
 	}
 	keys := slices.SortedFunc(maps.Keys(l.sources), func(a, b sourceKey) int {
-		return cmp.Or(strings.Compare(a.repo, b.repo), strings.Compare(a.ref, b.ref))
+		return cmp.Or(strings.Compare(a.repo, b.repo), strings.Compare(a.ref.String(), b.ref.String()))
 	})
 	for _, k := range keys {
-		fmt.Fprintf(&b, "\nsource %q {\n  ref    = %q\n  commit = %q\n}\n", k.repo, k.ref, l.sources[k])
+		body.AppendNewline()
+		blk := body.AppendNewBlock("source", []string{k.repo})
+		blk.Body().SetAttributeValue("ref", cty.StringVal(k.ref.String()))
+		blk.Body().SetAttributeValue("commit", cty.StringVal(l.sources[k].String()))
 	}
-	return zfs.AtomicWrite(l.path, []byte(b.String()))
+	return zfs.AtomicWrite(l.path, hclwrite.Format(f.Bytes()))
 }
 
 type modDoc struct {
@@ -652,10 +694,9 @@ type modDoc struct {
 type modFile struct {
 	path   string
 	module string
-	reqs   map[string]*requireBlock
+	reqs   map[string]*parsedRequire
 }
 
-// readMod reads dir/zordon.mod; nil when the directory has none.
 func readMod(dir string) (*modFile, error) {
 	path := filepath.Join(dir, ModFileName)
 	if !zfs.Exists(path) {
@@ -673,14 +714,18 @@ func readMod(dir string) (*modFile, error) {
 	if diags := gohcl.DecodeBody(file.Body, nil, &doc); diags.HasErrors() {
 		return nil, fmt.Errorf("%s", diags.Error())
 	}
-	if _, _, _, err := source.SplitIdentity(doc.Module); err != nil {
+	id, err := zgit.ParseIdentity(doc.Module)
+	if err != nil {
 		return nil, fmt.Errorf("%s: module %q: %w", path, doc.Module, err)
+	}
+	if !id.Ref().IsEmpty() {
+		return nil, fmt.Errorf("%s: module %q: must not include a version", path, doc.Module)
 	}
 	reqs, err := requireMap(doc.Requires)
 	if err != nil {
 		return nil, err
 	}
-	return &modFile{path: path, module: strings.TrimSuffix(doc.Module, "/"), reqs: reqs}, nil
+	return &modFile{path: path, module: id.Path(), reqs: reqs}, nil
 }
 
 type workDoc struct {
@@ -690,42 +735,22 @@ type workDoc struct {
 	} `hcl:"search,block"`
 }
 
-// ReadWorkFile returns the search directories of a zordon.work file,
-// absolute, in declaration order. Relative directories resolve against the
-// file's own directory.
-func ReadWorkFile(path string) ([]string, error) {
-	b, err := zfs.Read(path)
+func validateLockRepo(raw string, allowSubpath bool) error {
+	if raw == "" {
+		return fmt.Errorf("repository identity cannot be empty")
+	}
+	if strings.IndexFunc(raw, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 || strings.ContainsAny(raw, "?#\\") {
+		return fmt.Errorf("repository identity %q contains invalid characters", raw)
+	}
+	id, err := zgit.ParseIdentity(raw)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	file, diags := hclparse.NewParser().ParseHCL(b, path)
-	if diags.HasErrors() {
-		return nil, fmt.Errorf("zordon.work: %s", diags.Error())
+	if id.Sub() != "" && !allowSubpath {
+		return fmt.Errorf("must name the repository alone, such as %q", id.Repo().String())
 	}
-	var doc workDoc
-	if diags := gohcl.DecodeBody(file.Body, nil, &doc); diags.HasErrors() {
-		return nil, fmt.Errorf("zordon.work: %s", diags.Error())
+	if !id.Ref().IsEmpty() || id.Path() != raw {
+		return fmt.Errorf("must be a normalized repository identity, such as %q", id.Path())
 	}
-	seen := map[string]hcl.Range{}
-	out := make([]string, 0, len(doc.Search))
-	for _, s := range doc.Search {
-		dir := filepath.Clean(resolveSrcDir(filepath.Dir(path), s.Dir))
-		info, err := zfs.Stat(dir)
-		if err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("%s: search %q: %s is not a directory", s.DefRange, s.Dir, dir)
-		}
-		if prev, dup := seen[dir]; dup {
-			return nil, fmt.Errorf("%s: search %q repeats the entry at %s", s.DefRange, s.Dir, prev)
-		}
-		seen[dir] = s.DefRange
-		out = append(out, dir)
-	}
-	return out, nil
-}
-
-func shortCommit(c string) string {
-	if len(c) > 12 {
-		return c[:12]
-	}
-	return c
+	return nil
 }

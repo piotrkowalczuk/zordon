@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
-	"github.com/piotrkowalczuk/zordon/internal/source"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 )
 
@@ -48,7 +48,7 @@ type upstreamPin struct {
 // last fetch; source.ModFetcher answers from the bare clone without the
 // network.
 type behindCounter interface {
-	Behind(ctx context.Context, repo, ref, commit string) (int, time.Time, error)
+	Behind(ctx context.Context, repo zgit.Repo, ref zgit.Ref, commit zgit.Commit) (int, time.Time, error)
 }
 
 // recordUpstream counts how far each pin of a level, the repositories it
@@ -99,12 +99,27 @@ func (u *upstream) count(ctx context.Context, kind string, pins []alphasfile.Loc
 	for _, p := range pins {
 		pin := upstreamPin{Kind: kind, Repo: p.Repo, Ref: p.Ref, Commit: p.Commit}
 		u.Pins = slices.DeleteFunc(u.Pins, pin.same)
-		n, fetched, err := counter.Behind(ctx, p.Repo, p.Ref, p.Commit)
+		id, err := zgit.ParseIdentity(p.Repo)
+		if err != nil {
+			log.Warn("zordon", "%s@%s: cannot tell how far %s is behind: %v", p.Repo, p.Ref, shortSHA(p.Commit), err)
+			continue
+		}
+		ref, err := zgit.ParseRef(p.Ref)
+		if err != nil {
+			log.Warn("zordon", "%s@%s: cannot tell how far %s is behind: %v", p.Repo, p.Ref, shortSHA(p.Commit), err)
+			continue
+		}
+		commit, err := zgit.ParseCommit(p.Commit)
+		if err != nil {
+			log.Warn("zordon", "%s@%s: cannot tell how far %s is behind: %v", p.Repo, p.Ref, shortSHA(p.Commit), err)
+			continue
+		}
+		n, fetched, err := counter.Behind(ctx, id.Repo(), ref, commit)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			continue
 		case err != nil:
-			log.Warn("zordon", "%s@%s: cannot tell how far %s is behind: %v", p.Repo, p.Ref, shortSHA(p.Commit), err)
+			log.Warn("zordon", "%s@%s: cannot tell how far %s is behind: %v", p.Repo, p.Ref, commit.Short(), err)
 			continue
 		}
 		pin.Behind, pin.Fetched = n, fetched
@@ -161,11 +176,11 @@ func (u upstream) sourcePin(s *alphasfile.Service) (upstreamPin, bool) {
 	if p == nil || !p.FollowsBranch() || p.Editable || p.InPlace {
 		return upstreamPin{}, false
 	}
-	prim, err := source.NewPrimary("", p.Git, "", "", nil)
+	repo, err := zgit.ParseRepo(p.Git)
 	if err != nil {
 		return upstreamPin{}, false
 	}
-	return u.find(pinSource, prim.Repo, p.FollowedRef(), p.Locked)
+	return u.find(pinSource, repo.String(), p.FollowedRef(), p.Locked)
 }
 
 // same reports whether o is the same pin, of the same kind, repository and

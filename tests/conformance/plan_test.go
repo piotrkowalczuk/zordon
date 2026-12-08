@@ -18,6 +18,7 @@ package conformance_test
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -373,10 +374,18 @@ func TestPlan_chainRendersRootFirstWithHeaders(t *testing.T) {
 	// `service.go.parent.vars.X` reference must resolve to the parent's
 	// concrete value, proving the ParentContext accumulator is wired
 	// through the chain walk (not duplicated per-command).
-	p := zordontest.NewProject(t)
+	base := t.TempDir()
+	childDir := filepath.Join(base, "child")
+	if err := os.MkdirAll(childDir, 0o750); err != nil {
+		t.Fatalf("mkdir child: %v", err)
+	}
+	p := zordontest.NewProject(t,
+		zordontest.WithExistingRoot(childDir),
+		zordontest.WithIsolatedHome(filepath.Join(base, ".zordon")),
+	)
 
-	// Parent lives one dir above the project root. NewProject already
-	// gives us a temp tree; we write into its parent.
+	// Parent lives one dir above the child project root, bounded by
+	// dirname(ZORDON_HOME) == base.
 	p.WriteFile("../Alphasfile", `
 sysenv = ["HOME", "USER", "PATH", "TMPDIR"]
 

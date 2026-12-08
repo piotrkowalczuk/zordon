@@ -68,6 +68,88 @@ func TestEnvironmentVariables_JoinFile_missingFileSkipped(t *testing.T) {
 	}
 }
 
+func TestEnvironmentVariables_JoinFile_skipsEmptyKeys(t *testing.T) {
+	p := filepath.Join(t.TempDir(), ".env")
+	body := "=val\n  =spaced\nexport =exported\nexport\t=tabbed\nVALID=yes\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := EnvironmentVariables{}.JoinFile(p)
+	if _, hasEmpty := got[""]; hasEmpty {
+		t.Errorf("empty key inserted into env: %v", got)
+	}
+	if got["VALID"] != "yes" || len(got) != 1 {
+		t.Errorf("got %v; want only VALID=yes", got)
+	}
+}
+
+func TestEnvironmentVariables_JoinFile_exportWhitespace(t *testing.T) {
+	p := filepath.Join(t.TempDir(), ".env")
+	body := strings.Join([]string{
+		"export SPACE=1",
+		"export\tTAB=2",
+		"export   \t  MULTI=3",
+		"export_prefix=4",
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := EnvironmentVariables{}.JoinFile(p)
+	want := EnvironmentVariables{
+		"SPACE":         "1",
+		"TAB":           "2",
+		"MULTI":         "3",
+		"export_prefix": "4",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v; want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("got[%q] = %q; want %q", k, got[k], v)
+		}
+	}
+}
+
+func TestParseFile_rejectsNULBytes(t *testing.T) {
+	cases := map[string]string{
+		"nul in key":     "A\x00B=1\n",
+		"nul in value":   "A=1\x002\n",
+		"nul in comment": "# bad\x00\nA=1\n",
+	}
+	for hint, body := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), ".env")
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseFile(p); err == nil {
+				t.Fatalf("ParseFile(%q) succeeded; want NUL byte error", body)
+			}
+			got := EnvironmentVariables{"KEEP": "1"}.JoinFile(p)
+			if len(got) != 1 || got["KEEP"] != "1" {
+				t.Errorf("JoinFile loaded entries from NUL-containing file: %v", got)
+			}
+		})
+	}
+}
+
+func TestEnvironmentVariables_JoinFile_longLines(t *testing.T) {
+	p := filepath.Join(t.TempDir(), ".env")
+	bigVal := strings.Repeat("x", 100*1024)
+	body := "BIG=" + bigVal + "\nAFTER=ok\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := EnvironmentVariables{}.JoinFile(p)
+	if got["BIG"] != bigVal {
+		t.Errorf("len(BIG) = %d; want %d", len(got["BIG"]), len(bigVal))
+	}
+	if got["AFTER"] != "ok" {
+		t.Errorf("AFTER = %q; want \"ok\" (long line must not drop subsequent lines)", got["AFTER"])
+	}
+}
+
 func TestEnvironmentVariables_Slice_keyValueShape(t *testing.T) {
 	got := EnvironmentVariables{"A": "1", "B": "two"}.Slice()
 	sort.Strings(got)

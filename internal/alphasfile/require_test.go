@@ -1,6 +1,7 @@
 package alphasfile
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -82,6 +83,54 @@ func TestAddRequire_errors(t *testing.T) {
 			root := writeTree(t, t.TempDir(), map[string]string{"Alphasfile": ""})
 			if _, err := AddRequire(root, c.repo, c.ref); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("want %q, got %v", c.want, err)
+			}
+		})
+	}
+}
+
+func TestAddRequire_rejectsInvalidRefWithoutTouchingDisk(t *testing.T) {
+	cases := map[string]struct {
+		ref  string
+		want string
+	}{
+		"git option flag": {"--upload-pack=evil", "cannot start with -"},
+		"short dash flag": {"-x", "cannot start with -"},
+		"space in ref":    {"main evil", "cannot start with -"},
+		"newline in ref":  {"main\nevil", "cannot start with -"},
+		"reflog at-brace": {"@{upstream}", "@{"},
+		"branch reflog":   {"main@{0}", "@{"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint+"/existing files untouched", func(t *testing.T) {
+			dir := t.TempDir()
+			const origAF = "# original alphasfile\n"
+			const origMod = "module = \"github.com/acme/stack\"\n"
+			writeTree(t, dir, map[string]string{
+				ModFileName:        origMod,
+				"place/Alphasfile": origAF,
+			})
+			afPath := filepath.Join(dir, "place", "Alphasfile")
+			modPath := filepath.Join(dir, ModFileName)
+
+			if _, err := AddRequire(afPath, "github.com/acme/infra", c.ref); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("AddRequire(ref=%q) = %v, want error containing %q", c.ref, err, c.want)
+			}
+			if got := readFile(t, afPath); got != origAF {
+				t.Errorf("Alphasfile modified: %q, want %q", got, origAF)
+			}
+			if got := readFile(t, modPath); got != origMod {
+				t.Errorf("zordon.mod modified: %q, want %q", got, origMod)
+			}
+		})
+
+		t.Run(hint+"/missing file not created", func(t *testing.T) {
+			afPath := filepath.Join(t.TempDir(), "Alphasfile")
+			if _, err := AddRequire(afPath, "github.com/acme/infra", c.ref); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("AddRequire(ref=%q) = %v, want error containing %q", c.ref, err, c.want)
+			}
+			if _, err := os.Stat(afPath); !os.IsNotExist(err) {
+				t.Errorf("Alphasfile should not be created on invalid ref; stat err = %v", err)
 			}
 		})
 	}

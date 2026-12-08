@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -297,8 +298,9 @@ func TestRunWorkspaceRm(t *testing.T) {
 	}
 
 	t.Chdir(root)
+	kc := zlock.NewGlobalKeychain(t.TempDir())
 
-	if err := runWorkspaceRm(discardLogger(), []string{"feat_1-a"}); err != nil {
+	if err := runWorkspaceRm(discardLogger(), []string{"feat_1-a"}, false, kc); err != nil {
 		t.Fatalf("runWorkspaceRm: %v", err)
 	}
 	if ws.Exists() {
@@ -321,6 +323,7 @@ func TestRunWorkspaceRm_rejectsInvalidName(t *testing.T) {
 	}
 
 	t.Chdir(root)
+	kc := zlock.NewGlobalKeychain(t.TempDir())
 
 	cases := map[string]struct {
 		name    string
@@ -341,7 +344,7 @@ func TestRunWorkspaceRm_rejectsInvalidName(t *testing.T) {
 
 	for hint, c := range cases {
 		t.Run(hint, func(t *testing.T) {
-			err := runWorkspaceRm(discardLogger(), []string{c.name})
+			err := runWorkspaceRm(discardLogger(), []string{c.name}, false, kc)
 			if err == nil {
 				t.Fatalf("runWorkspaceRm(%q) succeeded, want error containing %q", c.name, c.wantErr)
 			}
@@ -449,7 +452,7 @@ service "go" "app" {
 	if err := runWorkspaceServiceRm(t.Context(), discardLogger(), io.Discard, evil, []string{"app"}, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
 		t.Errorf("runWorkspaceServiceRm(evil) = %v, want zfs.ErrPathEscape", err)
 	}
-	if err := runWorkspaceRm(discardLogger(), []string{"evil"}); !errors.Is(err, zfs.ErrPathEscape) {
+	if err := runWorkspaceRm(discardLogger(), []string{"evil"}, false, kc); !errors.Is(err, zfs.ErrPathEscape) {
 		t.Errorf("runWorkspaceRm(evil) = %v, want zfs.ErrPathEscape", err)
 	}
 
@@ -1040,6 +1043,149 @@ service "go" "svc2" {
 	if got := readBack(t, userEdit); got != "keep\n" {
 		t.Errorf("existing svc1 worktree was disturbed: %q", got)
 	}
+}
+
+func TestRunWorkspaceRm_refusesWhenAlphaRunning(t *testing.T) {
+	t.Run("alpha lock held requires --force", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		kc := zlock.NewGlobalKeychain(home)
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+		ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feat"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		inv, err := ws.Invocation()
+		if err != nil {
+			t.Fatalf("Invocation: %v", err)
+		}
+		unlock, err := kc.ForWorkspace(inv.StateDir).LockAlpha(t.Context())
+		if err != nil {
+			t.Fatalf("LockAlpha: %v", err)
+		}
+		defer unlock()
+
+		t.Chdir(root)
+		t.Setenv("ZORDON_HOME", home)
+		t.Setenv("ZORDON_FORCE", "true")
+
+		err = runWorkspaceRm(discardLogger(), []string{"feat"}, false, kc)
+		if err == nil {
+			t.Fatal("runWorkspaceRm succeeded while alpha.lock is held, want error")
+		}
+		if !strings.Contains(err.Error(), "zordon stop") || !strings.Contains(err.Error(), "--force") {
+			t.Errorf("error = %q, want guidance to run zordon stop or pass --force", err.Error())
+		}
+		if !ws.Exists() {
+			t.Fatal("workspace was removed despite active alpha.lock")
+		}
+
+		// CLI invocation without --force must still refuse even with ZORDON_FORCE=true.
+		cmdNoForce, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmdNoForce.ParseAndRun(t.Context(), []string{"workspace", "rm", "feat"}, ff.WithEnvVarPrefix("ZORDON")); err == nil {
+			t.Fatal("CLI workspace rm succeeded while alpha.lock is held, want error")
+		}
+		if !ws.Exists() {
+			t.Fatal("workspace was removed via ZORDON_FORCE env var")
+		}
+
+		// Explicit --force succeeds.
+		cmdForce, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmdForce.ParseAndRun(t.Context(), []string{"workspace", "rm", "--force", "feat"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+			t.Fatalf("CLI workspace rm --force: %v", err)
+		}
+		if ws.Exists() {
+			t.Fatal("workspace still exists after --force")
+		}
+	})
+
+	t.Run("-f short flag forces removal", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		kc := zlock.NewGlobalKeychain(home)
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+		ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "shortf"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		inv, err := ws.Invocation()
+		if err != nil {
+			t.Fatalf("Invocation: %v", err)
+		}
+		unlock, err := kc.ForWorkspace(inv.StateDir).LockAlpha(t.Context())
+		if err != nil {
+			t.Fatalf("LockAlpha: %v", err)
+		}
+		defer unlock()
+
+		t.Chdir(root)
+		t.Setenv("ZORDON_HOME", home)
+
+		cmd, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+		if err := cmd.ParseAndRun(t.Context(), []string{"workspace", "rm", "-f", "shortf"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+			t.Fatalf("CLI workspace rm -f: %v", err)
+		}
+		if ws.Exists() {
+			t.Fatal("workspace still exists after -f")
+		}
+	})
+
+	t.Run("live control socket requires --force", func(t *testing.T) {
+		shortTmp := filepath.Join("/tmp", "zrm-"+filepath.Base(t.TempDir()))
+		if err := zfs.EnsurePrivateDir(shortTmp); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		t.Cleanup(func() { _ = zfs.RemoveTree(shortTmp) })
+		t.Setenv("TMPDIR", shortTmp)
+
+		root := t.TempDir()
+		home := t.TempDir()
+		kc := zlock.NewGlobalKeychain(home)
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+		ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "sockws"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		inv, err := ws.Invocation()
+		if err != nil {
+			t.Fatalf("Invocation: %v", err)
+		}
+		if err := zfs.EnsurePrivateDir(inv.TmpDir); err != nil {
+			t.Fatalf("EnsurePrivateDir(inv.TmpDir): %v", err)
+		}
+		ln, err := net.Listen("unix", inv.SocketPath())
+		if err != nil {
+			t.Fatalf("listen unix socket %s: %v", inv.SocketPath(), err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+
+		t.Chdir(root)
+
+		if err := runWorkspaceRm(discardLogger(), []string{"sockws"}, false, kc); err == nil {
+			t.Fatal("runWorkspaceRm succeeded while control socket is live, want error")
+		}
+		if !ws.Exists() {
+			t.Fatal("workspace was removed despite live control socket")
+		}
+		if err := runWorkspaceRm(discardLogger(), []string{"sockws"}, true, kc); err != nil {
+			t.Fatalf("runWorkspaceRm(--force) with live socket: %v", err)
+		}
+		if ws.Exists() {
+			t.Fatal("workspace still exists after --force")
+		}
+	})
 }
 
 func gitRun(t *testing.T, dir string, args ...string) {

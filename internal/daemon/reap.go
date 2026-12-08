@@ -13,11 +13,14 @@ import (
 // after a SIGKILL the process dies and that wait returns, so the final receive
 // does not block. A group that is already gone (ESRCH) is a no-op success.
 //
-// pgid MUST be a real group id (> 0): kill(-pgid) targets the whole group, and
-// a non-positive pgid would broadcast — so the caller passing one is misuse.
+// pgid MUST be > 1: kill(0) signals the caller's process group implicitly,
+// kill(-1) broadcasts to every process owned by the current user, and negative
+// values flip into single-PID kills. Callers such as tommy intentionally share
+// a process group with their child and pass syscall.Getpgrp(), so self-PGID is
+// permitted here.
 func ReapGroup(pgid int, grace time.Duration, exited <-chan struct{}) error {
-	if pgid <= 0 {
-		panic(fmt.Sprintf("daemon.ReapGroup: non-positive pgid %d", pgid))
+	if pgid <= 1 {
+		panic(fmt.Sprintf("daemon.ReapGroup: invalid pgid %d (must be > 1)", pgid))
 	}
 	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
 		if err == syscall.ESRCH {

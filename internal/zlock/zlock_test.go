@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -193,6 +194,85 @@ func TestWorkspaceKeychain_IsAlphaLockedBy_deadPID(t *testing.T) {
 	}
 	if !kc.IsAlphaLockedBy(0) {
 		t.Error("IsAlphaLockedBy(0) = false while alpha.lock is held by another fd; want true")
+	}
+}
+
+func TestGlobalKeychain_LockTool_noDelimiterCollisionAndLongName(t *testing.T) {
+	kc := NewGlobalKeychain(t.TempDir())
+	ctx := t.Context()
+
+	u1, err := kc.LockTool(ctx, "a-b", "c")
+	if err != nil {
+		t.Fatalf("LockTool(a-b, c): %v", err)
+	}
+	defer u1()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	for _, pair := range [][2]string{{"a", "b-c"}, {"a/b", "c"}, {"a:b", "c"}} {
+		u, err := kc.LockTool(shortCtx, pair[0], pair[1])
+		if err != nil {
+			t.Fatalf("LockTool(%q, %q) collided with (a-b, c): %v", pair[0], pair[1], err)
+		}
+		u()
+	}
+
+	uLong, err := kc.LockTool(ctx, strings.Repeat("x", 300), strings.Repeat("y", 300))
+	if err != nil {
+		t.Fatalf("LockTool with >250-byte name failed: %v", err)
+	}
+	uLong()
+}
+
+func TestGlobalKeychain_LockRepo_noDelimiterCollisionAndLongName(t *testing.T) {
+	kc := NewGlobalKeychain(t.TempDir())
+	ctx := t.Context()
+
+	u1, err := kc.LockRepo(ctx, "github.com/a/b-c")
+	if err != nil {
+		t.Fatalf("LockRepo(b-c): %v", err)
+	}
+	defer u1()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	for _, repo := range []string{"github.com/a/b/c", "github.com/a-b/c", "github.com/a:b/c"} {
+		u, err := kc.LockRepo(shortCtx, repo)
+		if err != nil {
+			t.Fatalf("LockRepo(%q) collided with github.com/a/b-c: %v", repo, err)
+		}
+		u()
+	}
+
+	uLong, err := kc.LockRepo(ctx, "github.com/"+strings.Repeat("r", 300))
+	if err != nil {
+		t.Fatalf("LockRepo with >250-byte name failed: %v", err)
+	}
+	uLong()
+}
+
+func TestGlobalKeychain_LockPins_resolvesSymlinks(t *testing.T) {
+	kc := NewGlobalKeychain(t.TempDir())
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := kc.LockPins(t.Context(), filepath.Join(realDir, "zordon.lock"))
+	if err != nil {
+		t.Fatalf("LockPins(real): %v", err)
+	}
+	defer u()
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := kc.LockPins(shortCtx, filepath.Join(linkDir, "zordon.lock")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("LockPins(symlink) = %v; want DeadlineExceeded (must share lockfile with real path)", err)
 	}
 }
 

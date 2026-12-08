@@ -36,6 +36,9 @@ import (
 // bin dir to PATH so service spawns find the zordon-managed shims ahead of
 // node's own bundled corepack. The user's host PATH stays untouched.
 func EnsureNodeCorepack(binPath, dataDir, version string, env map[string]string, logOut io.Writer) error {
+	if err := validateSegment("version", version); err != nil {
+		return err
+	}
 	spec := "node@" + version
 	nodeVersion, err := nodeRuntimeVersion(binPath, dataDir, spec)
 	if err != nil {
@@ -75,6 +78,7 @@ func EnsureNodeCorepack(binPath, dataDir, version string, env map[string]string,
 		"--prefix", refreshRoot,
 		"--no-fund", "--no-audit",
 		"--engine-strict",
+		"--",
 		corepack)
 	install.Stdout = logOut
 	install.Stderr = logOut

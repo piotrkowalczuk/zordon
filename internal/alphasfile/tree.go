@@ -336,15 +336,27 @@ func newTreeFile(path, identity string, src []byte, root *rootBlock) *treeFile {
 // the file, parts included.
 func (f *treeFile) adoptBlocks() {
 	f.declared = map[string]*moduleBlock{}
+	if f.root.Toolchain != nil {
+		f.root.Toolchain.file = f
+	}
 	for _, mb := range f.root.Modules {
 		f.declared[mb.Name] = mb
+		if mb.Toolchain != nil {
+			mb.Toolchain.file = f
+		}
 	}
 	for _, sb := range f.root.allServices() {
 		sb.file = f
 	}
 	if len(f.root.Packages) == 1 {
 		f.block = f.root.Packages[0]
+		if f.block.Toolchain != nil {
+			f.block.Toolchain.file = f
+		}
 		for _, mb := range f.block.Modules {
+			if mb.Toolchain != nil {
+				mb.Toolchain.file = f
+			}
 			for _, sb := range mb.Services {
 				sb.file = f
 			}

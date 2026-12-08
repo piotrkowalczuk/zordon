@@ -8,8 +8,8 @@ import (
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 
-	"github.com/piotrkowalczuk/zordon/internal/source"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 // AddRequire pins repo to ref for the Alphasfile at afPath: in the zordon.mod
@@ -17,19 +17,19 @@ import (
 // its package block. An existing require of repo moves to ref. It returns
 // the file it wrote.
 func AddRequire(afPath, repo, ref string) (string, error) {
-	r, sub, inline, err := source.SplitIdentity(repo)
+	id, err := zgit.ParseIdentity(repo)
 	if err != nil {
 		return "", err
 	}
-	key := r
-	if sub != "" {
-		key = r + "/" + sub
-	}
-	if inline != "" || key != repo {
-		return "", fmt.Errorf("%s: name the repository alone, such as %s", repo, key)
+	if !id.Ref().IsEmpty() || id.Path() != repo {
+		return "", fmt.Errorf("%s: name the repository alone, such as %s", repo, id.Path())
 	}
 	if ref == "" {
 		return "", fmt.Errorf("%s: name a branch, tag or commit, such as %s@main", repo, repo)
+	}
+	parsedRef, err := zgit.ParseRef(ref)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", repo, err)
 	}
 	abs, err := filepath.Abs(afPath)
 	if err != nil {
@@ -68,7 +68,7 @@ func AddRequire(afPath, repo, ref string) (string, error) {
 		}
 		blk = body.AppendNewBlock("require", []string{repo})
 	}
-	blk.Body().SetAttributeValue("ref", cty.StringVal(ref))
+	blk.Body().SetAttributeValue("ref", cty.StringVal(parsedRef.String()))
 	if err := zfs.AtomicWrite(target, hclwrite.Format(f.Bytes())); err != nil {
 		return "", err
 	}

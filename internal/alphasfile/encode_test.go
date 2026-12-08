@@ -80,7 +80,7 @@ func TestEncodeFuncs_outOfRangeInteger(t *testing.T) {
 service "go" "api" {
   git { url = "github.com/acme/api" }
   file "f" {
-    path = "/tmp/f"
+    path = "${fs::tmp()}/f"
     body = enc::json({ n = 99999999999999999999999999 })
   }
   runtime { cmd = ["./api"] }
@@ -100,7 +100,7 @@ func TestEncodeFuncs_tomlRejectsNonObject(t *testing.T) {
 service "go" "api" {
   git { url = "github.com/acme/api" }
   file "f" {
-    path = "/tmp/f"
+    path = "${fs::tmp()}/f"
     body = enc::toml([1, 2])
   }
   runtime { cmd = ["./api"] }
@@ -124,7 +124,7 @@ func encodeInFileBody(t *testing.T, call string) string {
 service "go" "api" {
   git { url = "github.com/acme/api" }
   file "f" {
-    path = "/tmp/f"
+    path = "${fs::tmp()}/f"
     body = ` + call + `
   }
   runtime { cmd = ["./api"] }

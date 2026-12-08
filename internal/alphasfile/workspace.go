@@ -17,6 +17,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/zdoc"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/znet"
 )
 
@@ -130,7 +131,7 @@ func RenderWorkspace(path string, inv *invocation.InvocationState) (*WorkspaceSp
 }
 
 // BranchFor renders the branch template for one service.
-func (s *WorkspaceSpec) BranchFor(service, toolchain string) (string, error) {
+func (s *WorkspaceSpec) BranchFor(service, toolchain string) (zgit.Branch, error) {
 	return renderBranch(s.branch, s.inv, service, toolchain)
 }
 
@@ -138,8 +139,8 @@ func (s *WorkspaceSpec) BranchFor(service, toolchain string) (string, error) {
 // two services onto one name — a constant template, say. Per-service branches
 // are precisely what keeps parallel checkouts from colliding, so a collision
 // has to be a manifest error rather than a git failure much later.
-func (s *WorkspaceSpec) BranchesFor(metas []*ServiceMeta) (map[string]string, error) {
-	out := make(map[string]string, len(metas))
+func (s *WorkspaceSpec) BranchesFor(metas []*ServiceMeta) (map[string]zgit.Branch, error) {
+	out := make(map[string]zgit.Branch, len(metas))
 	for _, m := range metas {
 		// Only services that can have a checkout get a branch — the same set
 		// eval validates. Including use-only and pkg services here would make
@@ -348,7 +349,7 @@ func mergeFormat(declared, path string) (zdoc.Format, error) {
 // one alpha later draws) produces a file that looks right and is wrong.
 func workspaceCtx(inv *invocation.InvocationState) *hcl.EvalContext {
 	fns := map[string]function.Function{
-		"os::env":   osEnvFunc(),
+		"os::env":   osEnvFunc(false),
 		"fs::tmp":   staticStrFunc(inv.TmpDir),
 		"fs::state": staticStrFunc(inv.StateDir),
 		"fs::bin":   confinedWorkspaceBinFunc(inv),
@@ -485,7 +486,7 @@ func (r *resolver) resolveWorkspaceBranches() error {
 	if r.root != nil && r.root.Workspace != nil {
 		branchExpr = r.root.Workspace.Branch
 	}
-	rendered := map[string]string{}
+	rendered := map[string]zgit.Branch{}
 	for _, s := range r.resolvedServices {
 		if s == nil || s.Package == nil {
 			continue
@@ -504,7 +505,9 @@ func (r *resolver) resolveWorkspaceBranches() error {
 	}
 	for _, s := range r.resolvedServices {
 		if s != nil && s.Package != nil && s.Package.Editable {
-			s.Package.WorkspaceBranch = rendered[s.Name()]
+			if br, ok := rendered[s.Name()]; ok {
+				s.Package.WorkspaceBranch = br.String()
+			}
 		}
 	}
 	return nil
@@ -513,7 +516,7 @@ func (r *resolver) resolveWorkspaceBranches() error {
 // renderBranch evaluates the branch template for one service. A manifest that
 // set no template gets DefaultBranchTemplate; one that set an empty string
 // gets a validation error, because that is a mistake rather than a default.
-func renderBranch(expr hcl.Expression, inv *invocation.InvocationState, service, toolchain string) (string, error) {
+func renderBranch(expr hcl.Expression, inv *invocation.InvocationState, service, toolchain string) (zgit.Branch, error) {
 	ctx := workspaceCtx(inv)
 	ctx.Variables["service"] = cty.ObjectVal(map[string]cty.Value{
 		"name":      cty.StringVal(service),
@@ -522,19 +525,20 @@ func renderBranch(expr hcl.Expression, inv *invocation.InvocationState, service,
 	if expr == nil || !attrSet(expr) {
 		var err error
 		if expr, err = defaultBranchExpr(); err != nil {
-			return "", err
+			return zgit.Branch{}, err
 		}
 	}
 	v, diags := expr.Value(ctx)
 	if diags.HasErrors() {
-		return "", fmt.Errorf("workspace.branch: %s", diags.Error())
+		return zgit.Branch{}, fmt.Errorf("workspace.branch: %s", diags.Error())
 	}
 	if v.IsNull() || v.Type() != cty.String {
-		return "", fmt.Errorf("workspace.branch must be a string, got %s", v.Type().FriendlyName())
+		return zgit.Branch{}, fmt.Errorf("workspace.branch must be a string, got %s", v.Type().FriendlyName())
 	}
-	br := v.AsString()
-	if err := validateBranchName(br); err != nil {
-		return "", fmt.Errorf("workspace.branch resolved to %q for service %q: %w", br, service, err)
+	raw := v.AsString()
+	br, err := zgit.ParseBranch(raw)
+	if err != nil {
+		return zgit.Branch{}, fmt.Errorf("workspace.branch resolved to %q for service %q: %w", raw, service, err)
 	}
 	return br, nil
 }
@@ -550,10 +554,11 @@ func defaultBranchExpr() (hcl.Expression, error) {
 // checkBranchesUnique reports the FIRST collision in branch-name order, not in
 // map order: a manifest that collapses several groups must always name the
 // same one, or the error changes between identical runs.
-func checkBranchesUnique(byService map[string]string) error {
+func checkBranchesUnique(byService map[string]zgit.Branch) error {
 	owners := map[string][]string{}
 	for svc, br := range byService {
-		owners[br] = append(owners[br], svc)
+		name := br.String()
+		owners[name] = append(owners[name], svc)
 	}
 	branches := make([]string, 0, len(owners))
 	for br := range owners {
@@ -569,45 +574,6 @@ func checkBranchesUnique(byService map[string]string) error {
 		return fmt.Errorf(
 			"workspace.branch renders to %q for more than one service (%s); include ${service.name} so each checkout gets its own branch",
 			br, strings.Join(svcs, ", "))
-	}
-	return nil
-}
-
-// validateBranchName applies the subset of git check-ref-format that a
-// template can plausibly violate, so a bad template fails in zordon with a
-// readable message instead of inside a git subprocess.
-func validateBranchName(b string) error {
-	switch {
-	case b == "":
-		return errors.New("branch name is empty")
-	case strings.HasPrefix(b, "/"), strings.HasSuffix(b, "/"):
-		return errors.New("branch name may not start or end with '/'")
-	case strings.Contains(b, "//"):
-		return errors.New("branch name may not contain '//'")
-	case strings.Contains(b, ".."):
-		return errors.New("branch name may not contain '..'")
-	case strings.HasSuffix(b, "."), strings.HasSuffix(b, ".lock"):
-		return errors.New("branch name may not end with '.' or '.lock'")
-	case b == "@":
-		return errors.New("branch name may not be '@'")
-	case strings.ContainsAny(b, " ~^:?*[\\\x7f"):
-		return errors.New("branch name may not contain a space or any of ~^:?*[\\")
-	}
-	for _, r := range b {
-		if r < 0x20 {
-			return errors.New("branch name may not contain control characters")
-		}
-	}
-	for seg := range strings.SplitSeq(b, "/") {
-		if seg == "" {
-			return errors.New("branch name has an empty path segment")
-		}
-		if strings.HasPrefix(seg, ".") {
-			return fmt.Errorf("branch name segment %q may not start with '.'", seg)
-		}
-		if strings.HasSuffix(seg, ".lock") {
-			return fmt.Errorf("branch name segment %q may not end with '.lock'", seg)
-		}
 	}
 	return nil
 }

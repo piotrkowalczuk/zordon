@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/ztest"
 )
@@ -811,27 +812,27 @@ func newRepoFetcher(repos map[string]string) *repoFetcher {
 	return &repoFetcher{repos: repos}
 }
 
-func (f *repoFetcher) Resolve(repo, ref string) (string, error) {
+func (f *repoFetcher) Resolve(repo zgit.Repo, ref zgit.Ref) (zgit.Commit, error) {
 	f.resolves++
-	local, ok := f.repos[repo]
+	local, ok := f.repos[repo.String()]
 	if !ok {
-		return "", &exec.Error{Name: repo, Err: exec.ErrNotFound}
+		return zgit.Commit{}, &exec.Error{Name: repo.String(), Err: exec.ErrNotFound}
 	}
-	out, err := exec.Command("git", "-C", local, "rev-parse", "--verify", ref+"^{commit}").Output()
+	out, err := exec.Command("git", "-C", local, "rev-parse", "--verify", ref.String()+"^{commit}").Output()
 	if err != nil {
-		return "", err
+		return zgit.Commit{}, err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return zgit.ParseCommit(strings.TrimSpace(string(out)))
 }
 
-func (f *repoFetcher) Materialize(repo, commit, dest string) error {
+func (f *repoFetcher) Materialize(repo zgit.Repo, commit zgit.Commit, dest string) error {
 	if zfs.Exists(dest) {
 		return nil
 	}
-	if out, err := exec.Command("git", "clone", "-q", f.repos[repo], dest).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", "clone", "-q", f.repos[repo.String()], dest).CombinedOutput(); err != nil {
 		return &exec.ExitError{Stderr: out}
 	}
-	return exec.Command("git", "-C", dest, "checkout", "-q", "--detach", commit).Run()
+	return exec.Command("git", "-C", dest, "checkout", "-q", "--detach", commit.String()).Run()
 }
 
 func remoteOpts(t *testing.T, dir string, f Fetcher) LoadOptions {

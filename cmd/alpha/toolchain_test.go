@@ -273,7 +273,7 @@ func writeFakeMiseAtVersion(t *testing.T, home, version string, failInstall bool
 	if failInstall {
 		body = fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo %q; exit 0; fi\nshift # --no-config\nif [ \"$1\" = \"install\" ]; then\n  echo \"FATAL: upstream tarball corrupted\" >&2\n  exit 42\nfi\nexit 1\n", version)
 	} else {
-		body = fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo %q; exit 0; fi\nshift # --no-config\ncase \"$1\" in\n  install)\n    echo \"fake-mise: installing $2\" >&2\n    exit 0\n    ;;\n  env)\n    printf '{\"PATH\":\"/usr/bin:/bin\"}\\n'\n    exit 0\n    ;;\nesac\nexit 1\n", version)
+		body = fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo %q; exit 0; fi\nshift # --no-config\ncase \"$1\" in\n  install)\n    shift\n    if [ \"$1\" = \"--\" ]; then shift; fi\n    echo \"fake-mise: installing $1\" >&2\n    exit 0\n    ;;\n  env)\n    printf '{\"PATH\":\"/usr/bin:/bin\"}\\n'\n    exit 0\n    ;;\nesac\nexit 1\n", version)
 	}
 	if err := os.WriteFile(filepath.Join(binDir, "mise"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)

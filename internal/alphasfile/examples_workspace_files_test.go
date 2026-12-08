@@ -71,7 +71,7 @@ func TestExampleWorkspaceFilesResolves(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BranchFor: %v", err)
 	}
-	if want := "zordon/feature/app"; br != want {
-		t.Errorf("BranchFor = %q, want %q", br, want)
+	if want := "zordon/feature/app"; br.String() != want {
+		t.Errorf("BranchFor = %q, want %q", br.String(), want)
 	}
 }

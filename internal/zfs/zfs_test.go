@@ -593,6 +593,863 @@ func TestLock_holderDiesMidWait(t *testing.T) {
 	}
 }
 
+func TestTryLock_sanitizedEmptyNamePanics(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]string{
+		"dotdot":    "..",
+		"dot":       ".",
+		"slash":     "/",
+		"slashes":   "///...",
+		"dashes":    "---",
+		"colons":    ":::",
+		"backslash": `\`,
+	}
+	for hint, name := range cases {
+		t.Run(hint, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("TryLock(dir, %q) did not panic", name)
+				}
+			}()
+			_, _ = TryLock(dir, name)
+		})
+	}
+}
+
+func TestAtomicWriteKeepingMode_replacesSymlinkWithoutChmodTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := AtomicWriteKeepingMode(link, []byte("replaced")); err != nil {
+		t.Fatalf("AtomicWriteKeepingMode: %v", err)
+	}
+
+	linfo, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("link is still a symlink; want atomic replacement with regular file")
+	}
+	if got := linfo.Mode().Perm(); got != filePerm {
+		t.Errorf("replaced file mode = %o; want %o", got, filePerm)
+	}
+	gotTarget, err := os.ReadFile(target)
+	if err != nil || string(gotTarget) != "original" {
+		t.Errorf("symlink target modified: (%q, %v)", gotTarget, err)
+	}
+	tinfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tinfo.Mode().Perm(); got != 0o644 {
+		t.Errorf("symlink target mode changed to %o; want 0644", got)
+	}
+}
+
+func TestIsWorldWritableDir(t *testing.T) {
+	base := t.TempDir()
+	cases := map[string]struct {
+		mode os.FileMode
+		file bool
+		want bool
+	}{
+		"private 0700":        {mode: 0o700, want: false},
+		"standard 0755":       {mode: 0o755, want: false},
+		"world writable 0777": {mode: 0o777, want: true},
+		"sticky 1777":         {mode: os.ModeSticky | 0o777, want: true},
+		"world writable file": {mode: 0o666, file: true, want: false},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := filepath.Join(base, strings.ReplaceAll(hint, " ", "_"))
+			if c.file {
+				if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			got, err := IsWorldWritableDir(p)
+			if err != nil {
+				t.Fatalf("IsWorldWritableDir: %v", err)
+			}
+			if got != c.want {
+				t.Errorf("IsWorldWritableDir(%o) = %v; want %v", c.mode, got, c.want)
+			}
+		})
+	}
+}
+
+func TestIsSafeFileRoot(t *testing.T) {
+	base := t.TempDir()
+
+	safe0700 := filepath.Join(base, "safe-0700")
+	safe0750 := filepath.Join(base, "safe-0750")
+	safe0755 := filepath.Join(base, "safe-0755")
+	wwDir := filepath.Join(base, "world-writable")
+	stickyDir := filepath.Join(base, "sticky")
+	stickyWWDir := filepath.Join(base, "sticky-ww")
+	for _, spec := range []struct {
+		dir  string
+		mode os.FileMode
+	}{
+		{safe0700, 0o700},
+		{safe0750, 0o750},
+		{safe0755, 0o755},
+		{wwDir, 0o777},
+		{stickyDir, os.ModeSticky | 0o755},
+		{stickyWWDir, os.ModeSticky | 0o777},
+	} {
+		if err := os.Mkdir(spec.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(spec.dir, spec.mode); err != nil {
+			t.Fatal(err)
+		}
+		dir := spec.dir
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	}
+
+	regFile := filepath.Join(base, "regular.txt")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sysTmp := filepath.Clean(SystemTempDir())
+	realSysTmp, err := EvalExisting(sysTmp)
+	if err != nil {
+		t.Fatalf("EvalExisting(%q): %v", sysTmp, err)
+	}
+
+	linkSafe := filepath.Join(base, "link-safe")
+	linkTmp := filepath.Join(base, "link-tmp")
+	linkSysTmp := filepath.Join(base, "link-systmp")
+	linkRoot := filepath.Join(base, "link-root")
+	linkWW := filepath.Join(base, "link-ww")
+	linkSticky := filepath.Join(base, "link-sticky")
+	linkFile := filepath.Join(base, "link-file")
+	linkDangling := filepath.Join(base, "link-dangling")
+	loopA := filepath.Join(base, "loop-a")
+	loopB := filepath.Join(base, "loop-b")
+	for _, l := range []struct {
+		link   string
+		target string
+	}{
+		{linkSafe, safe0750},
+		{linkTmp, "/tmp"},
+		{linkSysTmp, sysTmp},
+		{linkRoot, "/"},
+		{linkWW, wwDir},
+		{linkSticky, stickyDir},
+		{linkFile, regFile},
+		{linkDangling, filepath.Join(base, "does-not-exist")},
+		{loopA, loopB},
+		{loopB, loopA},
+	} {
+		if err := os.Symlink(l.target, l.link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"safe dir 0700":                  {dir: safe0700, want: true},
+		"safe dir 0750":                  {dir: safe0750, want: true},
+		"safe dir 0755":                  {dir: safe0755, want: true},
+		"not-yet-created dir":            {dir: filepath.Join(safe0750, "workspaces", "main", "etc"), want: true},
+		"symlink to safe dir":            {dir: linkSafe, want: true},
+		"symlink to safe dir with slash": {dir: linkSafe + string(filepath.Separator), want: true},
+		"missing subdir via safe link":   {dir: filepath.Join(linkSafe, "workspaces", "main", "etc"), want: true},
+		"empty":                          {dir: "", want: false},
+		"whitespace":                     {dir: "   ", want: false},
+		"nul byte":                       {dir: safe0750 + "\x00x", want: false},
+		"relative path":                  {dir: "workspaces/main", want: false},
+		"filesystem root":                {dir: "/", want: false},
+		"/tmp":                           {dir: "/tmp", want: false},
+		"/private/tmp":                   {dir: "/private/tmp", want: false},
+		"system temp dir":                {dir: sysTmp, want: false},
+		"resolved system temp dir":       {dir: realSysTmp, want: false},
+		"regular file":                   {dir: regFile, want: false},
+		"path through regular file":      {dir: filepath.Join(regFile, "sub"), want: false},
+		"world-writable dir 0777":        {dir: wwDir, want: false},
+		"sticky dir 1755":                {dir: stickyDir, want: false},
+		"sticky world-writable dir 1777": {dir: stickyWWDir, want: false},
+		"symlink to /tmp":                {dir: linkTmp, want: false},
+		"symlink to system temp dir":     {dir: linkSysTmp, want: false},
+		"symlink to /":                   {dir: linkRoot, want: false},
+		"symlink to 0777 dir":            {dir: linkWW, want: false},
+		"symlink to sticky dir":          {dir: linkSticky, want: false},
+		"symlink to regular file":        {dir: linkFile, want: false},
+		"dangling symlink":               {dir: linkDangling, want: false},
+		"dangling symlink with slash":    {dir: linkDangling + string(filepath.Separator), want: false},
+		"symlink loop":                   {dir: loopA, want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := IsSafeFileRoot(c.dir); got != c.want {
+				t.Errorf("IsSafeFileRoot(%q) = %v; want %v", c.dir, got, c.want)
+			}
+		})
+	}
+}
+
+func TestOwnedByCurrentUser(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "mine")
+	if err := AtomicWrite(f, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	owned, err := OwnedByCurrentUser(f)
+	if err != nil || !owned {
+		t.Fatalf("OwnedByCurrentUser(own file) = (%v, %v); want (true, nil)", owned, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(f, link); err != nil {
+		t.Fatal(err)
+	}
+	owned, err = OwnedByCurrentUser(link)
+	if err != nil || !owned {
+		t.Fatalf("OwnedByCurrentUser(own symlink) = (%v, %v); want (true, nil)", owned, err)
+	}
+	if _, err := OwnedByCurrentUser(filepath.Join(dir, "missing")); !IsMissingErr(err) {
+		t.Errorf("OwnedByCurrentUser(missing) err = %v; want ErrNotExist", err)
+	}
+}
+
+func TestUserHomeDir(t *testing.T) {
+	want := t.TempDir()
+	t.Setenv("HOME", want)
+	got, err := UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	if got != want {
+		t.Errorf("UserHomeDir = %q; want %q", got, want)
+	}
+}
+
+func TestLstat(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	info, err := Lstat(link)
+	if err != nil {
+		t.Fatalf("Lstat(link): %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("Lstat(link) mode = %v; want symlink", info.Mode())
+	}
+}
+
+func TestEnsurePrivateDir_createsAndTightensOwnedDirs(t *testing.T) {
+	t.Run("creates missing leaf at 0700", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "leaf")
+		if err := EnsurePrivateDir(dir); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		assertDirMode(t, dir, 0o700)
+	})
+
+	t.Run("creates nested missing parents at 0700", func(t *testing.T) {
+		base := t.TempDir()
+		parent := filepath.Join(base, "a")
+		leaf := filepath.Join(parent, "b")
+		if err := EnsurePrivateDir(leaf); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		assertDirMode(t, parent, 0o700)
+		assertDirMode(t, leaf, 0o700)
+	})
+
+	t.Run("tightens owned 0755 dir to 0700", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "owned")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsurePrivateDir(dir); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		assertDirMode(t, dir, 0o700)
+	})
+}
+
+func TestEnsurePrivateDir_rejectsSymlinkWithoutChmodTarget(t *testing.T) {
+	base := t.TempDir()
+	victim := filepath.Join(base, "victim")
+	if err := os.Mkdir(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("EnsurePrivateDir(symlink) = nil; want error")
+	}
+	if err := EnsurePrivateDir(link + string(filepath.Separator)); err == nil {
+		t.Fatal("EnsurePrivateDir(symlink/) = nil; want error")
+	}
+	assertDirMode(t, victim, 0o755)
+}
+
+func TestEnsurePrivateDir_rejectsDanglingSymlink(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "nonexistent")
+	link := filepath.Join(base, "dangling")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("EnsurePrivateDir(dangling symlink) = nil; want error")
+	}
+	if Exists(target) {
+		t.Fatal("dangling symlink target was created")
+	}
+}
+
+func TestEnsurePrivateDir_rejectsSharedAndInvalidPaths(t *testing.T) {
+	base := t.TempDir()
+
+	filePath := filepath.Join(base, "regular")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(filePath); err == nil {
+		t.Fatal("EnsurePrivateDir(regular file) = nil; want error")
+	}
+
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"world writable 0777": {mode: 0o777},
+		"sticky 1755":         {mode: os.ModeSticky | 0o755},
+		"sticky world 1777":   {mode: os.ModeSticky | 0o777},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			dir := filepath.Join(base, strings.ReplaceAll(hint, " ", "_"))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := EnsurePrivateDir(dir); err == nil {
+				t.Fatalf("EnsurePrivateDir(%o) = nil; want error", c.mode)
+			}
+			after, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode() != before.Mode() {
+				t.Errorf("mode changed from %v to %v on rejected dir", before.Mode(), after.Mode())
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "   ", "/", "/tmp"} {
+		if err := EnsurePrivateDir(bad); err == nil {
+			t.Errorf("EnsurePrivateDir(%q) = nil; want error", bad)
+		}
+	}
+}
+
+func TestVerifyPrivateDir(t *testing.T) {
+	base := t.TempDir()
+
+	okDir := filepath.Join(base, "ok")
+	if err := os.Mkdir(okDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPrivateDir(okDir); err != nil {
+		t.Fatalf("VerifyPrivateDir(0700) = %v; want nil", err)
+	}
+
+	missing := filepath.Join(base, "missing")
+	if err := VerifyPrivateDir(missing); !IsMissingErr(err) {
+		t.Errorf("VerifyPrivateDir(missing) = %v; want ErrNotExist", err)
+	}
+
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(okDir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPrivateDir(link); err == nil || IsMissingErr(err) {
+		t.Errorf("VerifyPrivateDir(symlink) = %v; want non-missing error", err)
+	}
+
+	for hint, mode := range map[string]os.FileMode{
+		"0750":         0o750,
+		"0755":         0o755,
+		"0777":         0o777,
+		"sticky-01755": os.ModeSticky | 0o755,
+	} {
+		dir := filepath.Join(base, hint)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPrivateDir(dir); err == nil || IsMissingErr(err) {
+			t.Errorf("VerifyPrivateDir(%s) = %v; want non-missing error", hint, err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != mode.Perm() {
+			t.Errorf("VerifyPrivateDir(%s) modified dir mode to %04o", hint, info.Mode().Perm())
+		}
+	}
+}
+
+func TestAdoptPrivateDir_acceptsAndTightensLegacyOwnedDirs(t *testing.T) {
+	cases := map[string]struct {
+		mode          os.FileMode
+		trailingSlash bool
+	}{
+		"already 0700":                  {mode: 0o700},
+		"legacy 0755":                   {mode: 0o755},
+		"legacy 0750":                   {mode: 0o750},
+		"legacy 0755 with trailing dir": {mode: 0o755, trailingSlash: true},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			arg := dir
+			if c.trailingSlash {
+				arg += string(filepath.Separator)
+			}
+			if err := AdoptPrivateDir(arg); err != nil {
+				t.Fatalf("AdoptPrivateDir(%q, mode %04o) = %v; want nil", arg, c.mode, err)
+			}
+			assertDirMode(t, dir, 0o700)
+		})
+	}
+}
+
+func TestAdoptPrivateDir_rejectsUnsafeModesWithoutModifying(t *testing.T) {
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"group writable 0775": {mode: 0o775},
+		"group writable 0770": {mode: 0o770},
+		"world writable 0777": {mode: 0o777},
+		"sticky 1755":         {mode: os.ModeSticky | 0o755},
+		"sticky world 1777":   {mode: os.ModeSticky | 0o777},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "unsafe")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = AdoptPrivateDir(dir)
+			if err == nil || IsMissingErr(err) {
+				t.Fatalf("AdoptPrivateDir(%v) = %v; want non-missing error", c.mode, err)
+			}
+			after, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode() != before.Mode() {
+				t.Errorf("mode changed from %v to %v on rejected dir", before.Mode(), after.Mode())
+			}
+		})
+	}
+}
+
+func TestAdoptPrivateDir_rejectsSymlinkWithoutChmodTarget(t *testing.T) {
+	base := t.TempDir()
+	victim := filepath.Join(base, "victim")
+	if err := os.Mkdir(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := AdoptPrivateDir(link); err == nil || IsMissingErr(err) {
+		t.Fatalf("AdoptPrivateDir(symlink) = %v; want non-missing error", err)
+	}
+	if err := AdoptPrivateDir(link + string(filepath.Separator)); err == nil || IsMissingErr(err) {
+		t.Fatalf("AdoptPrivateDir(symlink/) = %v; want non-missing error", err)
+	}
+	assertDirMode(t, victim, 0o755)
+
+	danglingTarget := filepath.Join(base, "missing-target")
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(danglingTarget, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdoptPrivateDir(dangling); err == nil || IsMissingErr(err) {
+		t.Fatalf("AdoptPrivateDir(dangling symlink) = %v; want non-missing error", err)
+	}
+	if Exists(danglingTarget) {
+		t.Fatal("AdoptPrivateDir created dangling symlink target")
+	}
+}
+
+func TestAdoptPrivateDir_rejectsInvalidAndForeignPaths(t *testing.T) {
+	base := t.TempDir()
+
+	filePath := filepath.Join(base, "regular")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdoptPrivateDir(filePath); err == nil || IsMissingErr(err) {
+		t.Fatalf("AdoptPrivateDir(regular file) = %v; want non-missing error", err)
+	}
+
+	for _, bad := range []string{"", "   ", "/"} {
+		if err := AdoptPrivateDir(bad); err == nil || IsMissingErr(err) {
+			t.Errorf("AdoptPrivateDir(%q) = %v; want non-missing error", bad, err)
+		}
+	}
+
+	foreignDir := filepath.Join(base, "foreign")
+	if err := os.Mkdir(foreignDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(foreignDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := adoptPrivateDir(foreignDir, foreignDir, os.Geteuid()+1); err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Fatalf("adoptPrivateDir(foreign uid) = %v; want ownership error", err)
+	}
+	assertDirMode(t, foreignDir, 0o755)
+
+	toctouCases := map[string]struct {
+		mode os.FileMode
+		euid int
+	}{
+		"group writable 0775": {mode: 0o775, euid: os.Geteuid()},
+		"group writable 0770": {mode: 0o770, euid: os.Geteuid()},
+		"world writable 0777": {mode: 0o777, euid: os.Geteuid()},
+		"sticky 1755":         {mode: os.ModeSticky | 0o755, euid: os.Geteuid()},
+		"foreign owner 0755":  {mode: 0o755, euid: os.Geteuid() + 1},
+	}
+	for hint, c := range toctouCases {
+		t.Run("reverify/"+hint, func(t *testing.T) {
+			dir := filepath.Join(base, "toctou_"+strings.ReplaceAll(hint, " ", "_"))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tightenLegacyPrivateDir(dir, dir, c.euid); err == nil || IsMissingErr(err) {
+				t.Fatalf("tightenLegacyPrivateDir(%s) = %v; want non-missing error", hint, err)
+			}
+			after, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode() != before.Mode() {
+				t.Errorf("mode changed from %v to %v on TOCTOU-rejected dir", before.Mode(), after.Mode())
+			}
+		})
+	}
+
+	gone := filepath.Join(base, "removed-during-race")
+	if err := tightenLegacyPrivateDir(gone, gone, os.Geteuid()); !IsMissingErr(err) {
+		t.Errorf("tightenLegacyPrivateDir(missing) = %v; want ErrNotExist", err)
+	}
+	if Exists(gone) {
+		t.Fatal("tightenLegacyPrivateDir created missing directory")
+	}
+}
+
+func TestAdoptPrivateDir_missingDirPreservesErrNotExist(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+
+	err := AdoptPrivateDir(missing)
+	if !IsMissingErr(err) {
+		t.Fatalf("AdoptPrivateDir(missing) = %v; want ErrNotExist", err)
+	}
+	if _, statErr := os.Lstat(missing); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("AdoptPrivateDir created missing dir: lstat err = %v", statErr)
+	}
+}
+
+func TestOpenAppendLog_createsAndAppendsOwnedFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "alpha.log")
+
+	f, err := OpenAppendLog(p)
+	if err != nil {
+		t.Fatalf("OpenAppendLog(fresh): %v", err)
+	}
+	if _, err := f.WriteString("first\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("write first: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
+
+	info, err := os.Lstat(p)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", p, err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("fresh log mode = %04o; want 0600", got)
+	}
+
+	f, err = OpenAppendLog(p)
+	if err != nil {
+		t.Fatalf("OpenAppendLog(existing): %v", err)
+	}
+	if _, err := f.WriteString("second\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("write second: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close second: %v", err)
+	}
+
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	if string(got) != "first\nsecond\n" {
+		t.Errorf("log content = %q; want %q", string(got), "first\nsecond\n")
+	}
+}
+
+func TestOpenAppendLog_rejectsSymlinks(t *testing.T) {
+	t.Run("symlink to regular file", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "victim.txt")
+		if err := os.WriteFile(target, []byte("untouched\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(base, "alpha.log")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := OpenAppendLog(link)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(symlink) = nil; want error")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "untouched\n" {
+			t.Errorf("symlink target modified: got %q; want %q", string(got), "untouched\n")
+		}
+	})
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "nonexistent.log")
+		link := filepath.Join(base, "alpha.log")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := OpenAppendLog(link)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(dangling symlink) = nil; want error")
+		}
+		if Exists(target) {
+			t.Fatal("dangling symlink target was created")
+		}
+	})
+}
+
+func TestOpenAppendLog_rejectsGroupAndOtherPermissions(t *testing.T) {
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"world readable 0644": {mode: 0o644},
+		"group readable 0640": {mode: 0o640},
+		"other readable 0604": {mode: 0o604},
+		"group writable 0660": {mode: 0o660},
+		"world writable 0666": {mode: 0o666},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "alpha.log")
+			if err := os.WriteFile(p, []byte("orig\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, c.mode); err != nil {
+				t.Fatal(err)
+			}
+
+			f, err := OpenAppendLog(p)
+			if err == nil {
+				_ = f.Close()
+				t.Fatalf("OpenAppendLog(mode %04o) = nil; want error", c.mode)
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != c.mode {
+				t.Errorf("mode changed from %04o to %04o on rejected log", c.mode, got)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != "orig\n" {
+				t.Errorf("file modified on rejected open: got %q", string(data))
+			}
+		})
+	}
+}
+
+func TestOpenAppendLog_rejectsNonRegularFiles(t *testing.T) {
+	t.Run("fifo without reader", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "alpha.fifo")
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenAppendLog(p)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(fifo without reader) = nil; want error")
+		}
+	})
+
+	t.Run("fifo with reader", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "alpha.fifo")
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		f, err := OpenAppendLog(p)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(fifo with reader) = nil; want error")
+		}
+		if !strings.Contains(err.Error(), "regular file") {
+			t.Errorf("error = %v; want substring %q", err, "regular file")
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "dir")
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenAppendLog(p)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(dir) = nil; want error")
+		}
+	})
+
+	t.Run("empty path", func(t *testing.T) {
+		for _, bad := range []string{"", "   "} {
+			if f, err := OpenAppendLog(bad); err == nil {
+				_ = f.Close()
+				t.Errorf("OpenAppendLog(%q) = nil; want error", bad)
+			}
+		}
+	})
+}
+
+func TestValidateAppendLogInfo_rejectsForeignOwner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "alpha.log")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = validateAppendLogInfo(p, fi, os.Geteuid()+1)
+	if err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Fatalf("validateAppendLogInfo(foreign uid) = %v; want ownership error", err)
+	}
+}
+
+func assertDirMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%s is not a directory", path)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Errorf("%s mode = %04o; want %04o", path, got, want)
+	}
+}
+
 func reapedChildPID(t *testing.T) int {
 	t.Helper()
 	exe, err := os.Executable()

@@ -22,8 +22,8 @@ func TestRenderWorkspace_noBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BranchFor: %v", err)
 	}
-	if want := "zordon/feature/api"; br != want {
-		t.Errorf("BranchFor = %q, want %q", br, want)
+	if want := "zordon/feature/api"; br.String() != want {
+		t.Errorf("BranchFor = %q, want %q", br.String(), want)
 	}
 }
 
@@ -337,8 +337,8 @@ func TestWorkspaceSpec_BranchFor(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BranchFor: %v", err)
 			}
-			if got != c.want {
-				t.Errorf("BranchFor = %q, want %q", got, c.want)
+			if got.String() != c.want {
+				t.Errorf("BranchFor = %q, want %q", got.String(), c.want)
 			}
 		})
 	}
@@ -355,8 +355,8 @@ func TestDefaultBranchFor_matchesTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BranchFor: %v", err)
 	}
-	if want := DefaultBranchFor("feature", "api"); rendered != want {
-		t.Errorf("DefaultBranchTemplate renders %q but DefaultBranchFor gives %q", rendered, want)
+	if want := DefaultBranchFor("feature", "api"); rendered.String() != want {
+		t.Errorf("DefaultBranchTemplate renders %q but DefaultBranchFor gives %q", rendered.String(), want)
 	}
 }
 
@@ -423,7 +423,7 @@ func TestWorkspaceSpec_BranchesFor_skipsNonWorkspaceable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BranchesFor: %v", err)
 	}
-	if len(got) != 1 || got["api"] != "zordon/feature/api" {
+	if len(got) != 1 || got["api"].String() != "zordon/feature/api" {
 		t.Errorf("BranchesFor = %v, want only the checkout-able service", got)
 	}
 }
@@ -464,6 +464,8 @@ func TestWorkspaceSpec_BranchFor_invalidName(t *testing.T) {
 	cases := map[string]string{
 		"space":          `branch = "my branch/${service.name}"`,
 		"double dot":     `branch = "a..b/${service.name}"`,
+		"leading dash":   `branch = "-bad"`,
+		"reflog syntax":  `branch = "feat/@{1}"`,
 		"leading slash":  `branch = "/${service.name}"`,
 		"trailing slash": `branch = "${service.name}/"`,
 		"dot segment":    `branch = "a/.${service.name}"`,

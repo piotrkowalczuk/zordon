@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math/big"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +24,8 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/probe"
 	"github.com/piotrkowalczuk/zordon/internal/zenv"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
+	"github.com/piotrkowalczuk/zordon/internal/zhttp"
 )
 
 const (
@@ -192,6 +195,9 @@ type Service struct {
 	Debugger *DebuggerConfig `json:"debugger,omitempty"`
 	Agent    *ServiceAgent   `json:"agent,omitempty"`
 	Ports    []int           `json:"ports,omitempty"`
+	// Confined marks a service declared inside a remote-fetched package
+	// checkout; alpha narrows its file{} write roots to its own anchors.
+	Confined bool `json:"confined,omitempty"`
 }
 
 // PkgSpec is the resolved mise coordinate for a `pkg` service. Name is
@@ -277,11 +283,16 @@ func ParseServicesWith(path string, opts LoadOptions) ([]*ServiceMeta, error) {
 	blocks := tree.merged().allServices()
 	out := make([]*ServiceMeta, 0, len(blocks))
 	for _, sb := range blocks {
+		if !identNameRe.MatchString(sb.Name) {
+			return nil, fmt.Errorf("%s: invalid service name %q: use letters, digits, '_' or '-' and start with a letter or digit", sb.DefRange, sb.Name)
+		}
 		base := sb.file.dir // relative src anchor = the declaring file's dir
+		display := DisplayName(sb.module, sb.Name)
+		remote := isRemoteConfined(sb.file)
 		pkg := &Package{Toolchain: sb.Toolchain}
 		srcPath := ""
 		if sb.Src != nil {
-			p, err := evalStaticSrcPath(sb.Src)
+			p, err := evalStaticSrcPath(sb.Src, remote)
 			if err != nil {
 				return nil, fmt.Errorf("service %q: %w", sb.Name, err)
 			}
@@ -297,19 +308,40 @@ func ParseServicesWith(path string, opts LoadOptions) ([]*ServiceMeta, error) {
 			pkg.Rev = sb.Git.Rev
 		}
 		if sb.Src != nil {
-			pkg.Src = resolveSrcDir(base, srcPath)
+			if remote {
+				if srcPath != "" {
+					resolved, err := resolveConfinedPath(sb.file, srcPath, "src.path", false)
+					if err != nil {
+						return nil, fmt.Errorf("service %q: %w", display, err)
+					}
+					pkg.Src = resolved
+				}
+				if err := checkConfinedExe(sb.file, pkg.Src, sb.Src.Exe, pkg.Src != ""); err != nil {
+					return nil, fmt.Errorf("service %q: %w", display, err)
+				}
+			} else {
+				pkg.Src = resolveSrcDir(base, srcPath)
+			}
 			pkg.Exe = sb.Src.Exe
 			if pkg.Git != "" && pkg.Src != "" && !zfs.Exists(pkg.Src) {
 				pkg.SrcMissing, pkg.Src = pkg.Src, ""
 			}
 		}
 		if sb.Crate != nil {
-			pkg.Install = strings.TrimSpace(sb.Crate.Name)
+			install, err := validateInstallSpec(sb.Crate.Name, "crate.name")
+			if err != nil {
+				return nil, fmt.Errorf("service %q: %w", display, err)
+			}
+			pkg.Install = install
 		}
 		if sb.Workspace != nil && len(sb.Workspace.Sparse) > 0 {
-			pkg.Workspace = &Workspace{Sparse: cleanSparse(sb.Workspace.Sparse)}
+			sparse, err := zgit.ParseSparse(sb.Workspace.Sparse)
+			if err != nil {
+				return nil, fmt.Errorf("service %q: workspace.sparse: %w", display, err)
+			}
+			pkg.Workspace = &Workspace{Sparse: sparse.Paths()}
 		}
-		out = append(out, &ServiceMeta{Name: DisplayName(sb.module, sb.Name), Module: sb.module, Toolchain: sb.Toolchain, Package: pkg})
+		out = append(out, &ServiceMeta{Name: display, Module: sb.module, Toolchain: sb.Toolchain, Package: pkg})
 	}
 	return out, nil
 }
@@ -366,20 +398,6 @@ func resolveSrcDir(base, dir string) string {
 		return filepath.Clean(dir)
 	}
 	return filepath.Clean(filepath.Join(base, dir))
-}
-
-// cleanSparse normalizes sparse-checkout entries to repo-root-relative cone
-// paths (git sparse-checkout wants paths relative to the repo top, not
-// absolute and without a leading "./").
-func cleanSparse(in []string) []string {
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		s = filepath.Clean(strings.TrimPrefix(s, "./"))
-		if s != "" && s != "." {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 func (s *Service) Name() string {
@@ -822,6 +840,7 @@ type moduleBlock struct {
 // catches typos at decode time, not at runtime in alpha.
 type toolchainBlock struct {
 	DefRange hcl.Range `hcl:",def_range"`
+	file     *treeFile
 
 	Go     *langToolchainBlock `hcl:"go,block"`
 	Rust   *langToolchainBlock `hcl:"rust,block"`
@@ -1275,9 +1294,10 @@ func NewManifestStateFromTree(tree *Tree, inv *invocation.InvocationState) *Mani
 // the cumulative toolchain pins (so the child inherits go/rust/ruby
 // versions from above without having to re-declare).
 type ParentContext struct {
-	byModule  map[string]map[string]map[string]cty.Value // module → toolchain → name
-	toolchain map[string]*ToolchainConfig
-	sysenv    []string
+	byModule   map[string]map[string]map[string]cty.Value // module → toolchain → name
+	toolchain  map[string]*ToolchainConfig
+	sysenv     []string
+	anchorDirs []string
 }
 
 // NewParentContext builds a ParentContext from already-resolved services
@@ -1292,6 +1312,11 @@ func NewParentContext(services []*Service) *ParentContext {
 	for _, s := range services {
 		if s == nil || s.Runtime == nil {
 			continue
+		}
+		for _, dir := range []string{s.Runtime.EtcDir, s.Runtime.VarDir} {
+			if clean, ok := cleanAnchorRoot(dir); ok && !slices.Contains(pc.anchorDirs, clean) {
+				pc.anchorDirs = append(pc.anchorDirs, clean)
+			}
 		}
 		tc, name := s.Toolchain, s.Runtime.Name
 		obj := map[string]cty.Value{
@@ -1341,6 +1366,11 @@ func (pc *ParentContext) Merge(services []*Service) *ParentContext {
 				pc.byModule[module][tc] = map[string]cty.Value{}
 			}
 			maps.Copy(pc.byModule[module][tc], byName)
+		}
+	}
+	for _, dir := range next.anchorDirs {
+		if !slices.Contains(pc.anchorDirs, dir) {
+			pc.anchorDirs = append(pc.anchorDirs, dir)
 		}
 	}
 	return pc
@@ -1564,10 +1594,32 @@ func compileProbe(ps *probeSpec, port int, execCmd []string, execEnv map[string]
 		SuccessThreshold: ps.SuccessThreshold,
 	}
 	if ps.HTTP != nil {
+		switch ps.HTTP.Scheme {
+		case "", "http", "https":
+		default:
+			return nil, fmt.Errorf("http.scheme %q must be \"http\" or \"https\"", ps.HTTP.Scheme)
+		}
+		var (
+			hostStr   string
+			checkHost = zhttp.LoopbackHost()
+		)
+		if ps.HTTP.Host != "" {
+			parsed, err := zhttp.ParseHost(ps.HTTP.Host)
+			if err != nil {
+				return nil, fmt.Errorf("http.host: %w", err)
+			}
+			hostStr = parsed.String()
+			checkHost = parsed
+		}
+		if port != 0 {
+			if _, err := zhttp.BuildEndpointURL(ps.HTTP.Scheme, checkHost, port, ps.HTTP.Path); err != nil {
+				return nil, fmt.Errorf("http: %w", err)
+			}
+		}
 		p.HTTP = &probe.HTTPAction{
 			Path:   ps.HTTP.Path,
 			Port:   port,
-			Host:   ps.HTTP.Host,
+			Host:   hostStr,
 			Scheme: ps.HTTP.Scheme,
 		}
 	}
@@ -1581,9 +1633,17 @@ func compileProbe(ps *probeSpec, port int, execCmd []string, execEnv map[string]
 		}
 	}
 	if ps.TCP != nil {
+		var hostStr string
+		if ps.TCP.Host != "" {
+			parsed, err := zhttp.ParseHost(ps.TCP.Host)
+			if err != nil {
+				return nil, fmt.Errorf("tcp.host: %w", err)
+			}
+			hostStr = parsed.String()
+		}
 		p.TCP = &probe.TCPAction{
 			Port: port,
-			Host: ps.TCP.Host,
+			Host: hostStr,
 		}
 	}
 	parse := func(field, raw string) (time.Duration, error) {
@@ -1607,4 +1667,85 @@ func compileProbe(ps *probeSpec, port int, execCmd []string, execEnv map[string]
 		return nil, err
 	}
 	return p, nil
+}
+
+func isRemoteConfined(f *treeFile) bool {
+	return f != nil && f.confine != ""
+}
+
+func rejectAbsOrTilde(raw, field string) error {
+	if strings.ContainsRune(raw, '\x00') {
+		return fmt.Errorf("%s %q contains NUL byte", field, raw)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return fmt.Errorf("%s %q: a file fetched from a remote repository may use relative paths only: %w", field, raw, zfs.ErrAbsolutePath)
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return fmt.Errorf("%s %q: a file fetched from a remote repository may use relative paths only: %w", field, raw, zfs.ErrPathEscape)
+	}
+	return nil
+}
+
+func resolveConfinedPath(f *treeFile, raw, field string, strictDescendant bool) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("%s: %w", field, zfs.ErrEmptyPath)
+	}
+	if err := rejectAbsOrTilde(raw, field); err != nil {
+		return "", err
+	}
+	resolved := filepath.Clean(filepath.Join(f.dir, raw))
+	strategies := []zfs.PathStrategy{zfs.Confine()}
+	if strictDescendant {
+		strategies = append(strategies, zfs.StrictDescendant())
+	}
+	p, err := zfs.NewPathBuilder(f.confine, strategies...).Check(resolved)
+	if err != nil {
+		return "", fmt.Errorf("%s %q: leaves the checkout of %s: %w", field, raw, f.repoAt, err)
+	}
+	return p.String(), nil
+}
+
+func checkConfinedExe(f *treeFile, checkout, exe string, inConfine bool) error {
+	if strings.ContainsRune(exe, '\x00') {
+		return fmt.Errorf("exe path %q contains NUL byte", exe)
+	}
+	trimmed := strings.TrimSpace(exe)
+	if trimmed == "" || trimmed == "." {
+		return nil
+	}
+	if err := rejectAbsOrTilde(exe, "src.exe"); err != nil {
+		return err
+	}
+	if checkout != "" {
+		dir := zfs.ServiceCwd(checkout, exe)
+		if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dir); err != nil {
+			return fmt.Errorf("exe path: %w", err)
+		}
+		if inConfine {
+			if _, err := zfs.NewPathBuilder(f.confine, zfs.Confine()).Check(dir); err != nil {
+				return fmt.Errorf("exe path: leaves the checkout of %s: %w", f.repoAt, err)
+			}
+		}
+		return nil
+	}
+	// No concrete checkout dir yet (e.g., git primary in ParseServicesWith):
+	// still reject lexical escapes out of the checkout root.
+	clean := filepath.Clean(trimmed)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("exe path %q: %w", exe, zfs.ErrPathEscape)
+	}
+	return nil
+}
+
+func cleanAnchorRoot(dir string) (string, bool) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return "", false
+	}
+	clean := filepath.Clean(trimmed)
+	if filepath.Dir(clean) == clean {
+		return "", false
+	}
+	return clean, true
 }

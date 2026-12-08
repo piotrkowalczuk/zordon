@@ -10,7 +10,7 @@ import (
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/protocol"
-	"github.com/piotrkowalczuk/zordon/internal/source"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 // statusHeader is a level's first line: its Alphasfile, the invocation's
@@ -143,12 +143,13 @@ func importSource(e alphasfile.ImportEdge, wd string, shown map[string]bool) str
 		if e.Package == "" {
 			id += "/" + filepath.Base(e.Path)
 		}
-		repo, sub, _, err := source.SplitIdentity(id)
+		parsed, err := zgit.ParseIdentity(id)
 		if err != nil {
 			return id
 		}
-		if shown[repo] && sub != "" {
-			return "…/" + sub
+		repo := parsed.Repo().String()
+		if shown[repo] && parsed.Sub() != "" {
+			return "…/" + parsed.Sub()
 		}
 		shown[repo] = true
 		return id

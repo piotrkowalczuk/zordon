@@ -53,16 +53,19 @@ func TestExample_mcpHTTP(t *testing.T) {
 		t.Errorf("server instructions missing or unscoped: %+v", init)
 	}
 
-	// (1) tools/list over HTTP: every command (except `mcp` itself) and every
+	// (1) tools/list over HTTP: every command (except `mcp` and `sudo`) and every
 	// provision — the transport must not change the surface.
 	tools := listTools(ctx, t, cs)
-	for _, want := range []string{"start", "status", "stop", "get", "plan", "workspace", "sudo", "clean"} {
+	for _, want := range []string{"start", "status", "stop", "get", "plan", "workspace", "clean"} {
 		if tools[want] == nil {
 			t.Errorf("tools/list missing command tool %q\n%s", want, srv.Stderr())
 		}
 	}
 	if tools["mcp"] != nil {
 		t.Error("tools/list must not expose the `mcp` command as a tool")
+	}
+	if tools["sudo"] != nil {
+		t.Error("tools/list must not expose the `sudo` command as a tool")
 	}
 	for _, want := range []string{"provision__go_app__seed-data", "provision__go_app__boom"} {
 		if tools[want] == nil {

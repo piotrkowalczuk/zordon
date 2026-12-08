@@ -17,19 +17,24 @@ func TestResolveMCPListen(t *testing.T) {
 	}{
 		"stdio binds nothing":        {transport: "stdio"},
 		"http defaults to loopback":  {transport: "http", want: defaultMCPListen},
+		"http honors loopback v4":    {transport: "http", listen: "127.0.0.1:7391", want: "127.0.0.1:7391"},
 		"http honors an address":     {transport: "http", listen: "192.168.65.2:9000", want: "192.168.65.2:9000"},
 		"http accepts an ephemeral":  {transport: "http", listen: "127.0.0.1:0", want: "127.0.0.1:0"},
 		"http accepts a bracketed 6": {transport: "http", listen: "[::1]:7391", want: "[::1]:7391"},
 
-		"listen needs http":   {transport: "stdio", listen: "127.0.0.1:7391", wantErr: "--listen"},
-		"unknown transport":   {transport: "bogus", wantErr: "--transport"},
-		"empty transport":     {transport: "", wantErr: "--transport"},
-		"not a host:port":     {transport: "http", listen: "nonsense", wantErr: "--listen"},
-		"port not a number":   {transport: "http", listen: "127.0.0.1:http", wantErr: "--listen"},
-		"port out of range":   {transport: "http", listen: "127.0.0.1:70000", wantErr: "--listen"},
-		"wildcard v4 refused": {transport: "http", listen: "0.0.0.0:7391", wantErr: "wildcard"},
-		"wildcard v6 refused": {transport: "http", listen: "[::]:7391", wantErr: "wildcard"},
-		"empty host refused":  {transport: "http", listen: ":7391", wantErr: "wildcard"},
+		"listen needs http":            {transport: "stdio", listen: "127.0.0.1:7391", wantErr: "--listen"},
+		"unknown transport":            {transport: "bogus", wantErr: "--transport"},
+		"empty transport":              {transport: "", wantErr: "--transport"},
+		"not a host:port":              {transport: "http", listen: "nonsense", wantErr: "--listen"},
+		"port not a number":            {transport: "http", listen: "127.0.0.1:http", wantErr: "--listen"},
+		"port out of range":            {transport: "http", listen: "127.0.0.1:70000", wantErr: "--listen"},
+		"wildcard v4 refused":          {transport: "http", listen: "0.0.0.0:7391", wantErr: "wildcard"},
+		"wildcard v6 refused":          {transport: "http", listen: "[::]:7391", wantErr: "wildcard"},
+		"wildcard v6 ::0 refused":      {transport: "http", listen: "[::0]:7391", wantErr: "wildcard"},
+		"wildcard v6 expanded refused": {transport: "http", listen: "[0:0:0:0:0:0:0:0]:7391", wantErr: "wildcard"},
+		"wildcard v4-in-v6 refused":    {transport: "http", listen: "[::ffff:0.0.0.0]:7391", wantErr: "wildcard"},
+		"wildcard v6 zone refused":     {transport: "http", listen: "[::%lo0]:7391", wantErr: "wildcard"},
+		"empty host refused":           {transport: "http", listen: ":7391", wantErr: "wildcard"},
 	}
 
 	for hint, c := range cases {

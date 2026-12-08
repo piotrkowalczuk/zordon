@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,6 +97,29 @@ func TestCorepackSpecFor(t *testing.T) {
 			spec, ok := CorepackSpecFor(c.node)
 			if spec != c.spec || ok != c.ok {
 				t.Errorf("CorepackSpecFor(%q) = (%q, %v), want (%q, %v)", c.node, spec, ok, c.spec, c.ok)
+			}
+		})
+	}
+}
+
+func TestEnsureNodeCorepack_rejectsInvalidVersion(t *testing.T) {
+	cases := map[string]string{
+		"empty":        "",
+		"dot":          ".",
+		"dotdot":       "..",
+		"traversal":    "../evil",
+		"slash":        "22/evil",
+		"backslash":    `22\evil`,
+		"leading dash": "-v",
+		"whitespace":   "22.11.0 extra",
+		"nul byte":     "22.11.0\x00",
+	}
+	dir := t.TempDir()
+	for hint, ver := range cases {
+		t.Run(hint, func(t *testing.T) {
+			env := map[string]string{}
+			if err := EnsureNodeCorepack("/nonexistent/mise", dir, ver, env, io.Discard); err == nil {
+				t.Fatalf("EnsureNodeCorepack(version=%q) succeeded; want validation error", ver)
 			}
 		})
 	}

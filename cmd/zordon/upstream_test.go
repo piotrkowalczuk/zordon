@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 )
 
@@ -122,11 +123,12 @@ func TestUpstream_note_longestPrefixMatch(t *testing.T) {
 
 type fakeCounter map[string]int
 
-func (f fakeCounter) Behind(_ context.Context, repo, _, _ string) (int, time.Time, error) {
-	if repo == "github.com/acme/never" {
+func (f fakeCounter) Behind(_ context.Context, repo zgit.Repo, _ zgit.Ref, _ zgit.Commit) (int, time.Time, error) {
+	key := repo.String()
+	if key == "github.com/acme/never" {
 		return 0, time.Time{}, fmt.Errorf("not fetched yet: %w", fs.ErrNotExist)
 	}
-	n, ok := f[repo]
+	n, ok := f[key]
 	if !ok {
 		return 0, time.Time{}, errors.New("broken")
 	}

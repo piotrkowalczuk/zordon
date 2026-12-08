@@ -240,8 +240,33 @@ func annotateModules(root *rootBlock) error {
 		if strings.Contains(sb.Name, "/") {
 			return fmt.Errorf("%s: invalid service name %q: '/' separates a component from a service name; declare the service inside a component block instead", sb.DefRange, sb.Name)
 		}
+		if !identNameRe.MatchString(sb.Name) {
+			return fmt.Errorf("%s: invalid service name %q: use letters, digits, '_' or '-' and start with a letter or digit", sb.DefRange, sb.Name)
+		}
+		for _, fb := range sb.Files {
+			if !identNameRe.MatchString(fb.Name) {
+				return fmt.Errorf("%s: service %q: invalid file name %q: use letters, digits, '_' or '-' and start with a letter or digit", sb.DefRange, sb.Name, fb.Name)
+			}
+		}
+		if sb.Runtime != nil {
+			for _, pb := range sb.Runtime.Provision {
+				if !identNameRe.MatchString(pb.Name) {
+					return fmt.Errorf("%s: service %q: invalid provision name %q: use letters, digits, '_' or '-' and start with a letter or digit", sb.DefRange, sb.Name, pb.Name)
+				}
+			}
+		}
+	}
+	if root.Workspace != nil {
+		for _, fb := range root.Workspace.Files {
+			if !identNameRe.MatchString(fb.Name) {
+				return fmt.Errorf("%s: invalid workspace file name %q: use letters, digits, '_' or '-' and start with a letter or digit", root.Workspace.DefRange, fb.Name)
+			}
+		}
 	}
 	return nil
 }
 
-var moduleNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+var (
+	moduleNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+	identNameRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+)

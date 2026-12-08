@@ -55,26 +55,27 @@ func (k GlobalKeychain) LockMise(ctx context.Context) (UnlockFunc, error) {
 	return zfs.Lock(ctx, filepath.Join(k.revealHome(), "locks"), "mise")
 }
 
-// LockTool takes an exclusive lock on <homeDir>/locks/tool-<tool>-<version>.lock.
+// LockTool takes an exclusive lock on <homeDir>/locks/tool-<prefix>-<hash>.lock.
 func (k GlobalKeychain) LockTool(ctx context.Context, tool, version string) (UnlockFunc, error) {
 	if strings.TrimSpace(tool) == "" || strings.TrimSpace(version) == "" {
 		panic("zlock: GlobalKeychain.LockTool requires non-empty tool and version")
 	}
-	return zfs.Lock(ctx, filepath.Join(k.revealHome(), "locks"), "tool-"+tool+"-"+version)
+	return zfs.Lock(ctx, filepath.Join(k.revealHome(), "locks"), hashedLockName("tool", tool, version))
 }
 
-// LockRepo takes an exclusive lock on <homeDir>/locks/repo-<repo>.lock.
+// LockRepo takes an exclusive lock on <homeDir>/locks/repo-<prefix>-<hash>.lock.
 func (k GlobalKeychain) LockRepo(ctx context.Context, repo string) (UnlockFunc, error) {
 	if strings.TrimSpace(repo) == "" {
 		panic("zlock: GlobalKeychain.LockRepo requires non-empty repo")
 	}
-	return zfs.Lock(ctx, filepath.Join(k.revealHome(), "locks"), "repo-"+repo)
+	return zfs.Lock(ctx, filepath.Join(k.revealHome(), "locks"), hashedLockName("repo", repo))
 }
 
 // LockPins takes an exclusive lock on <homeDir>/locks/pins-<hash>.lock, where
-// hash names the zordon.lock at lockPath. Every workspace of a project shares
-// that file and each start reads and may rewrite it, so the lock serializes
-// the read-modify-write across processes without adding a file to the project.
+// hash names the canonical zordon.lock path at lockPath. Every workspace of a
+// project shares that file and each start reads and may rewrite it, so the lock
+// serializes the read-modify-write across processes without adding a file to
+// the project.
 func (k GlobalKeychain) LockPins(ctx context.Context, lockPath string) (UnlockFunc, error) {
 	if strings.TrimSpace(lockPath) == "" {
 		panic("zlock: GlobalKeychain.LockPins requires non-empty lockPath")
@@ -83,7 +84,11 @@ func (k GlobalKeychain) LockPins(ctx context.Context, lockPath string) (UnlockFu
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(abs))
+	canonical, err := zfs.EvalExisting(abs)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(canonical))
 	return zfs.Lock(ctx, filepath.Join(k.revealHome(), "locks"), "pins-"+hex.EncodeToString(sum[:8]))
 }
 
@@ -145,4 +150,39 @@ func (k WorkspaceKeychain) revealWorkspace() string {
 		panic("zlock: zero-value WorkspaceKeychain used — construct with GlobalKeychain.ForWorkspace")
 	}
 	return k.workspaceDir
+}
+
+func hashedLockName(kind string, parts ...string) string {
+	h := sha256.New()
+	for i, p := range parts {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		h.Write([]byte(p))
+	}
+	suffix := hex.EncodeToString(h.Sum(nil)[:8])
+
+	const maxPrefixLen = 48
+	prefix := sanitizeLockPrefix(strings.Join(parts, "-"), maxPrefixLen)
+	if prefix == "" {
+		return kind + "-" + suffix
+	}
+	return kind + "-" + prefix + "-" + suffix
+}
+
+func sanitizeLockPrefix(s string, maxLen int) string {
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(s) && b.Len() < maxLen; i++ {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+		if isSafe {
+			b.WriteByte(c)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), ".-")
 }

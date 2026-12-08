@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 func workspaceMetas() []*alphasfile.ServiceMeta {
@@ -24,7 +25,11 @@ func TestWorkspaceTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []checkoutTarget{{svc: "auth/api"}, {svc: "web", rev: "feat"}}
+	feat, err := zgit.ParseRef("feat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []checkoutTarget{{svc: "auth/api"}, {svc: "web", rev: feat}}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("targets = %+v, want %+v; a module checks out its members with a source, once", got, want)
 	}
@@ -48,7 +53,11 @@ func TestWorkspaceTargets_errors(t *testing.T) {
 
 func TestWorkspaceTargets_singleServiceKeepsItsRevision(t *testing.T) {
 	targets, err := workspaceTargets(workspaceMetas(), []string{"db@x"})
-	if err != nil || len(targets) != 1 || targets[0] != (checkoutTarget{svc: "auth/db", rev: "x"}) {
+	xRef, parseErr := zgit.ParseRef("x")
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	if err != nil || len(targets) != 1 || targets[0] != (checkoutTarget{svc: "auth/db", rev: xRef}) {
 		t.Fatalf("a single service keeps @rev; its source is checked when it is checked out: %+v, %v", targets, err)
 	}
 }

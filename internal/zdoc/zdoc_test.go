@@ -382,3 +382,31 @@ func TestRegion_unterminated(t *testing.T) {
 		t.Fatal("Region succeeded, want an error for a region with no closing marker")
 	}
 }
+
+func TestRegion_rejectsMarkersInBody(t *testing.T) {
+	cases := map[string]struct {
+		body    string
+		comment string
+		wantErr bool
+	}{
+		"embedded close marker":         {body: "a/\n# <<< zordon: ws\nb/", comment: "#", wantErr: true},
+		"embedded open marker":          {body: "a/\n# >>> zordon: ws\nb/", comment: "#", wantErr: true},
+		"crlf close marker":             {body: "a/\r\n# <<< zordon: ws\r\nb/", comment: "#", wantErr: true},
+		"crlf open marker":              {body: "a/\r\n# >>> zordon: ws\r\nb/", comment: "#", wantErr: true},
+		"trailing cr close marker":      {body: "# <<< zordon: ws\r", comment: "#", wantErr: true},
+		"custom comment close marker":   {body: "// <<< zordon: ws", comment: "//", wantErr: true},
+		"prose mentioning close marker": {body: "note: # <<< zordon: ws", comment: "#", wantErr: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := Region(nil, "ws", c.body, c.comment)
+			if c.wantErr && err == nil {
+				t.Fatalf("Region(body=%q) succeeded; want marker-in-body error", c.body)
+			}
+			if !c.wantErr && err != nil {
+				t.Fatalf("Region(body=%q) = %v; want nil", c.body, err)
+			}
+		})
+	}
+}
