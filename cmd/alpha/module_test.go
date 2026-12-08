@@ -134,7 +134,7 @@ func TestDefaultBuild_moduleService(t *testing.T) {
 		},
 		"go use-only install": {
 			svc:      moduleBuildSvc(alphasfile.ToolchainGo, &alphasfile.Package{Install: "example.com/cmd/db@v1"}),
-			contains: []string{`GOBIN='/p/workspaces/main/bin/payments' go install 'example.com/cmd/db@v1'`},
+			contains: []string{`GOBIN='/p/workspaces/main/bin/payments' go install -- 'example.com/cmd/db@v1'`},
 		},
 		"rust workspace build": {
 			svc: moduleBuildSvc(alphasfile.ToolchainRust, &alphasfile.Package{Src: "/src"}),
@@ -148,6 +148,7 @@ func TestDefaultBuild_moduleService(t *testing.T) {
 			svc: moduleBuildSvc(alphasfile.ToolchainRust, &alphasfile.Package{Install: "db", Version: "1.0.0"}),
 			contains: []string{
 				`--root '/p/workspaces/main/cargo/payments'`,
+				`--locked -- 'db'`,
 				`&& cp -f -- '/p/workspaces/main/cargo/payments/bin'/* '/p/workspaces/main/bin/payments'/`,
 			},
 		},
@@ -234,7 +235,7 @@ func TestDefaultBuild_shellQuotesHostileInputs(t *testing.T) {
 				Package:   &alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Install: "example.com/" + hostile + "@v1"},
 			},
 			binDir: binDir,
-			want:   "GOBIN=" + shellQuote(binDir) + " go install " + shellQuote("example.com/"+hostile+"@v1"),
+			want:   "GOBIN=" + shellQuote(binDir) + " go install -- " + shellQuote("example.com/"+hostile+"@v1"),
 		},
 		"rust workspace build with module and flags": {
 			svc: &alphasfile.Service{
@@ -275,8 +276,7 @@ func TestDefaultBuild_shellQuotesHostileInputs(t *testing.T) {
 			},
 			binDir: modBinDir,
 			want: "CARGO_TARGET_DIR=" + shellQuote(filepath.Join(hostileProj, ".zordon", "cache", "rust", "target")) +
-				" cargo install " + shellQuote(hostile) +
-				" --root " + shellQuote(filepath.Join(hostileProj, "workspaces", "main", "cargo", "pay")) +
+				" cargo install --root " + shellQuote(filepath.Join(hostileProj, "workspaces", "main", "cargo", "pay")) +
 				" --features " + shellQuote(hostile) +
 				" --version " + shellQuote("1.0+"+hostile) +
 				" --git " + shellQuote("https://example.com/"+hostile) +
@@ -284,7 +284,8 @@ func TestDefaultBuild_shellQuotesHostileInputs(t *testing.T) {
 				" --index " + shellQuote("idx-"+hostile) +
 				" --registry " + shellQuote("reg-"+hostile) +
 				" --bin " + shellQuote("bin-"+hostile) +
-				" --locked && cp -f -- " + shellQuote(filepath.Join(hostileProj, "workspaces", "main", "cargo", "pay", "bin")) +
+				" --locked -- " + shellQuote(hostile) +
+				" && cp -f -- " + shellQuote(filepath.Join(hostileProj, "workspaces", "main", "cargo", "pay", "bin")) +
 				"/* " + shellQuote(modBinDir) + "/",
 		},
 		"rust use-only tag": {
@@ -300,8 +301,8 @@ func TestDefaultBuild_shellQuotesHostileInputs(t *testing.T) {
 			},
 			binDir: binDir,
 			want: "CARGO_TARGET_DIR=" + shellQuote(filepath.Join(hostileProj, ".zordon", "cache", "rust", "target")) +
-				" cargo install 'crate' --root " + shellQuote(filepath.Join(hostileProj, "workspaces", "main")) +
-				" --git 'https://example.com/repo' --tag " + shellQuote("v1-"+hostile) + " --locked",
+				" cargo install --root " + shellQuote(filepath.Join(hostileProj, "workspaces", "main")) +
+				" --git 'https://example.com/repo' --tag " + shellQuote("v1-"+hostile) + " --locked -- 'crate'",
 		},
 		"rust use-only rev": {
 			svc: &alphasfile.Service{
@@ -316,8 +317,8 @@ func TestDefaultBuild_shellQuotesHostileInputs(t *testing.T) {
 			},
 			binDir: binDir,
 			want: "CARGO_TARGET_DIR=" + shellQuote(filepath.Join(hostileProj, ".zordon", "cache", "rust", "target")) +
-				" cargo install 'crate' --root " + shellQuote(filepath.Join(hostileProj, "workspaces", "main")) +
-				" --git 'https://example.com/repo' --rev " + shellQuote("rev-"+hostile) + " --locked",
+				" cargo install --root " + shellQuote(filepath.Join(hostileProj, "workspaces", "main")) +
+				" --git 'https://example.com/repo' --rev " + shellQuote("rev-"+hostile) + " --locked -- 'crate'",
 		},
 		"node install cd": {
 			svc: &alphasfile.Service{
@@ -445,6 +446,45 @@ func TestDefaultBuild_shExecutionDoesNotExpandHostileSnippets(t *testing.T) {
 				if _, err := os.Stat(c.wantFile); err != nil {
 					t.Errorf("expected copied binary %s: %v", c.wantFile, err)
 				}
+			}
+		})
+	}
+}
+
+func TestDefaultBuild_terminatesOptionsBeforeInstall(t *testing.T) {
+	const binDir = "/p/workspaces/main/bin"
+	cases := map[string]struct {
+		svc  *alphasfile.Service
+		want string
+	}{
+		"go leading dash": {
+			svc: &alphasfile.Service{
+				Toolchain: alphasfile.ToolchainGo,
+				Runtime:   &alphasfile.RuntimeConfig{Name: "tool"},
+				Package: &alphasfile.Package{
+					Toolchain: alphasfile.ToolchainGo,
+					Install:   "-toolexec=/bin/sh",
+				},
+			},
+			want: "GOBIN='/p/workspaces/main/bin' go install -- '-toolexec=/bin/sh'",
+		},
+		"rust leading dash": {
+			svc: &alphasfile.Service{
+				Toolchain: alphasfile.ToolchainRust,
+				Runtime:   &alphasfile.RuntimeConfig{Name: "cli"},
+				Package: &alphasfile.Package{
+					Toolchain: alphasfile.ToolchainRust,
+					Install:   "--config=build.rustc-wrapper=/bin/sh",
+				},
+			},
+			want: "CARGO_TARGET_DIR='/p/.zordon/cache/rust/target' cargo install --root '/p/workspaces/main' --locked -- '--config=build.rustc-wrapper=/bin/sh'",
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := defaultBuild(c.svc, artifactName(c.svc), binDir, "/src"); got != c.want {
+				t.Errorf("defaultBuild =\n  %s\nwant:\n  %s", got, c.want)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package alphasfile
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -30,6 +31,12 @@ func AddRequire(afPath, repo, ref string) (string, error) {
 	}
 	if ref == "" {
 		return "", fmt.Errorf("%s: name a branch, tag or commit, such as %s@main", repo, repo)
+	}
+	if err := source.CheckRef(ref); err != nil {
+		return "", fmt.Errorf("%s: %w", repo, err)
+	}
+	if strings.Contains(ref, "@{") {
+		return "", fmt.Errorf("%s: ref cannot contain '@{', got %q", repo, ref)
 	}
 	abs, err := filepath.Abs(afPath)
 	if err != nil {

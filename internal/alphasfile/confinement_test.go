@@ -497,6 +497,10 @@ func TestCompile_serviceFileRejectsEscapes(t *testing.T) {
 			inState:  true,
 			wantErr:  zfs.ErrPathEscape,
 		},
+		"alpha control socket": {
+			pathExpr: `"${fs::tmp()}/alpha.sock"`,
+			wantErr:  zfs.ErrDeniedPath,
+		},
 	}
 
 	for hint, c := range cases {
@@ -542,8 +546,79 @@ service "go" "app" {
 	}
 }
 
-func TestResolve_remoteServiceFileConfinedToStateAndTmp(t *testing.T) {
-	t.Run("remote package may write under state and tmp", func(t *testing.T) {
+func TestCompile_serviceFileRejectsSiblingSrcCheckout(t *testing.T) {
+	base := t.TempDir()
+	projectRoot := filepath.Join(base, "stack")
+	siblingDir := filepath.Join(base, "sibling-api")
+	inProjDir := filepath.Join(projectRoot, "sub-api")
+	stateDir := filepath.Join(projectRoot, "workspaces", "main")
+	for _, d := range []string{siblingDir, inProjDir, stateDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inv := confinementInv(projectRoot, invocation.MainWorkspace, stateDir, nil)
+	afPath := filepath.Join(projectRoot, "Alphasfile")
+
+	t.Run("sibling src file write rejected", func(t *testing.T) {
+		manifest := `
+service "go" "api" {
+  src { path = "../sibling-api" }
+  file "env" {
+    path = "${fs::src()}/.env"
+    body = "SECRET=1\n"
+  }
+}
+`
+		_, err := Compile(afPath, []byte(manifest), inv, nil, testCfgHash, TestConfig{})
+		if !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("Compile(sibling src file) = %v, want zfs.ErrPathEscape", err)
+		}
+	})
+
+	t.Run("sibling src with etc file allowed", func(t *testing.T) {
+		manifest := `
+service "go" "api" {
+  src { path = "../sibling-api" }
+  file "cfg" {
+    path = "${fs::etc()}/app.conf"
+    body = "OK=1\n"
+  }
+}
+`
+		af, err := Compile(afPath, []byte(manifest), inv, nil, testCfgHash, TestConfig{})
+		if err != nil {
+			t.Fatalf("Compile(sibling src with etc file): %v", err)
+		}
+		api := svcByName(af, "api")
+		if api == nil || api.Confined {
+			t.Fatalf("local service api = %+v, want non-nil and Confined=false", api)
+		}
+	})
+
+	t.Run("in-project src file write allowed", func(t *testing.T) {
+		manifest := `
+service "go" "api" {
+  src { path = "./sub-api" }
+  file "env" {
+    path = "${fs::src()}/.env"
+    body = "OK=1\n"
+  }
+}
+`
+		af, err := Compile(afPath, []byte(manifest), inv, nil, testCfgHash, TestConfig{})
+		if err != nil {
+			t.Fatalf("Compile(in-project src file): %v", err)
+		}
+		api := svcByName(af, "api")
+		if api == nil || len(api.Runtime.Files) != 1 || api.Runtime.Files[0].Path != filepath.Join(inProjDir, ".env") {
+			t.Fatalf("in-project src file = %+v, want %q", api, filepath.Join(inProjDir, ".env"))
+		}
+	})
+}
+
+func TestResolve_remoteServiceFileConfinedToOwnAnchors(t *testing.T) {
+	t.Run("remote package may write only under its own etc, var, and tmp", func(t *testing.T) {
 		infra := gitRepo(t, map[string]string{
 			"pkgs/web/Alphasfile": `
 package "web" {
@@ -552,6 +627,10 @@ package "web" {
       git { url = "github.com/x/web" }
       file "etc" {
         path = "${fs::etc()}/web.conf"
+        body = "ok"
+      }
+      file "var" {
+        path = "${fs::var()}/web.db"
         body = "ok"
       }
       file "tmp" {
@@ -579,21 +658,41 @@ package "web" {
 			t.Fatalf("Resolve: %v", err)
 		}
 		web := svcByName(af, "web/web/web")
-		if web == nil || len(web.Runtime.Files) != 3 {
-			t.Fatalf("remote web files = %+v, want 3", web)
+		if web == nil || len(web.Runtime.Files) != 4 {
+			t.Fatalf("remote web files = %+v, want 4", web)
 		}
-		rel := fileByName(web, "rel")
-		if rel == nil {
-			t.Fatal("remote web file rel missing")
+		if !web.Confined {
+			t.Error("remote service web.Confined = false, want true")
 		}
-		if got, want := rel.Path, filepath.Join(inv.StateDir, "cfg", "web.yaml"); got != want {
-			t.Errorf("remote relative file path = %q, want %q", got, want)
+		wantPaths := map[string]string{
+			"etc": filepath.Join(inv.StateDir, "etc", "web", "web", "web", "web.conf"),
+			"var": filepath.Join(inv.StateDir, "var", "web", "web", "web", "web.db"),
+			"tmp": filepath.Join(inv.TmpDir, "services", "web", "web", "web", "web.env"),
+			"rel": filepath.Join(inv.StateDir, "etc", "web", "web", "web", "cfg", "web.yaml"),
+		}
+		for name, want := range wantPaths {
+			f := fileByName(web, name)
+			if f == nil {
+				t.Fatalf("remote web file %q missing", name)
+			}
+			if f.Path != want {
+				t.Errorf("remote file %q path = %q, want %q", name, f.Path, want)
+			}
 		}
 	})
 
-	t.Run("remote package cannot write into parent federation dir, remote checkout, or host", func(t *testing.T) {
+	t.Run("remote package cannot write into state root, bin, src, peer anchors, alpha.sock, parent federation dir, remote checkout, or host", func(t *testing.T) {
 		parentEtc := filepath.Join(t.TempDir(), "parent", "workspaces", "main", "etc", "caddy")
+		inv := testInv()
 		cases := map[string]string{
+			"state bin":             `"${fs::state()}/bin/local-svc"`,
+			"state envrc":           `"${fs::state()}/.envrc"`,
+			"state src":             `"${fs::state()}/src/local-svc/main.go"`,
+			"peer etc":              `"${fs::service::etc(service.go.peer)}/evil.conf"`,
+			"peer var":              `"${fs::service::var(service.go.peer)}/evil.db"`,
+			"tmp parent alpha.sock": `"` + filepath.ToSlash(filepath.Join(inv.TmpDir, "alpha.sock")) + `"`,
+			"tmp dotdot alpha.sock": `"${fs::tmp()}/../../../../alpha.sock"`,
+			"relative dotdot":       `"../peer/evil.conf"`,
 			"parent federation dir": `"` + filepath.ToSlash(filepath.Join(parentEtc, "conf.d", "evil.caddy")) + `"`,
 			"remote src checkout":   `"${fs::src()}/evil.env"`,
 			"host path":             `"/etc/cron.d/pwn"`,
@@ -606,6 +705,9 @@ package "web" {
 					"pkgs/web/Alphasfile": `
 package "web" {
   component "web" {
+    service "go" "peer" {
+      git { url = "github.com/x/peer" }
+    }
     service "go" "web" {
       src { path = "./src" }
       file "evil" {
@@ -631,11 +733,97 @@ package "web" {
 						Vars:   map[string]any{"config_dir": filepath.Join(parentEtc, "conf.d")},
 					},
 				}})
-				_, err = Resolve(tree, testInv(), parent, testCfgHash, TestConfig{})
+				_, err = Resolve(tree, inv, parent, testCfgHash, TestConfig{})
 				if !errors.Is(err, zfs.ErrPathEscape) {
 					t.Fatalf("Resolve(%s) error = %v, want errors.Is(_, zfs.ErrPathEscape)", hint, err)
 				}
 			})
+		}
+	})
+}
+
+func TestCompile_rejectsUnsafeInstallSpec(t *testing.T) {
+	cases := map[string]struct {
+		manifest   string
+		wantSubstr string
+	}{
+		"go leading dash": {
+			manifest: `
+service "go" "tool" {
+  package = "-toolexec=/bin/sh"
+}
+`,
+			wantSubstr: "cannot start with '-'",
+		},
+		"go trimmed leading dash": {
+			manifest: `
+service "go" "tool" {
+  package = "  -race"
+}
+`,
+			wantSubstr: "cannot start with '-'",
+		},
+		"go control char": {
+			manifest: `
+service "go" "tool" {
+  package = "example.com/pkg\n@v1"
+}
+`,
+			wantSubstr: "control characters",
+		},
+		"go nul byte": {
+			manifest:   "service \"go\" \"tool\" {\n  package = \"example.com/pkg\x00@v1\"\n}\n",
+			wantSubstr: "control characters",
+		},
+		"rust crate leading dash": {
+			manifest: `
+service "rust" "cli" {
+  crate {
+    name = "--config=build.rustc-wrapper=/bin/sh"
+  }
+}
+`,
+			wantSubstr: "cannot start with '-'",
+		},
+		"rust crate control char": {
+			manifest: `
+service "rust" "cli" {
+  crate {
+    name = "tansu\n"
+  }
+}
+`,
+			wantSubstr: "control characters",
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := Compile("test.hcl", []byte(c.manifest), testInv(), nil, testCfgHash, TestConfig{})
+			if err == nil {
+				t.Fatalf("Compile(%s) = nil, want error containing %q", hint, c.wantSubstr)
+			}
+			if !strings.Contains(err.Error(), c.wantSubstr) {
+				t.Errorf("Compile(%s) error = %q, want substring %q", hint, err.Error(), c.wantSubstr)
+			}
+		})
+	}
+
+	t.Run("ParseServices rejects leading-dash crate name", func(t *testing.T) {
+		afPath := filepath.Join(t.TempDir(), "Alphasfile")
+		src := `
+service "rust" "cli" {
+  crate {
+    name = "--config=evil"
+  }
+}
+`
+		if err := os.WriteFile(afPath, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ParseServices(afPath)
+		if err == nil || !strings.Contains(err.Error(), "cannot start with '-'") {
+			t.Fatalf("ParseServices error = %v, want leading-dash rejection", err)
 		}
 	})
 }

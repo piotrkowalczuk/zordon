@@ -223,11 +223,11 @@ func TestAlphaState_shutdownAll_ownerAwareFileCleanup(t *testing.T) {
 	var logBuf bytes.Buffer
 	log := zlog.New(&logBuf, true)
 
-	err := materializeFiles([]*alphasfile.File{
-		{Name: "owned", Path: ownedPath, Body: "OWNED=1\n"},
-		{Name: "replaced", Path: replacedPath, Body: "OLD=1\n"},
-		{Name: "modified", Path: modifiedPath, Body: "ORIG=1\n"},
-	}, state, log)
+	err := materializeFiles(localFileServices(
+		&alphasfile.File{Name: "owned", Path: ownedPath, Body: "OWNED=1\n"},
+		&alphasfile.File{Name: "replaced", Path: replacedPath, Body: "OLD=1\n"},
+		&alphasfile.File{Name: "modified", Path: modifiedPath, Body: "ORIG=1\n"},
+	), state, log)
 	if err != nil {
 		t.Fatalf("materializeFiles: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 		sc := newServiceCtx(fmt.Sprintf("svc-%d", i), "go")
 		st.addService(sc)
 		body := fmt.Sprintf("GEN=%d\n", i)
-		if err := materializeFiles([]*alphasfile.File{{Name: "dotenv", Path: envPath, Body: body}}, st, log); err != nil {
+		if err := materializeFiles(localFileServices(&alphasfile.File{Name: "dotenv", Path: envPath, Body: body}), st, log); err != nil {
 			t.Fatalf("materializeFiles gen %d: %v", i, err)
 		}
 		states[i] = st
@@ -296,7 +296,7 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 	// Create the final surviving alpha while all prior generations are mid-teardown.
 	finalState := &alphaState{stateDir: dir, shutdownCh: make(chan struct{})}
 	wantFinal := fmt.Sprintf("GEN=%d\n", generations-1)
-	if err := materializeFiles([]*alphasfile.File{{Name: "dotenv", Path: envPath, Body: wantFinal}}, finalState, log); err != nil {
+	if err := materializeFiles(localFileServices(&alphasfile.File{Name: "dotenv", Path: envPath, Body: wantFinal}), finalState, log); err != nil {
 		t.Fatalf("materializeFiles final: %v", err)
 	}
 
@@ -335,7 +335,7 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 
 			st := &alphaState{stateDir: dir, shutdownCh: make(chan struct{})}
 			body := fmt.Sprintf("LOCKED_GEN=%d\n", id)
-			if err := materializeFiles([]*alphasfile.File{{Name: "dotenv", Path: envPath, Body: body}}, st, log); err != nil {
+			if err := materializeFiles(localFileServices(&alphasfile.File{Name: "dotenv", Path: envPath, Body: body}), st, log); err != nil {
 				t.Errorf("materializeFiles(%d): %v", id, err)
 				return
 			}
@@ -354,4 +354,14 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 	if zfs.Exists(envPath) {
 		t.Fatalf(".env still exists after all locked alpha lifecycles destroyed")
 	}
+}
+
+func localFileServices(files ...*alphasfile.File) []*alphasfile.Service {
+	return []*alphasfile.Service{{
+		Toolchain: alphasfile.ToolchainGo,
+		Runtime: &alphasfile.RuntimeConfig{
+			Name:  "app",
+			Files: files,
+		},
+	}}
 }

@@ -599,6 +599,21 @@ func (r *resolver) confinedAnchorDir(sub, display string) (string, error) {
 	return p.String(), nil
 }
 
+func (r *resolver) confinedTmpDir(display string) (string, error) {
+	if r.inv == nil || !isSafeServiceFileRoot(r.inv.TmpDir) {
+		return "", nil
+	}
+	servicesDir, err := zfs.NewPathBuilder(r.inv.TmpDir, zfs.ConfinedRelative()).Build("services")
+	if err != nil {
+		return "", err
+	}
+	p, err := zfs.NewPathBuilder(servicesDir.String(), zfs.ConfinedRelative()).Build(filepath.FromSlash(display))
+	if err != nil {
+		return "", err
+	}
+	return p.String(), nil
+}
+
 // toolchainKeyFor picks the pin a service runs under: its module's own,
 // else the entrypoint's, else none.
 func (r *resolver) toolchainKeyFor(module, lang string) string {
@@ -641,6 +656,7 @@ type srcDirs struct {
 	bin      string // <StateDir>/bin[/mod]  → fs::bin()
 	etc      string // <StateDir>/etc/<svc>  → fs::etc()
 	vardir   string // <StateDir>/var/<svc>  → fs::var()
+	tmp      string // <TmpDir>/services/<svc> for confined services → fs::tmp()
 	module   string // scope of bare `service.*` / `toolchain.*` traversals and of module visibility
 	confined bool   // true inside a remote-fetched package checkout (disables os::env)
 }
@@ -807,13 +823,20 @@ func (r *resolver) prepareServices(services []*serviceBlock) (map[string]*svcSta
 		if err != nil {
 			return nil, fmt.Errorf("service %q: var path: %w", display, err)
 		}
+		var tmpDir string
+		if remote {
+			tmpDir, err = r.confinedTmpDir(display)
+			if err != nil {
+				return nil, fmt.Errorf("service %q: tmp path: %w", display, err)
+			}
+		}
 		st := &svcState{
 			sb:          sb,
 			id:          sid,
 			dir:         dir,
 			self:        self,
 			fileVals:    map[string]cty.Value{},
-			dirs:        srcDirs{root: checkout, exe: dir, bin: binDir, etc: etcDir, vardir: varDir, module: sb.module, confined: remote},
+			dirs:        srcDirs{root: checkout, exe: dir, bin: binDir, etc: etcDir, vardir: varDir, tmp: tmpDir, module: sb.module, confined: remote},
 			srcPath:     srcPath,
 			resolvedSrc: resolvedSrc,
 			srcMissing:  srcMissing,
@@ -1330,6 +1353,7 @@ func (r *resolver) finishService(st *svcState) error {
 			Module:    sb.module,
 			Runtime:   rt,
 			Pkg:       &PkgSpec{Name: pname, Version: pversion},
+			Confined:  st.dirs.confined,
 		}
 		r.resolvedServices = append(r.resolvedServices, svc)
 		return nil
@@ -1351,7 +1375,11 @@ func (r *resolver) finishService(st *svcState) error {
 			if pkgC.isObj {
 				return fmt.Errorf("service %q: go `package` must be a string (got an object)", sb.Name)
 			}
-			install = pkgC.raw
+			inst, err := validateInstallSpec(pkgC.raw, "package")
+			if err != nil {
+				return fmt.Errorf("service %q: %w", sb.Name, err)
+			}
+			install = inst
 		}
 	case ToolchainRust:
 		if pkgC != nil {
@@ -1359,7 +1387,11 @@ func (r *resolver) finishService(st *svcState) error {
 		}
 		features = sb.Features
 		if sb.Crate != nil {
-			install = strings.TrimSpace(sb.Crate.Name)
+			inst, err := validateInstallSpec(sb.Crate.Name, "crate.name")
+			if err != nil {
+				return fmt.Errorf("service %q: %w", sb.Name, err)
+			}
+			install = inst
 			if install == "" {
 				return fmt.Errorf("service %q: crate { name } is required", sb.Name)
 			}
@@ -1496,6 +1528,7 @@ func (r *resolver) finishService(st *svcState) error {
 		},
 		Debugger: dbg,
 		Agent:    agent,
+		Confined: st.dirs.confined,
 	}
 	r.resolvedServices = append(r.resolvedServices, svc)
 	return nil
@@ -1677,7 +1710,11 @@ func (r *resolver) evalPackage(expr hcl.Expression, self map[string]cty.Value, d
 	t := val.Type()
 	switch {
 	case t == cty.String:
-		return &pkgCoord{raw: strings.TrimSpace(val.AsString())}, nil
+		raw := val.AsString()
+		if hasControlChar(raw) {
+			return nil, fmt.Errorf("%s cannot contain NUL or control characters", field)
+		}
+		return &pkgCoord{raw: strings.TrimSpace(raw)}, nil
 	case t.IsObjectType() || t.IsMapType():
 		c := &pkgCoord{isObj: true}
 		m := val.AsValueMap()
@@ -1696,7 +1733,11 @@ func (r *resolver) evalPackage(expr hcl.Expression, self map[string]cty.Value, d
 			if v.Type() != cty.String {
 				return "", fmt.Errorf("%s.%s must be a string, got %s", field, k, v.Type().FriendlyName())
 			}
-			return strings.TrimSpace(v.AsString()), nil
+			raw := v.AsString()
+			if hasControlChar(raw) {
+				return "", fmt.Errorf("%s.%s cannot contain NUL or control characters", field, k)
+			}
+			return strings.TrimSpace(raw), nil
 		}
 		var err error
 		if c.name, err = get("name"); err != nil {
@@ -2277,7 +2318,15 @@ func (r *resolver) functions(dirs srcDirs) map[string]function.Function {
 	}
 	fns := map[string]function.Function{
 		// fs:: namespace — per-invocation filesystem coordinates and identity.
-		"fs::tmp":   str(func() string { return r.inv.TmpDir }),   // generated files
+		"fs::tmp": str(func() string {
+			if dirs.confined {
+				return dirs.tmp
+			}
+			if r.inv == nil {
+				return ""
+			}
+			return r.inv.TmpDir
+		}), // generated files
 		"fs::src":   str(func() string { return dirs.root }),      // src.path: checkout root (service scope only)
 		"fs::exe":   str(func() string { return dirs.exe }),       // src.path + src.exe: exe-anchored work dir (= self.dir)
 		"fs::bin":   r.binFunc(dirs.module),                       // build outputs (outside src); <bin>/<module> inside a module
@@ -2637,13 +2686,22 @@ func (r *resolver) confineServiceFilePath(st *svcState, fileName, rawPath string
 		return "", fmt.Errorf("file.%s.path %q must stay inside invocation directories: %w", fileName, rawPath, zfs.ErrPathEscape)
 	}
 
+	sockPath := ""
+	if r.inv != nil && strings.TrimSpace(r.inv.TmpDir) != "" {
+		sockPath = r.inv.SocketPath()
+	}
+
 	var resolved zfs.Path
 	if !filepath.IsAbs(trimmed) {
-		base := r.relativeServiceFileBase()
+		base := r.relativeServiceFileBase(st)
 		if base == "" {
 			return "", fmt.Errorf("file.%s.path %q cannot be resolved without invocation state directory: %w", fileName, rawPath, zfs.ErrPathEscape)
 		}
-		p, err := zfs.NewPathBuilder(base, zfs.ConfinedRelative()).Build(trimmed)
+		strategies := []zfs.PathStrategy{zfs.ConfinedRelative()}
+		if sockPath != "" {
+			strategies = append(strategies, zfs.DenyFile(sockPath, "alpha control socket"))
+		}
+		p, err := zfs.NewPathBuilder(base, strategies...).Build(trimmed)
 		if err != nil {
 			return "", fmt.Errorf("file.%s.path: %w", fileName, err)
 		}
@@ -2653,7 +2711,7 @@ func (r *resolver) confineServiceFilePath(st *svcState, fileName, rawPath string
 		if len(roots) == 0 {
 			return "", fmt.Errorf("file.%s.path %q has no allowed root directory: %w", fileName, rawPath, zfs.ErrPathEscape)
 		}
-		p, err := checkWithinAnyRoot(trimmed, roots)
+		p, err := checkWithinAnyRoot(trimmed, roots, sockPath)
 		if err != nil {
 			return "", fmt.Errorf("file.%s.path: %w", fileName, err)
 		}
@@ -2665,7 +2723,13 @@ func (r *resolver) confineServiceFilePath(st *svcState, fileName, rawPath string
 	return resolved.String(), nil
 }
 
-func (r *resolver) relativeServiceFileBase() string {
+func (r *resolver) relativeServiceFileBase(st *svcState) string {
+	if st != nil && st.dirs.confined {
+		if isSafeServiceFileRoot(st.dirs.etc) {
+			return filepath.Clean(st.dirs.etc)
+		}
+		return ""
+	}
 	if r.inv == nil {
 		return ""
 	}
@@ -2678,6 +2742,9 @@ func (r *resolver) relativeServiceFileBase() string {
 	return ""
 }
 
+// allowedServiceFileRoots confines remote services to their own per-service
+// etc, var, and tmp subtrees, and confines local src{} checkouts to
+// projectRoot so plan and alpha enforce the same write boundary.
 func (r *resolver) allowedServiceFileRoots(st *svcState) []string {
 	var roots []string
 	add := func(dir string) {
@@ -2689,17 +2756,47 @@ func (r *resolver) allowedServiceFileRoots(st *svcState) []string {
 			roots = append(roots, clean)
 		}
 	}
+	if st != nil && st.dirs.confined {
+		add(st.dirs.etc)
+		add(st.dirs.vardir)
+		add(st.dirs.tmp)
+		return roots
+	}
 	if r.inv != nil {
 		add(r.inv.StateDir)
 		add(r.inv.TmpDir)
 	}
-	if !st.dirs.confined {
-		add(st.dirs.root)
-		for _, dir := range r.parentAnchorDirs {
-			add(dir)
+	if st != nil {
+		if root := r.localCheckoutFileRoot(st.dirs.root); root != "" {
+			add(root)
 		}
 	}
+	for _, dir := range r.parentAnchorDirs {
+		add(dir)
+	}
 	return roots
+}
+
+func (r *resolver) localCheckoutFileRoot(checkout string) string {
+	if !isSafeServiceFileRoot(checkout) {
+		return ""
+	}
+	if r.inv == nil || strings.TrimSpace(r.inv.StateDir) == "" {
+		return filepath.Clean(strings.TrimSpace(checkout))
+	}
+	cleanState := filepath.Clean(strings.TrimSpace(r.inv.StateDir))
+	if filepath.Base(filepath.Dir(cleanState)) != invocation.WorkspacesDirName {
+		return ""
+	}
+	projectRoot := r.inv.ProjectRoot()
+	if !isSafeServiceFileRoot(projectRoot) {
+		return ""
+	}
+	checked, err := zfs.NewPathBuilder(projectRoot, zfs.Confine()).Check(checkout)
+	if err != nil {
+		return ""
+	}
+	return checked.String()
 }
 
 func isSafeServiceFileRoot(dir string) bool {
@@ -2722,11 +2819,15 @@ func isSafeServiceFileRoot(dir string) bool {
 	return true
 }
 
-func checkWithinAnyRoot(target string, roots []string) (zfs.Path, error) {
+func checkWithinAnyRoot(target string, roots []string, denyFile string) (zfs.Path, error) {
+	strategies := []zfs.PathStrategy{zfs.Confine(), zfs.StrictDescendant()}
+	if strings.TrimSpace(denyFile) != "" {
+		strategies = append(strategies, zfs.DenyFile(denyFile, "alpha control socket"))
+	}
 	var lexicalErr error
 	cleanedTarget := filepath.Clean(target)
 	for _, root := range roots {
-		p, err := zfs.NewPathBuilder(root, zfs.Confine(), zfs.StrictDescendant()).Check(target)
+		p, err := zfs.NewPathBuilder(root, strategies...).Check(target)
 		if err == nil {
 			return p, nil
 		}
@@ -2738,6 +2839,21 @@ func checkWithinAnyRoot(target string, roots []string) (zfs.Path, error) {
 		return zfs.Path{}, lexicalErr
 	}
 	return zfs.Path{}, fmt.Errorf("%q is outside allowed directories: %w", target, zfs.ErrPathEscape)
+}
+
+func validateInstallSpec(raw, field string) (string, error) {
+	if hasControlChar(raw) {
+		return "", fmt.Errorf("%s cannot contain NUL or control characters", field)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("%s cannot start with '-': %q", field, trimmed)
+	}
+	return trimmed, nil
+}
+
+func hasControlChar(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0
 }
 
 func rejectTrailingSymlink(path string) error {

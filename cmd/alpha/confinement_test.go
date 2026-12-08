@@ -674,29 +674,35 @@ func TestMaterializeFiles_allowsConfinedRoots(t *testing.T) {
 	tmpFile := filepath.Join(sockDir, "app.env")
 	srcFile := filepath.Join(svcSrc, ".env")
 
+	svc := &alphasfile.Service{
+		Toolchain: alphasfile.ToolchainGo,
+		Package:   &alphasfile.Package{Src: svcSrc, InPlace: true},
+		Runtime: &alphasfile.RuntimeConfig{
+			Name:     "svc1",
+			Checkout: svcSrc,
+			Dir:      svcSrc,
+			Files: []*alphasfile.File{
+				{Name: "etc", Path: etcFile, Body: "ETC=1\n"},
+				{Name: "tmp", Path: tmpFile, Body: "TMP=1\n"},
+				{Name: "rel", Path: "cfg/app.yaml", Body: "REL=1\n"},
+				{Name: "src", Path: srcFile, Body: "SRC=1\n"},
+				{Name: "fed", Path: parentVhost, Body: "FED=1\n"},
+			},
+		},
+	}
 	state := &alphaState{
 		zordonHome: zordonHome,
 		stateDir:   stateDir,
 		sockPath:   sockPath,
 		shutdownCh: make(chan struct{}),
 		config: &alphasfile.Alphasfile{
-			Services: []*alphasfile.Service{{
-				Toolchain: alphasfile.ToolchainGo,
-				Package:   &alphasfile.Package{Src: svcSrc, InPlace: true},
-				Runtime:   &alphasfile.RuntimeConfig{Name: "svc1", Checkout: svcSrc, Dir: svcSrc},
-			}},
+			Services: []*alphasfile.Service{svc},
 		},
 	}
 	var logBuf bytes.Buffer
 	log := zlog.New(&logBuf, true)
 
-	err := materializeFiles([]*alphasfile.File{
-		{Name: "etc", Path: etcFile, Body: "ETC=1\n"},
-		{Name: "tmp", Path: tmpFile, Body: "TMP=1\n"},
-		{Name: "rel", Path: "cfg/app.yaml", Body: "REL=1\n"},
-		{Name: "src", Path: srcFile, Body: "SRC=1\n"},
-		{Name: "fed", Path: parentVhost, Body: "FED=1\n"},
-	}, state, log)
+	err := materializeFiles([]*alphasfile.Service{svc}, state, log)
 	if err != nil {
 		t.Fatalf("materializeFiles: %v", err)
 	}
@@ -826,7 +832,17 @@ func TestMaterializeFiles_rejectsEscapesAndSymlinks(t *testing.T) {
 
 				var logBuf bytes.Buffer
 				log := zlog.New(&logBuf, true)
-				err := materializeFiles([]*alphasfile.File{{Name: "bad", Path: target, Body: "pwned"}}, state, log)
+				svc := &alphasfile.Service{
+					Toolchain: alphasfile.ToolchainGo,
+					Package:   &alphasfile.Package{Src: outside, InPlace: true},
+					Runtime: &alphasfile.RuntimeConfig{
+						Name:     "forged",
+						Checkout: outside,
+						Dir:      outside,
+						Files:    []*alphasfile.File{{Name: "bad", Path: target, Body: "pwned"}},
+					},
+				}
+				err := materializeFiles([]*alphasfile.Service{svc}, state, log)
 				if !errors.Is(err, c.wantErr) {
 					t.Fatalf("materializeFiles(%q) error = %v, want errors.Is(_, %v)", target, err, c.wantErr)
 				}
@@ -854,7 +870,7 @@ func TestMaterializeFiles_rejectsEscapesAndSymlinks(t *testing.T) {
 		}
 		state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
 		var logBuf bytes.Buffer
-		err := materializeFiles([]*alphasfile.File{{Name: "dir", Path: dirTarget, Body: "x"}}, state, zlog.New(&logBuf, true))
+		err := materializeFiles(localFileServices(&alphasfile.File{Name: "dir", Path: dirTarget, Body: "x"}), state, zlog.New(&logBuf, true))
 		if err == nil {
 			t.Fatal("materializeFiles(existing dir) = nil; want error")
 		}
@@ -868,10 +884,10 @@ func TestMaterializeFiles_rejectsEscapesAndSymlinks(t *testing.T) {
 		state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
 		var logBuf bytes.Buffer
 
-		err := materializeFiles([]*alphasfile.File{
-			{Name: "good", Path: goodPath, Body: "GOOD=1\n"},
-			{Name: "bad", Path: badPath, Body: "BAD=1\n"},
-		}, state, zlog.New(&logBuf, true))
+		err := materializeFiles(localFileServices(
+			&alphasfile.File{Name: "good", Path: goodPath, Body: "GOOD=1\n"},
+			&alphasfile.File{Name: "bad", Path: badPath, Body: "BAD=1\n"},
+		), state, zlog.New(&logBuf, true))
 		if !errors.Is(err, zfs.ErrPathEscape) {
 			t.Fatalf("materializeFiles error = %v, want zfs.ErrPathEscape", err)
 		}
@@ -898,10 +914,10 @@ func TestRemoveWrittenFiles_skipsSymlinkAndNonRegular(t *testing.T) {
 	var logBuf bytes.Buffer
 	log := zlog.New(&logBuf, true)
 
-	if err := materializeFiles([]*alphasfile.File{
-		{Name: "sym", Path: symPath, Body: "ORIG=1\n"},
-		{Name: "dir", Path: dirPath, Body: "ORIG=1\n"},
-	}, state, log); err != nil {
+	if err := materializeFiles(localFileServices(
+		&alphasfile.File{Name: "sym", Path: symPath, Body: "ORIG=1\n"},
+		&alphasfile.File{Name: "dir", Path: dirPath, Body: "ORIG=1\n"},
+	), state, log); err != nil {
 		t.Fatalf("materializeFiles: %v", err)
 	}
 
@@ -929,6 +945,539 @@ func TestRemoveWrittenFiles_skipsSymlinkAndNonRegular(t *testing.T) {
 	}
 	if fi, err := os.Lstat(dirPath); err != nil || !fi.IsDir() {
 		t.Errorf("directory at %s was removed or altered: (%v, %v)", dirPath, fi, err)
+	}
+}
+
+func TestMaterializeFiles_federationSymlinkedHomeAndProjectRoot(t *testing.T) {
+	t.Run("symlinked home and projectRoot allow real physical parents", func(t *testing.T) {
+		cases := map[string]struct {
+			symlinkHome bool
+			symlinkProj bool
+		}{
+			"symlinked ZORDON_HOME": {symlinkHome: true},
+			"symlinked projectRoot": {symlinkProj: true},
+			"both symlinked":        {symlinkHome: true, symlinkProj: true},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				base := t.TempDir()
+				sandbox := filepath.Join(base, "sandbox")
+				realHome := filepath.Join(sandbox, ".zordon")
+				orgB := filepath.Join(sandbox, "orgB")
+				appDir := filepath.Join(orgB, "app")
+				links := filepath.Join(base, "links")
+				for _, d := range []string{realHome, appDir, links} {
+					if err := os.MkdirAll(d, 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(realHome, "Alphasfile"), []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(orgB, "Alphasfile"), []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(links, "Alphasfile"), []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				homeLink := filepath.Join(links, "home")
+				if err := os.Symlink(realHome, homeLink); err != nil {
+					t.Fatal(err)
+				}
+				appLink := filepath.Join(links, "app")
+				if err := os.Symlink(appDir, appLink); err != nil {
+					t.Fatal(err)
+				}
+
+				zordonHome := realHome
+				if c.symlinkHome {
+					zordonHome = homeLink
+				}
+				projRoot := appDir
+				if c.symlinkProj {
+					projRoot = appLink
+				}
+				stateDir := filepath.Join(projRoot, "workspaces", "main")
+				if err := os.MkdirAll(stateDir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+
+				realOrgB, err := zfs.EvalExisting(orgB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				realOrgBTarget := filepath.Join(realOrgB, "workspaces", "main", "etc", "caddy", "app.caddy")
+				globalTarget := filepath.Join(zordonHome, "workspaces", "main", "etc", "global", "g.conf")
+
+				state := &alphaState{
+					zordonHome: zordonHome,
+					stateDir:   stateDir,
+					shutdownCh: make(chan struct{}),
+				}
+				var logBuf bytes.Buffer
+				if err := materializeFiles(localFileServices(
+					&alphasfile.File{Name: "orgB", Path: realOrgBTarget, Body: "ORGB=1\n"},
+					&alphasfile.File{Name: "global", Path: globalTarget, Body: "GLOBAL=1\n"},
+				), state, zlog.New(&logBuf, true)); err != nil {
+					t.Fatalf("materializeFiles: %v", err)
+				}
+				for p, want := range map[string]string{realOrgBTarget: "ORGB=1\n", globalTarget: "GLOBAL=1\n"} {
+					got, err := os.ReadFile(p)
+					if err != nil || string(got) != want {
+						t.Errorf("read %s = (%q, %v), want %q", p, string(got), err, want)
+					}
+				}
+
+				linksTarget := filepath.Join(links, "workspaces", "main", "etc", "caddy", "pwn.caddy")
+				if err := materializeFiles(localFileServices(
+					&alphasfile.File{Name: "links", Path: linksTarget, Body: "NO\n"},
+				), state, zlog.New(&logBuf, true)); !errors.Is(err, zfs.ErrPathEscape) {
+					t.Fatalf("materializeFiles(links ancestor) = %v, want zfs.ErrPathEscape", err)
+				}
+			})
+		}
+	})
+
+	t.Run("lexical-impostor projectRoot allows physical orgB and denies lexical orgA", func(t *testing.T) {
+		base := t.TempDir()
+		sandbox := filepath.Join(base, "sandbox")
+		zordonHome := filepath.Join(sandbox, ".zordon")
+		orgA := filepath.Join(sandbox, "orgA")
+		orgB := filepath.Join(sandbox, "orgB")
+		appDir := filepath.Join(orgB, "app")
+		for _, d := range []string{zordonHome, orgA, appDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(orgA, "Alphasfile"), []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(orgB, "Alphasfile"), []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		appLink := filepath.Join(orgA, "app-link")
+		if err := os.Symlink(appDir, appLink); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(appLink, "workspaces", "main")
+		if err := os.MkdirAll(stateDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+
+		state := &alphaState{
+			zordonHome: zordonHome,
+			stateDir:   stateDir,
+			shutdownCh: make(chan struct{}),
+		}
+		var logBuf bytes.Buffer
+		log := zlog.New(&logBuf, true)
+
+		orgBTarget := filepath.Join(orgB, "workspaces", "main", "etc", "caddy", "ok.caddy")
+		if err := materializeFiles(localFileServices(
+			&alphasfile.File{Name: "orgB", Path: orgBTarget, Body: "OK=1\n"},
+		), state, log); err != nil {
+			t.Fatalf("materializeFiles(real physical parent orgB): %v", err)
+		}
+
+		orgATarget := filepath.Join(orgA, "workspaces", "main", "etc", "caddy", "pwn.caddy")
+		if err := materializeFiles(localFileServices(
+			&alphasfile.File{Name: "orgA", Path: orgATarget, Body: "NO\n"},
+		), state, log); !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("materializeFiles(lexical impostor orgA) = %v, want zfs.ErrPathEscape", err)
+		}
+		if zfs.Exists(orgATarget) {
+			t.Fatalf("impostor parent target %s was created", orgATarget)
+		}
+	})
+}
+
+func TestMaterializeFiles_rejectsWorldWritableFederationParents(t *testing.T) {
+	cases := map[string]struct {
+		dirMode       os.FileMode
+		fileMode      os.FileMode
+		global        bool
+		symlinkTarget bool
+	}{
+		"world-writable parent dir 0777": {
+			dirMode:  0o777,
+			fileMode: 0o644,
+		},
+		"sticky world-writable parent dir 1777": {
+			dirMode:  os.ModeSticky | 0o777,
+			fileMode: 0o644,
+		},
+		"world-writable parent Alphasfile 0666": {
+			dirMode:  0o755,
+			fileMode: 0o666,
+		},
+		"symlinked parent Alphasfile in world-writable dir": {
+			dirMode:       0o755,
+			fileMode:      0o644,
+			symlinkTarget: true,
+		},
+		"world-writable global home dir 0777": {
+			dirMode:  0o777,
+			fileMode: 0o644,
+			global:   true,
+		},
+		"world-writable global Alphasfile 0666": {
+			dirMode:  0o755,
+			fileMode: 0o666,
+			global:   true,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			base := t.TempDir()
+			zordonHome := filepath.Join(base, ".zordon")
+			parentDir := filepath.Join(base, "org")
+			projDir := filepath.Join(parentDir, "app")
+			stateDir := filepath.Join(projDir, "workspaces", "main")
+			for _, d := range []string{zordonHome, stateDir} {
+				if err := os.MkdirAll(d, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			targetDir := parentDir
+			if c.global {
+				targetDir = zordonHome
+			}
+			afPath := filepath.Join(targetDir, "Alphasfile")
+			if c.symlinkTarget {
+				wwDir := filepath.Join(base, "ww-target")
+				if err := os.MkdirAll(wwDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				realAF := filepath.Join(wwDir, "Alphasfile")
+				if err := os.WriteFile(realAF, []byte(""), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(wwDir, 0o777); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(wwDir, 0o700) })
+				if err := os.Symlink(realAF, afPath); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(afPath, []byte(""), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(afPath, c.fileMode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(targetDir, c.dirMode); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(targetDir, 0o700)
+					_ = os.Chmod(afPath, 0o600)
+				})
+			}
+
+			target := filepath.Join(targetDir, "workspaces", "main", "etc", "caddy", "pwn.caddy")
+			state := &alphaState{
+				zordonHome: zordonHome,
+				stateDir:   stateDir,
+				shutdownCh: make(chan struct{}),
+			}
+			var logBuf bytes.Buffer
+			err := materializeFiles(localFileServices(
+				&alphasfile.File{Name: "pwn", Path: target, Body: "NO\n"},
+			), state, zlog.New(&logBuf, true))
+			if !errors.Is(err, zfs.ErrPathEscape) {
+				t.Fatalf("materializeFiles(%s) = %v, want zfs.ErrPathEscape", hint, err)
+			}
+			if zfs.Exists(target) {
+				t.Fatalf("target %s was written under untrusted federation parent", target)
+			}
+		})
+	}
+}
+
+func TestMaterializeFiles_rejectsSiblingInPlaceCheckout(t *testing.T) {
+	base := t.TempDir()
+	projectRoot := filepath.Join(base, "stack")
+	siblingDir := filepath.Join(base, "sibling-api")
+	inProjDir := filepath.Join(projectRoot, "sub-api")
+	stateDir := filepath.Join(projectRoot, "workspaces", "main")
+	for _, d := range []string{siblingDir, inProjDir, stateDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state := &alphaState{
+		zordonHome: filepath.Join(base, ".zordon"),
+		stateDir:   stateDir,
+		shutdownCh: make(chan struct{}),
+	}
+	var logBuf bytes.Buffer
+	log := zlog.New(&logBuf, true)
+
+	siblingTarget := filepath.Join(siblingDir, ".env")
+	siblingSvc := &alphasfile.Service{
+		Toolchain: alphasfile.ToolchainGo,
+		Package:   &alphasfile.Package{Src: siblingDir, InPlace: true},
+		Runtime: &alphasfile.RuntimeConfig{
+			Name:     "api",
+			Checkout: siblingDir,
+			Dir:      siblingDir,
+			Files:    []*alphasfile.File{{Name: "env", Path: siblingTarget, Body: "NO=1\n"}},
+		},
+	}
+	if err := materializeFiles([]*alphasfile.Service{siblingSvc}, state, log); !errors.Is(err, zfs.ErrPathEscape) {
+		t.Fatalf("materializeFiles(sibling checkout) = %v, want zfs.ErrPathEscape", err)
+	}
+	if zfs.Exists(siblingTarget) {
+		t.Fatalf("sibling target %s was created", siblingTarget)
+	}
+
+	inProjTarget := filepath.Join(inProjDir, ".env")
+	inProjSvc := &alphasfile.Service{
+		Toolchain: alphasfile.ToolchainGo,
+		Package:   &alphasfile.Package{Src: inProjDir, InPlace: true},
+		Runtime: &alphasfile.RuntimeConfig{
+			Name:     "sub",
+			Checkout: inProjDir,
+			Dir:      inProjDir,
+			Files:    []*alphasfile.File{{Name: "env", Path: inProjTarget, Body: "OK=1\n"}},
+		},
+	}
+	if err := materializeFiles([]*alphasfile.Service{inProjSvc}, state, log); err != nil {
+		t.Fatalf("materializeFiles(in-project checkout): %v", err)
+	}
+	got, err := os.ReadFile(inProjTarget)
+	if err != nil || string(got) != "OK=1\n" {
+		t.Errorf("read %s = (%q, %v), want OK=1\\n", inProjTarget, string(got), err)
+	}
+}
+
+func TestMaterializeFiles_confinedServicePerServiceIsolation(t *testing.T) {
+	t.Run("confined service allowed in own etc, var, tmp, and relative under own etc", func(t *testing.T) {
+		base := t.TempDir()
+		projectRoot := filepath.Join(base, "proj")
+		stateDir := filepath.Join(projectRoot, "workspaces", "main")
+		sockDir := filepath.Join(t.TempDir(), "zordon-abcd1234ef567890")
+		sockPath := filepath.Join(sockDir, "alpha.sock")
+		for _, d := range []string{stateDir, sockDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		etcFile := filepath.Join(stateDir, "etc", "web", "web", "web", "web.conf")
+		varFile := filepath.Join(stateDir, "var", "web", "web", "web", "state.db")
+		tmpFile := filepath.Join(sockDir, "services", "web", "web", "web", "web.env")
+		relWant := filepath.Join(stateDir, "etc", "web", "web", "web", "cfg", "web.yaml")
+
+		svc := &alphasfile.Service{
+			Toolchain: alphasfile.ToolchainGo,
+			Module:    "web/web",
+			Confined:  true,
+			Runtime: &alphasfile.RuntimeConfig{
+				Name:   "web",
+				EtcDir: filepath.Join(stateDir, "etc", "web", "web", "web"),
+				VarDir: filepath.Join(stateDir, "var", "web", "web", "web"),
+				Files: []*alphasfile.File{
+					{Name: "etc", Path: etcFile, Body: "ETC=1\n"},
+					{Name: "var", Path: varFile, Body: "VAR=1\n"},
+					{Name: "tmp", Path: tmpFile, Body: "TMP=1\n"},
+					{Name: "rel", Path: "cfg/web.yaml", Body: "REL=1\n"},
+				},
+			},
+		}
+		state := &alphaState{
+			zordonHome: filepath.Join(base, ".zordon"),
+			stateDir:   stateDir,
+			sockPath:   sockPath,
+			shutdownCh: make(chan struct{}),
+		}
+		var logBuf bytes.Buffer
+		if err := materializeFiles([]*alphasfile.Service{svc}, state, zlog.New(&logBuf, true)); err != nil {
+			t.Fatalf("materializeFiles(confined valid): %v", err)
+		}
+
+		for p, want := range map[string]string{
+			etcFile: "ETC=1\n",
+			varFile: "VAR=1\n",
+			tmpFile: "TMP=1\n",
+			relWant: "REL=1\n",
+		} {
+			got, err := os.ReadFile(p)
+			if err != nil || string(got) != want {
+				t.Errorf("read %s = (%q, %v), want %q", p, string(got), err, want)
+			}
+		}
+	})
+
+	t.Run("confined service rejected outside its own etc, var, and tmp", func(t *testing.T) {
+		cases := map[string]struct {
+			kind    string
+			svcName string
+			module  string
+		}{
+			"state bin overwrite":          {kind: "state_bin", module: "web/web", svcName: "web"},
+			"state workspace envrc":        {kind: "state_envrc", module: "web/web", svcName: "web"},
+			"state src overwrite":          {kind: "state_src", module: "web/web", svcName: "web"},
+			"peer etc dir":                 {kind: "peer_etc", module: "web/web", svcName: "web"},
+			"peer var dir":                 {kind: "peer_var", module: "web/web", svcName: "web"},
+			"alpha socket":                 {kind: "alpha_sock", module: "web/web", svcName: "web"},
+			"shared tmp root":              {kind: "shared_tmp", module: "web/web", svcName: "web"},
+			"peer tmp dir":                 {kind: "peer_tmp", module: "web/web", svcName: "web"},
+			"parent federation anchor":     {kind: "parent_fed", module: "web/web", svcName: "web"},
+			"forged in-place project file": {kind: "forged_inplace", module: "web/web", svcName: "web"},
+			"relative dotdot escape":       {kind: "rel_escape", module: "web/web", svcName: "web"},
+			"forged dotdot service name":   {kind: "forged_name", module: "web", svcName: "../peer"},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				base := t.TempDir()
+				zordonHome := filepath.Join(base, ".zordon")
+				parentDir := filepath.Join(base, "fed")
+				projectRoot := filepath.Join(parentDir, "proj")
+				stateDir := filepath.Join(projectRoot, "workspaces", "main")
+				inProjSrc := filepath.Join(projectRoot, "src", "local")
+				sockDir := filepath.Join(t.TempDir(), "zordon-abcd1234ef567890")
+				sockPath := filepath.Join(sockDir, "alpha.sock")
+				for _, d := range []string{zordonHome, stateDir, inProjSrc, sockDir} {
+					if err := os.MkdirAll(d, 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(parentDir, "Alphasfile"), []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var target string
+				switch c.kind {
+				case "state_bin":
+					target = filepath.Join(stateDir, "bin", "local-svc")
+				case "state_envrc":
+					target = filepath.Join(stateDir, ".envrc")
+				case "state_src":
+					target = filepath.Join(stateDir, "src", "local-svc", "main.go")
+				case "peer_etc":
+					target = filepath.Join(stateDir, "etc", "peer", "evil.conf")
+				case "peer_var":
+					target = filepath.Join(stateDir, "var", "peer", "evil.db")
+				case "alpha_sock":
+					target = sockPath
+				case "shared_tmp":
+					target = filepath.Join(sockDir, "evil.env")
+				case "peer_tmp":
+					target = filepath.Join(sockDir, "services", "peer", "evil.env")
+				case "parent_fed":
+					target = filepath.Join(parentDir, "workspaces", "main", "etc", "caddy", "evil.caddy")
+				case "forged_inplace":
+					target = filepath.Join(inProjSrc, ".env")
+				case "rel_escape":
+					target = "../peer/evil.conf"
+				case "forged_name":
+					target = filepath.Join(stateDir, "etc", "peer", "evil.conf")
+				}
+
+				svc := &alphasfile.Service{
+					Toolchain: alphasfile.ToolchainGo,
+					Module:    c.module,
+					Confined:  true,
+					Package:   &alphasfile.Package{Src: inProjSrc, InPlace: true},
+					Runtime: &alphasfile.RuntimeConfig{
+						Name:     c.svcName,
+						Checkout: inProjSrc,
+						Dir:      inProjSrc,
+						EtcDir:   stateDir,
+						VarDir:   stateDir,
+						Files:    []*alphasfile.File{{Name: "evil", Path: target, Body: "pwned"}},
+					},
+				}
+				state := &alphaState{
+					zordonHome: zordonHome,
+					stateDir:   stateDir,
+					sockPath:   sockPath,
+					shutdownCh: make(chan struct{}),
+				}
+				var logBuf bytes.Buffer
+				err := materializeFiles([]*alphasfile.Service{svc}, state, zlog.New(&logBuf, true))
+				if !errors.Is(err, zfs.ErrPathEscape) {
+					t.Fatalf("materializeFiles(%s) = %v, want zfs.ErrPathEscape", hint, err)
+				}
+				if filepath.IsAbs(target) && zfs.Exists(target) {
+					t.Fatalf("confined service wrote disallowed target %s", target)
+				}
+			})
+		}
+	})
+
+	t.Run("local service cannot overwrite alpha.sock", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "workspaces", "main")
+		sockDir := filepath.Join(t.TempDir(), "zordon-abcd1234ef567890")
+		sockPath := filepath.Join(sockDir, "alpha.sock")
+		for _, d := range []string{stateDir, sockDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		state := &alphaState{
+			stateDir:   stateDir,
+			sockPath:   sockPath,
+			shutdownCh: make(chan struct{}),
+		}
+		var logBuf bytes.Buffer
+		err := materializeFiles(localFileServices(
+			&alphasfile.File{Name: "sock", Path: sockPath, Body: "pwned"},
+		), state, zlog.New(&logBuf, true))
+		if !errors.Is(err, zfs.ErrDeniedPath) {
+			t.Fatalf("materializeFiles(alpha.sock) = %v, want zfs.ErrDeniedPath", err)
+		}
+		if zfs.Exists(sockPath) {
+			t.Fatalf("alpha.sock target %s was created", sockPath)
+		}
+	})
+}
+
+func TestEnsureConfinedTmpDirs_createsAndConfines(t *testing.T) {
+	sockDir := filepath.Join(t.TempDir(), "zordon-abcd1234ef567890")
+	sockPath := filepath.Join(sockDir, "alpha.sock")
+	if err := os.MkdirAll(sockDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	log := zlog.New(&logBuf, true)
+	svc := &alphasfile.Service{
+		Toolchain: alphasfile.ToolchainGo,
+		Module:    "web/web",
+		Confined:  true,
+		Runtime:   &alphasfile.RuntimeConfig{Name: "web"},
+	}
+	if err := ensureConfinedTmpDirs(sockPath, []*alphasfile.Service{svc}, log); err != nil {
+		t.Fatalf("ensureConfinedTmpDirs: %v", err)
+	}
+	wantDir := filepath.Join(sockDir, "services", "web", "web", "web")
+	info, err := os.Stat(wantDir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("confined tmp dir %s missing: (%v, %v)", wantDir, info, err)
+	}
+
+	outside := t.TempDir()
+	escapeSockDir := filepath.Join(t.TempDir(), "zordon-escape12345678")
+	if err := os.MkdirAll(escapeSockDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(escapeSockDir, "services")); err != nil {
+		t.Fatal(err)
+	}
+	err = ensureConfinedTmpDirs(filepath.Join(escapeSockDir, "alpha.sock"), []*alphasfile.Service{svc}, log)
+	if !errors.Is(err, zfs.ErrPathEscape) {
+		t.Fatalf("ensureConfinedTmpDirs(symlink escape) = %v, want zfs.ErrPathEscape", err)
 	}
 }
 

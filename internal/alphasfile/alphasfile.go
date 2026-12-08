@@ -196,6 +196,9 @@ type Service struct {
 	Debugger *DebuggerConfig `json:"debugger,omitempty"`
 	Agent    *ServiceAgent   `json:"agent,omitempty"`
 	Ports    []int           `json:"ports,omitempty"`
+	// Confined marks a service declared inside a remote-fetched package
+	// checkout; alpha narrows its file{} write roots to its own anchors.
+	Confined bool `json:"confined,omitempty"`
 }
 
 // PkgSpec is the resolved mise coordinate for a `pkg` service. Name is
@@ -326,7 +329,11 @@ func ParseServicesWith(path string, opts LoadOptions) ([]*ServiceMeta, error) {
 			}
 		}
 		if sb.Crate != nil {
-			pkg.Install = strings.TrimSpace(sb.Crate.Name)
+			install, err := validateInstallSpec(sb.Crate.Name, "crate.name")
+			if err != nil {
+				return nil, fmt.Errorf("service %q: %w", display, err)
+			}
+			pkg.Install = install
 		}
 		if sb.Workspace != nil && len(sb.Workspace.Sparse) > 0 {
 			sparse, err := cleanSparse(sb.Workspace.Sparse)

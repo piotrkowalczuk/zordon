@@ -1877,33 +1877,71 @@ func (s *alphaState) stopServices(names map[string]bool) {
 	}
 }
 
-// materializeFiles validates every generated file{} target against alpha's
-// allowed roots before touching disk, then writes each file atomically.
-func materializeFiles(files []*alphasfile.File, state *alphaState, log *zlog.Logger) error {
-	if len(files) == 0 {
+// materializeFiles validates every generated file{} target against its owning
+// service's allowed roots before touching disk, then writes each file
+// atomically. Remote/confined services are restricted to their own per-service
+// etc, var, and tmp subtrees.
+func materializeFiles(services []*alphasfile.Service, state *alphaState, log *zlog.Logger) error {
+	type plannedFile struct {
+		file   *alphasfile.File
+		target zfs.Path
+	}
+	var planned []plannedFile
+	var (
+		localReady  bool
+		localBase   []string
+		projectRoot string
+		sockPath    string
+	)
+	if state != nil {
+		sockPath = state.sockPath
+	}
+
+	for _, svc := range services {
+		if svc == nil || svc.Runtime == nil || len(svc.Runtime.Files) == 0 {
+			continue
+		}
+		var (
+			roots   []string
+			relBase string
+		)
+		if svc.Confined {
+			roots, relBase = alphaConfinedServiceFileScope(svc, state)
+		} else {
+			if !localReady {
+				localBase, projectRoot = alphaLocalBaseFileRoots(state)
+				localReady = true
+			}
+			roots = alphaLocalServiceFileRoots(svc, projectRoot, localBase)
+			relBase = alphaLocalRelativeFileBase(state)
+		}
+		for _, f := range svc.Runtime.Files {
+			if f == nil {
+				continue
+			}
+			target, err := resolveAlphaFilePath(f.Path, relBase, sockPath, roots)
+			if err != nil {
+				return fmt.Errorf("file %q: %w", f.Name, err)
+			}
+			if err := checkAlphaFileTarget(target.String()); err != nil {
+				return fmt.Errorf("file %q: %w", f.Name, err)
+			}
+			planned = append(planned, plannedFile{file: f, target: target})
+		}
+	}
+	if len(planned) == 0 {
 		return nil
 	}
-	roots := alphaFileRoots(state)
-	targets := make([]zfs.Path, len(files))
-	for i, f := range files {
-		target, err := resolveAlphaFilePath(f.Path, state, roots)
-		if err != nil {
-			return fmt.Errorf("file %q: %w", f.Name, err)
-		}
-		if err := checkAlphaFileTarget(target.String()); err != nil {
-			return fmt.Errorf("file %q: %w", f.Name, err)
-		}
-		targets[i] = target
-	}
-	for i, f := range files {
-		targetPath := targets[i].String()
+
+	for _, item := range planned {
+		targetPath := item.target.String()
 		if err := zfs.EnsureDir(filepath.Dir(targetPath)); err != nil {
 			return err
 		}
 		if err := checkAlphaFileTarget(targetPath); err != nil {
-			return fmt.Errorf("file %q: %w", f.Name, err)
+			return fmt.Errorf("file %q: %w", item.file.Name, err)
 		}
-		body := []byte(f.Body)
+		body := []byte(item.file.Body)
 		if err := zfs.AtomicWrite(targetPath, body); err != nil {
 			return err
 		}
@@ -1912,7 +1950,7 @@ func materializeFiles(files []*alphasfile.File, state *alphaState, log *zlog.Log
 			return err
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("file %q: materialized target %s is not a regular file", f.Name, targetPath)
+			return fmt.Errorf("file %q: materialized target %s is not a regular file", item.file.Name, targetPath)
 		}
 		state.addFile(writtenFile{
 			path: targetPath,
@@ -1965,9 +2003,9 @@ func removeWrittenFiles(files []writtenFile, log *zlog.Logger) {
 	}
 }
 
-func alphaFileRoots(state *alphaState) []string {
+func alphaLocalBaseFileRoots(state *alphaState) ([]string, string) {
 	if state == nil {
-		return nil
+		return nil, ""
 	}
 	var roots []string
 	add := func(dir string) {
@@ -1983,38 +2021,106 @@ func alphaFileRoots(state *alphaState) []string {
 	if state.sockPath != "" {
 		add(filepath.Dir(filepath.Clean(state.sockPath)))
 	}
+	var projectRoot string
 	if state.stateDir != "" {
 		cleanState := filepath.Clean(state.stateDir)
 		if filepath.Base(filepath.Dir(cleanState)) == invocation.WorkspacesDirName {
-			projectRoot := (&invocation.InvocationState{StateDir: cleanState}).ProjectRoot()
-			if isSafeAlphaFileRoot(projectRoot) {
-				state.mu.RLock()
-				cfg := state.config
-				state.mu.RUnlock()
-				if cfg != nil {
-					for _, svc := range cfg.All() {
-						if svc == nil || svc.Package == nil || !svc.Package.InPlace || svc.Runtime == nil {
-							continue
-						}
-						checkout := svc.Runtime.Checkout
-						if checkout == "" {
-							checkout = svc.Runtime.Dir
-						}
-						if checkout == "" {
-							continue
-						}
-						if checked, err := zfs.NewPathBuilder(projectRoot, zfs.Confine()).Check(checkout); err == nil {
-							add(checked.String())
-						}
-					}
-				}
+			candidate := (&invocation.InvocationState{StateDir: cleanState}).ProjectRoot()
+			if isSafeAlphaFileRoot(candidate) {
+				projectRoot = candidate
 				for _, anc := range alphaFederationAnchorRoots(projectRoot, state.zordonHome) {
 					add(anc)
 				}
 			}
 		}
 	}
+	return roots, projectRoot
+}
+
+func alphaLocalServiceFileRoots(svc *alphasfile.Service, projectRoot string, baseRoots []string) []string {
+	roots := append([]string(nil), baseRoots...)
+	if svc == nil || svc.Package == nil || !svc.Package.InPlace || svc.Runtime == nil || !isSafeAlphaFileRoot(projectRoot) {
+		return roots
+	}
+	checkout := svc.Runtime.Checkout
+	if checkout == "" {
+		checkout = svc.Runtime.Dir
+	}
+	if checkout == "" {
+		return roots
+	}
+	if checked, err := zfs.NewPathBuilder(projectRoot, zfs.Confine()).Check(checkout); err == nil {
+		if isSafeAlphaFileRoot(checked.String()) {
+			clean := filepath.Clean(checked.String())
+			if !slices.Contains(roots, clean) {
+				roots = append(roots, clean)
+			}
+		}
+	}
 	return roots
+}
+
+func alphaLocalRelativeFileBase(state *alphaState) string {
+	if state == nil || !isSafeAlphaFileRoot(state.stateDir) {
+		return ""
+	}
+	return filepath.Clean(strings.TrimSpace(state.stateDir))
+}
+
+func alphaConfinedServiceFileScope(svc *alphasfile.Service, state *alphaState) (roots []string, relBase string) {
+	if svc == nil || state == nil {
+		return nil, ""
+	}
+	subpath, ok := cleanConfinedServiceSubpath(svc.Name())
+	if !ok {
+		return nil, ""
+	}
+	add := func(dir string) {
+		if !isSafeAlphaFileRoot(dir) {
+			return
+		}
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		if !slices.Contains(roots, clean) {
+			roots = append(roots, clean)
+		}
+	}
+	if isSafeAlphaFileRoot(state.stateDir) {
+		if etcBase, err := zfs.NewPathBuilder(state.stateDir, zfs.ConfinedRelative()).Build("etc"); err == nil {
+			if etcDir, err := zfs.NewPathBuilder(etcBase.String(), zfs.ConfinedRelative()).Build(subpath); err == nil && isSafeAlphaFileRoot(etcDir.String()) {
+				relBase = filepath.Clean(etcDir.String())
+				add(relBase)
+			}
+		}
+		if varBase, err := zfs.NewPathBuilder(state.stateDir, zfs.ConfinedRelative()).Build("var"); err == nil {
+			if varDir, err := zfs.NewPathBuilder(varBase.String(), zfs.ConfinedRelative()).Build(subpath); err == nil {
+				add(varDir.String())
+			}
+		}
+	}
+	if state.sockPath != "" {
+		tmpBase := filepath.Dir(filepath.Clean(state.sockPath))
+		if isSafeAlphaFileRoot(tmpBase) {
+			if svcTmpBase, err := zfs.NewPathBuilder(tmpBase, zfs.ConfinedRelative()).Build("services"); err == nil {
+				if tmpDir, err := zfs.NewPathBuilder(svcTmpBase.String(), zfs.ConfinedRelative()).Build(subpath); err == nil {
+					add(tmpDir.String())
+				}
+			}
+		}
+	}
+	return roots, relBase
+}
+
+func cleanConfinedServiceSubpath(svcName string) (string, bool) {
+	if svcName == "" || strings.ContainsRune(svcName, '\x00') || strings.ContainsRune(svcName, '\\') {
+		return "", false
+	}
+	parts := strings.Split(svcName, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	return filepath.Join(parts...), true
 }
 
 func alphaFederationAnchorRoots(projectRoot, zordonHome string) []string {
@@ -2022,27 +2128,30 @@ func alphaFederationAnchorRoots(projectRoot, zordonHome string) []string {
 	if cleanHome == "" || !filepath.IsAbs(cleanHome) {
 		return nil
 	}
-	var out []string
-	appendLevel := func(dir string) {
-		afPath := filepath.Join(dir, invocation.AlphasfileName)
-		fi, err := zfs.Stat(afPath)
-		if err != nil || fi.IsDir() {
-			return
-		}
-		owned, err := zfs.OwnedByCurrentUser(afPath)
-		if err != nil || !owned {
-			return
-		}
-		ws := filepath.Join(dir, invocation.WorkspacesDirName, invocation.MainWorkspace)
-		out = append(out, filepath.Join(ws, "etc"), filepath.Join(ws, "var"))
-	}
-	appendLevel(cleanHome)
-
-	bound := filepath.Dir(cleanHome)
-	realBound, err := zfs.EvalExisting(bound)
+	realHome, err := zfs.EvalExisting(cleanHome)
 	if err != nil {
-		return out
+		return nil
 	}
+	var out []string
+	seen := map[string]bool{}
+	addAnchor := func(dir string) {
+		ws := filepath.Join(dir, invocation.WorkspacesDirName, invocation.MainWorkspace)
+		for _, sub := range []string{"etc", "var"} {
+			p := filepath.Join(ws, sub)
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	if validateAlphaFederationParent(filepath.Join(cleanHome, invocation.AlphasfileName)) {
+		addAnchor(realHome)
+		if cleanHome != realHome {
+			addAnchor(cleanHome)
+		}
+	}
+
+	realBound := filepath.Dir(realHome)
 	realProject, err := zfs.EvalExisting(projectRoot)
 	if err != nil {
 		return out
@@ -2051,14 +2160,19 @@ func alphaFederationAnchorRoots(projectRoot, zordonHome string) []string {
 		return out
 	}
 
-	dir := filepath.Dir(filepath.Clean(projectRoot))
-	for {
-		realDir, err := zfs.EvalExisting(dir)
-		if err != nil || !zfs.Within(realBound, realDir) {
+	trustedPhysical := map[string]bool{}
+	var trustedList []string
+	dir := filepath.Dir(realProject)
+	for dir != realProject {
+		if !zfs.Within(realBound, dir) {
 			break
 		}
-		appendLevel(dir)
-		if realDir == realBound {
+		if validateAlphaFederationParent(filepath.Join(dir, invocation.AlphasfileName)) {
+			trustedPhysical[dir] = true
+			trustedList = append(trustedList, dir)
+			addAnchor(dir)
+		}
+		if dir == realBound {
 			break
 		}
 		parent := filepath.Dir(dir)
@@ -2067,10 +2181,72 @@ func alphaFederationAnchorRoots(projectRoot, zordonHome string) []string {
 		}
 		dir = parent
 	}
+
+	// Preserve lexical aliases (such as /var -> /private/var on macOS) only
+	// when they resolve to an already-validated physical ancestor.
+	if cleanProject := filepath.Clean(strings.TrimSpace(projectRoot)); filepath.IsAbs(cleanProject) {
+		for lex := filepath.Dir(cleanProject); ; {
+			if realLex, err := zfs.EvalExisting(lex); err == nil && trustedPhysical[realLex] && lex != realLex {
+				addAnchor(lex)
+			}
+			parent := filepath.Dir(lex)
+			if parent == lex {
+				break
+			}
+			lex = parent
+		}
+	}
+	if lexBound := filepath.Dir(cleanHome); lexBound != realBound {
+		if realLexBound, err := zfs.EvalExisting(lexBound); err == nil && realLexBound == realBound {
+			for _, physDir := range trustedList {
+				rel, err := filepath.Rel(realBound, physDir)
+				if err != nil {
+					continue
+				}
+				lexDir := filepath.Clean(filepath.Join(lexBound, rel))
+				if lexDir == physDir {
+					continue
+				}
+				if evalLex, err := zfs.EvalExisting(lexDir); err == nil && evalLex == physDir {
+					addAnchor(lexDir)
+				}
+			}
+		}
+	}
 	return out
 }
 
-func resolveAlphaFilePath(rawPath string, state *alphaState, roots []string) (zfs.Path, error) {
+func validateAlphaFederationParent(afPath string) bool {
+	st, err := zfs.Stat(afPath)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	owned, err := zfs.OwnedByCurrentUser(afPath)
+	if err != nil || !owned {
+		return false
+	}
+	if st.Mode().Perm()&0o002 != 0 {
+		return false
+	}
+	dir := filepath.Dir(afPath)
+	ww, err := zfs.IsWorldWritableDir(dir)
+	if err != nil || ww {
+		return false
+	}
+	realCand, err := zfs.EvalExisting(afPath)
+	if err != nil {
+		return false
+	}
+	if realDir := filepath.Dir(realCand); realDir != dir {
+		ww, err := zfs.IsWorldWritableDir(realDir)
+		if err != nil || ww {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveAlphaFilePath(rawPath, relBase, sockPath string, roots []string) (zfs.Path, error) {
 	if strings.ContainsRune(rawPath, '\x00') {
 		return zfs.Path{}, fmt.Errorf("path contains NUL byte: %w", zfs.ErrPathEscape)
 	}
@@ -2082,18 +2258,26 @@ func resolveAlphaFilePath(rawPath string, state *alphaState, roots []string) (zf
 		return zfs.Path{}, fmt.Errorf("%q is outside allowed directories: %w", rawPath, zfs.ErrPathEscape)
 	}
 	if !filepath.IsAbs(trimmed) {
-		if state == nil || !isSafeAlphaFileRoot(state.stateDir) {
+		if !isSafeAlphaFileRoot(relBase) {
 			return zfs.Path{}, fmt.Errorf("relative path %q requires a configured state directory: %w", rawPath, zfs.ErrPathEscape)
 		}
-		return zfs.NewPathBuilder(state.stateDir, zfs.ConfinedRelative()).Build(trimmed)
+		strategies := []zfs.PathStrategy{zfs.ConfinedRelative()}
+		if strings.TrimSpace(sockPath) != "" {
+			strategies = append(strategies, zfs.DenyFile(sockPath, "alpha control socket"))
+		}
+		return zfs.NewPathBuilder(relBase, strategies...).Build(trimmed)
 	}
 	if len(roots) == 0 {
 		return zfs.Path{}, fmt.Errorf("%q has no allowed root directory: %w", rawPath, zfs.ErrPathEscape)
 	}
+	strategies := []zfs.PathStrategy{zfs.Confine(), zfs.StrictDescendant()}
+	if strings.TrimSpace(sockPath) != "" {
+		strategies = append(strategies, zfs.DenyFile(sockPath, "alpha control socket"))
+	}
 	var lexicalErr error
 	cleanedTarget := filepath.Clean(trimmed)
 	for _, root := range roots {
-		p, err := zfs.NewPathBuilder(root, zfs.Confine(), zfs.StrictDescendant()).Check(trimmed)
+		p, err := zfs.NewPathBuilder(root, strategies...).Check(trimmed)
 		if err == nil {
 			return p, nil
 		}
@@ -2201,6 +2385,42 @@ func ensureAnchorDirs(stateDir string, services []*alphasfile.Service, log *zlog
 			return fmt.Errorf("service %s: %w", item.svc, err)
 		}
 		log.Info("alpha", "ensured anchor dir %s", item.dir)
+	}
+	return nil
+}
+
+func ensureConfinedTmpDirs(sockPath string, services []*alphasfile.Service, log *zlog.Logger) error {
+	if strings.TrimSpace(sockPath) == "" {
+		return nil
+	}
+	tmpBase := filepath.Dir(filepath.Clean(sockPath))
+	if !isSafeAlphaFileRoot(tmpBase) {
+		return nil
+	}
+	var toEnsure []zfs.Path
+	for _, s := range services {
+		if s == nil || !s.Confined || s.Runtime == nil {
+			continue
+		}
+		subpath, ok := cleanConfinedServiceSubpath(s.Name())
+		if !ok {
+			return fmt.Errorf("service %q: invalid service name for tmp dir: %w", s.Name(), zfs.ErrPathEscape)
+		}
+		svcTmpBase, err := zfs.NewPathBuilder(tmpBase, zfs.ConfinedRelative()).Build("services")
+		if err != nil {
+			return fmt.Errorf("service %s: tmp dir: %w", s.Name(), err)
+		}
+		p, err := zfs.NewPathBuilder(svcTmpBase.String(), zfs.ConfinedRelative()).Build(subpath)
+		if err != nil {
+			return fmt.Errorf("service %s: tmp dir: %w", s.Name(), err)
+		}
+		toEnsure = append(toEnsure, p)
+	}
+	for _, p := range toEnsure {
+		if err := p.EnsureDir(); err != nil {
+			return err
+		}
+		log.Info("alpha", "ensured confined tmp dir %s", p.String())
 	}
 	return nil
 }
@@ -2635,7 +2855,7 @@ func handleClean(req *protocol.Request, state *alphaState, cfg bringupConfig, en
 
 	b := &bringup{state: state, cfg: cfg, stream: stream, log: log, failfast: false}
 
-	if err := materializeFiles(newConfig.AllFiles(), state, log); err != nil {
+	if err := materializeFiles(services, state, log); err != nil {
 		log.Error("alpha", "clean: materialize files: %v", err)
 		stream.Send(&protocol.Event{Kind: protocol.EventError, Error: "file: " + err.Error()})
 		return
@@ -2643,6 +2863,11 @@ func handleClean(req *protocol.Request, state *alphaState, cfg bringupConfig, en
 	if err := ensureAnchorDirs(state.stateDir, services, log); err != nil {
 		log.Error("alpha", "clean: ensure anchor dirs: %v", err)
 		stream.Send(&protocol.Event{Kind: protocol.EventError, Error: "anchor dir: " + err.Error()})
+		return
+	}
+	if err := ensureConfinedTmpDirs(state.sockPath, services, log); err != nil {
+		log.Error("alpha", "clean: ensure confined tmp dirs: %v", err)
+		stream.Send(&protocol.Event{Kind: protocol.EventError, Error: "tmp dir: " + err.Error()})
 		return
 	}
 
@@ -2853,7 +3078,7 @@ func handleConfigure(req *protocol.Request, state *alphaState, cfg bringupConfig
 	b := &bringup{state: state, cfg: cfg, stream: stream, log: log, failfast: failfast}
 	defer stream.Close()
 
-	if err := materializeFiles(files, state, log); err != nil {
+	if err := materializeFiles(services, state, log); err != nil {
 		log.Error("alpha", "materialize files: %v", err)
 		stream.Send(&protocol.Event{Kind: protocol.EventError, Error: "file: " + err.Error()})
 		return
@@ -2861,6 +3086,11 @@ func handleConfigure(req *protocol.Request, state *alphaState, cfg bringupConfig
 	if err := ensureAnchorDirs(state.stateDir, services, log); err != nil {
 		log.Error("alpha", "ensure anchor dirs: %v", err)
 		stream.Send(&protocol.Event{Kind: protocol.EventError, Error: "anchor dir: " + err.Error()})
+		return
+	}
+	if err := ensureConfinedTmpDirs(state.sockPath, services, log); err != nil {
+		log.Error("alpha", "ensure confined tmp dirs: %v", err)
+		stream.Send(&protocol.Event{Kind: protocol.EventError, Error: "tmp dir: " + err.Error()})
 		return
 	}
 
@@ -4136,7 +4366,7 @@ func defaultBuild(svc *alphasfile.Service, name, binDir, dest string) string {
 		case alphasfile.ToolchainGo:
 			// go install drops the binary (named after the package's last
 			// path element) into GOBIN — point that at fs::bin.
-			return fmt.Sprintf("GOBIN=%s go install %s", shellQuote(binDir), shellQuote(svc.Package.Install))
+			return fmt.Sprintf("GOBIN=%s go install -- %s", shellQuote(binDir), shellQuote(svc.Package.Install))
 		case alphasfile.ToolchainRust:
 			opts := ""
 			if len(svc.Package.Features) > 0 {
@@ -4166,8 +4396,8 @@ func defaultBuild(svc *alphasfile.Service, name, binDir, dest string) string {
 				opts += fmt.Sprintf(" --bin %s", shellQuote(b))
 			}
 			// crates are immutable ⇒ no --force (reuse if already installed).
-			return fmt.Sprintf("CARGO_TARGET_DIR=%s cargo install %s --root %s%s --locked%s",
-				shellQuote(rustCache), shellQuote(svc.Package.Install), shellQuote(root), opts, syncCargoBins)
+			return fmt.Sprintf("CARGO_TARGET_DIR=%s cargo install --root %s%s --locked -- %s%s",
+				shellQuote(rustCache), shellQuote(root), opts, shellQuote(svc.Package.Install), syncCargoBins)
 		}
 		return ""
 	}
