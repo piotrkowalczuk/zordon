@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -55,44 +54,119 @@ func discoverChain(zordonHome string) (chain []string, invocationFile string, er
 	if err != nil {
 		return nil, "", err
 	}
+	realLeaf, err := zfs.EvalExisting(filepath.Dir(invocationFile))
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve invocation dir: %w", err)
+	}
 
-	// Bound = parent of zordon home. Walk-up stops AT this dir
-	// (inclusive — we still scan the bound itself for an Alphasfile).
-	// Empty zordonHome means no override available, so don't enforce
-	// a stop here — let parent==dir filesystem-root catch handle it.
-	var bound string
+	var (
+		absHome   string
+		realBound string
+		canClimb  = true
+	)
 	if zordonHome != "" {
-		bound = filepath.Dir(zordonHome)
+		absHome, err = filepath.Abs(zordonHome)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve zordon home: %w", err)
+		}
+		realHome, err := zfs.EvalExisting(absHome)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve zordon home: %w", err)
+		}
+		realBound = filepath.Dir(realHome)
+		canClimb = zfs.Within(realBound, realLeaf)
 	}
 
 	var found []string
-	dir := filepath.Dir(invocationFile)
-	for {
-		cand := filepath.Join(dir, "Alphasfile")
-		if st, e := zfs.Stat(cand); e == nil && !st.IsDir() {
-			found = append(found, cand)
-		}
-		if bound != "" && dir == bound {
-			break
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
+	if st, e := zfs.Stat(invocationFile); e == nil && !st.IsDir() {
+		found = append(found, invocationFile)
 	}
-	for i, j := 0, len(found)-1; i < j; i, j = i+1, j-1 {
-		found[i], found[j] = found[j], found[i]
+
+	if canClimb && (realBound == "" || realLeaf != realBound) {
+		dir := filepath.Dir(realLeaf)
+		for dir != realLeaf {
+			if realBound != "" && !zfs.Within(realBound, dir) {
+				break
+			}
+			cand := filepath.Join(dir, invocation.AlphasfileName)
+			if st, e := zfs.Stat(cand); e == nil && !st.IsDir() {
+				if err := validateParentAlphasfile(cand, st); err != nil {
+					return nil, "", err
+				}
+				found = append(found, cand)
+			}
+			if realBound != "" && dir == realBound {
+				break
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
 	}
+	slices.Reverse(found)
 	chain = found
 
-	if zordonHome != "" {
-		global := filepath.Join(zordonHome, "Alphasfile")
-		if st, e := zfs.Stat(global); e == nil && !st.IsDir() && !slices.Contains(chain, global) {
+	if absHome != "" {
+		global := filepath.Join(absHome, invocation.AlphasfileName)
+		if st, e := zfs.Stat(global); e == nil && !st.IsDir() && !containsResolvedPath(chain, global) {
+			if err := validateParentAlphasfile(global, st); err != nil {
+				return nil, "", err
+			}
 			chain = append([]string{global}, chain...)
 		}
 	}
 	return chain, invocationFile, nil
+}
+
+func validateParentAlphasfile(cand string, st zfs.FileInfo) error {
+	owned, err := zfs.OwnedByCurrentUser(cand)
+	if err != nil {
+		return fmt.Errorf("federation parent %s: %w", cand, err)
+	}
+	if !owned {
+		return fmt.Errorf("federation parent %s: refused because it is not owned by the current user", cand)
+	}
+	if st.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("federation parent %s: refused because file is world-writable (mode %#o)", cand, st.Mode().Perm())
+	}
+	dir := filepath.Dir(cand)
+	worldWritable, err := zfs.IsWorldWritableDir(dir)
+	if err != nil {
+		return fmt.Errorf("federation parent %s: %w", cand, err)
+	}
+	if worldWritable {
+		return fmt.Errorf("federation parent %s: refused because directory %s is world-writable", cand, dir)
+	}
+	if realCand, err := zfs.EvalExisting(cand); err == nil {
+		if realDir := filepath.Dir(realCand); realDir != dir {
+			worldWritable, err := zfs.IsWorldWritableDir(realDir)
+			if err != nil {
+				return fmt.Errorf("federation parent %s: %w", cand, err)
+			}
+			if worldWritable {
+				return fmt.Errorf("federation parent %s: refused because target directory %s is world-writable", cand, realDir)
+			}
+		}
+	}
+	return nil
+}
+
+func containsResolvedPath(paths []string, target string) bool {
+	if slices.Contains(paths, target) {
+		return true
+	}
+	realTarget, err := zfs.EvalExisting(target)
+	if err != nil {
+		return false
+	}
+	for _, p := range paths {
+		if realP, err := zfs.EvalExisting(p); err == nil && realP == realTarget {
+			return true
+		}
+	}
+	return false
 }
 
 // level is one Alphasfile in the chain plus its resolved invocation identity
@@ -465,15 +539,17 @@ func cleanLeaf(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfile, p
 	if err := zfs.EnsureSharedDir(filepath.Dir(levelLog)); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
 	}
-	if err := zfs.EnsureSharedDir(inv.TmpDir); err != nil {
+	if err := zfs.EnsurePrivateDir(inv.TmpDir); err != nil {
 		return fmt.Errorf("mkdir tmp dir: %w", err)
 	}
 
 	ctxLevel, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	if err := spawnAlpha(cfg.alphaBin, levelLog, sock, cfg.zordonHome, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env); err != nil {
+	releaseParent, err := spawnAlpha(cfg.alphaBin, levelLog, sock, inv.Dir, cfg.zordonHome, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env)
+	if err != nil {
 		return fmt.Errorf("%s: %w", lvl.afPath, err)
 	}
+	defer releaseParent()
 	if err := control.WaitListening(ctxLevel, sock); err != nil {
 		return fmt.Errorf("%s: waiting for alpha socket: %w", lvl.afPath, err)
 	}
@@ -493,7 +569,7 @@ func cleanLeaf(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfile, p
 // runSudo applies the idempotent privileged hooks for every running level
 // in the chain (steps pulled from each alpha's live state so snippets carry
 // the ports services actually bound to).
-func runSudo(ctx context.Context, log *zlog.Logger, zordonHome string, kc zlock.GlobalKeychain, testCfg alphasfile.TestConfig) error {
+func runSudo(ctx context.Context, log *zlog.Logger, stdin io.Reader, out io.Writer, zordonHome string, kc zlock.GlobalKeychain, testCfg alphasfile.TestConfig) error {
 	levels, err := resolveChain(ctx, zordonHome, kc, testCfg)
 	if err != nil {
 		return err
@@ -512,7 +588,7 @@ func runSudo(ctx context.Context, log *zlog.Logger, zordonHome string, kc zlock.
 		}
 		log.Info("zordon", "sudo hooks for %s%s", lv.afPath, marker)
 		any = true
-		runSudoSteps(lv.state.Services, log)
+		runSudoSteps(lv.state.Services, log, stdin, out)
 	}
 	if !any {
 		return errors.New("no running alpha in the federation chain")
@@ -523,21 +599,12 @@ func runSudo(ctx context.Context, log *zlog.Logger, zordonHome string, kc zlock.
 // runSudoSteps runs each service's idempotent privileged hooks. `check`
 // runs WITHOUT sudo: if it exits 0 the step is already satisfied and we
 // skip `apply` entirely — so no password prompt on steady state. Only when
-// check fails (or is absent) does `apply` run via sudo (one prompt), wired
-// to the user's terminal. Optional `verify` runs WITHOUT sudo afterwards.
+// check fails (or is absent) does `apply` run via sudo (non-interactive
+// `sudo -n` when stdin is nil). Optional `verify` runs WITHOUT sudo afterwards.
 // Failures are logged, not fatal.
-func runSudoSteps(services []*alphasfile.Service, log *zlog.Logger) {
+func runSudoSteps(services []*alphasfile.Service, log *zlog.Logger, stdin io.Reader, out io.Writer) {
 	sh := func(snippet string, sudo bool) error {
-		var cmd *exec.Cmd
-		if sudo {
-			cmd = exec.Command("sudo", "/bin/sh", "-c", snippet)
-		} else {
-			cmd = exec.Command("/bin/sh", "-c", snippet)
-		}
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stderr // keep stdout clean for structured output
-		cmd.Stderr = os.Stderr
-		return cmd.Run()
+		return sudoCommand(snippet, sudo, stdin, out).Run()
 	}
 	for _, s := range services {
 		if s.Runtime == nil {
@@ -567,6 +634,26 @@ func runSudoSteps(services []*alphasfile.Service, log *zlog.Logger) {
 			}
 		}
 	}
+}
+
+func sudoCommand(snippet string, sudo bool, stdin io.Reader, out io.Writer) *exec.Cmd {
+	var cmd *exec.Cmd
+	if sudo {
+		if stdin == nil {
+			cmd = exec.Command("sudo", "-n", "/bin/sh", "-c", snippet)
+		} else {
+			cmd = exec.Command("sudo", "/bin/sh", "-c", snippet)
+		}
+	} else {
+		cmd = exec.Command("/bin/sh", "-c", snippet)
+	}
+	cmd.Stdin = stdin
+	if out == nil {
+		out = io.Discard
+	}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	return cmd
 }
 
 // waitAlphaGone blocks until nothing answers on sock and the workspace's

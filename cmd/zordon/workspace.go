@@ -6,14 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
+	"github.com/piotrkowalczuk/zordon/internal/control"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/source"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
@@ -243,9 +246,9 @@ func serviceSourceDirsFromMetas(metas []*alphasfile.ServiceMeta) []string {
 	return out
 }
 
-func runWorkspaceRm(log *zlog.Logger, args []string) error {
+func runWorkspaceRm(log *zlog.Logger, args []string, force bool, kc zlock.GlobalKeychain) error {
 	if len(args) < 1 {
-		return errors.New("usage: zordon workspace rm <name>")
+		return errors.New("usage: zordon workspace rm [--force] <name>")
 	}
 	name, err := invocation.ParseWorkspaceName(args[0])
 	if err != nil {
@@ -266,13 +269,54 @@ func runWorkspaceRm(log *zlog.Logger, args []string) error {
 	if dir.Missing() {
 		return fmt.Errorf("no such workspace %q", name.Name())
 	}
-	log.Warn("zordon", "removing workspace %q (run `zordon stop` from inside first if its alpha is up)", name.Name())
+	inv, err := ws.Invocation()
+	if err != nil {
+		return err
+	}
+	running, err := workspaceAlphaRunning(inv, kc)
+	if err != nil {
+		if !force {
+			return fmt.Errorf("cannot verify whether workspace %q alpha is stopped (%w); run `zordon stop` inside %s first, or pass --force", name.Name(), err, dir.String())
+		}
+		log.Warn("zordon", "removing workspace %q despite control socket probe error (--force): %v", name.Name(), err)
+	} else if running {
+		if !force {
+			return fmt.Errorf("workspace %q still has a running alpha; run `zordon stop` inside %s first, or pass --force", name.Name(), dir.String())
+		}
+		log.Warn("zordon", "removing workspace %q while its alpha is still running (--force)", name.Name())
+	}
 	if err := ws.Remove(); err != nil {
 		return err
 	}
 	log.Info("zordon", "removed %s", dir.String())
 	log.Info("zordon", "note: run `git worktree prune` in affected primaries to drop stale registrations")
 	return nil
+}
+
+func workspaceAlphaRunning(inv *invocation.InvocationState, kc zlock.GlobalKeychain) (bool, error) {
+	if kc.IsSet() && zfs.Exists(filepath.Join(inv.StateDir, "alpha.lock")) && kc.ForWorkspace(inv.StateDir).IsAlphaLockedBy(0) {
+		return true, nil
+	}
+	sock := inv.SocketPath()
+	fi, err := zfs.Lstat(sock)
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect control socket %s: %w", sock, err)
+	}
+	if fi.Mode()&fs.ModeSocket == 0 {
+		return false, nil
+	}
+	c, err := control.Dial(sock, 200*time.Millisecond)
+	if err == nil {
+		_ = c.Close()
+		return true, nil
+	}
+	if zfs.IsMissingErr(err) || errors.Is(err, syscall.ECONNREFUSED) {
+		return false, nil
+	}
+	return false, fmt.Errorf("probe control socket %s: %w", sock, err)
 }
 
 // runWorkspaceServiceAdd materializes additional service checkouts into an

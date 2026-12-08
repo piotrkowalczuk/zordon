@@ -2,12 +2,15 @@ package main
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/probe"
 	"github.com/piotrkowalczuk/zordon/internal/protocol"
+	"github.com/piotrkowalczuk/zordon/internal/zenv"
 )
 
 // The probe here points at a port nothing is listening on, so any state that
@@ -59,6 +62,86 @@ func TestServiceState_noReadiness(t *testing.T) {
 		t.Run(hint, func(t *testing.T) {
 			if got, want := serviceState(t.Context(), svc, status), "running pid=7 [ready]"; got != want {
 				t.Fatalf("serviceState() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestHealthErr_curatedEnv(t *testing.T) {
+	t.Setenv("ZORDON_STATUS_PROBE_SECRET", "do-not-leak")
+
+	envBinDir := t.TempDir()
+	envHelper := filepath.Join(envBinDir, "zordon-env-probe-helper")
+	if err := os.WriteFile(envHelper, []byte("#!/bin/sh\ntest -z \"${ZORDON_STATUS_PROBE_SECRET:-}\"\n"), 0o700); err != nil {
+		t.Fatalf("write env helper: %v", err)
+	}
+
+	runEnvBinDir := t.TempDir()
+	runEnvHelper := filepath.Join(runEnvBinDir, "zordon-runenv-probe-helper")
+	if err := os.WriteFile(runEnvHelper, []byte("#!/bin/sh\ntest -z \"${ZORDON_STATUS_PROBE_SECRET:-}\"\n"), 0o700); err != nil {
+		t.Fatalf("write runenv helper: %v", err)
+	}
+
+	serviceBinDir := t.TempDir()
+	serviceHelper := filepath.Join(serviceBinDir, "zordon-bindir-probe-helper")
+	if err := os.WriteFile(serviceHelper, []byte("#!/bin/sh\ntest -z \"${ZORDON_STATUS_PROBE_SECRET:-}\"\n"), 0o700); err != nil {
+		t.Fatalf("write bindir helper: %v", err)
+	}
+
+	cases := map[string]struct {
+		runtime *alphasfile.RuntimeConfig
+	}{
+		"default curated PATH hides host secret": {
+			runtime: &alphasfile.RuntimeConfig{
+				Name: "app",
+				Readiness: &probe.Probe{
+					Exec: &probe.ExecAction{
+						Command: []string{"sh", "-c", `test -z "${ZORDON_STATUS_PROBE_SECRET:-}" && test -n "$PATH"`},
+					},
+				},
+			},
+		},
+		"Runtime.Env PATH resolves helper and hides host secret": {
+			runtime: &alphasfile.RuntimeConfig{
+				Name: "app",
+				Env:  zenv.EnvironmentVariables{"PATH": envBinDir + ":/usr/bin:/bin"},
+				Readiness: &probe.Probe{
+					Exec: &probe.ExecAction{
+						Command: []string{"zordon-env-probe-helper"},
+					},
+				},
+			},
+		},
+		"Runtime.RunEnv PATH overrides Env PATH": {
+			runtime: &alphasfile.RuntimeConfig{
+				Name:   "app",
+				Env:    zenv.EnvironmentVariables{"PATH": envBinDir + ":/usr/bin:/bin"},
+				RunEnv: zenv.EnvironmentVariables{"PATH": runEnvBinDir + ":/usr/bin:/bin"},
+				Readiness: &probe.Probe{
+					Exec: &probe.ExecAction{
+						Command: []string{"zordon-runenv-probe-helper"},
+					},
+				},
+			},
+		},
+		"Runtime.BinDir is prepended to curated PATH": {
+			runtime: &alphasfile.RuntimeConfig{
+				Name:   "app",
+				BinDir: serviceBinDir,
+				Readiness: &probe.Probe{
+					Exec: &probe.ExecAction{
+						Command: []string{"zordon-bindir-probe-helper"},
+					},
+				},
+			},
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			svc := &alphasfile.Service{Toolchain: "go", Runtime: c.runtime}
+			if err := healthErr(t.Context(), svc); err != nil {
+				t.Fatalf("healthErr() = %v, want nil", err)
 			}
 		})
 	}

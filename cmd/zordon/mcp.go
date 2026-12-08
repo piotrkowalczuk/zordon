@@ -42,7 +42,7 @@ type commandToolInput struct {
 // client that launches zordon as a subprocess, HTTP for one that cannot. The
 // tool set is identical either way. Two tool families:
 //
-//   - command tools — one per zordon subcommand (except `mcp` itself),
+//   - command tools — one per zordon subcommand (except `mcp` and `sudo`),
 //     generated from the same ff tree the CLI uses, so the MCP surface can
 //     never drift from the CLI. Re-run in-process against capture buffers; the
 //     output is returned as the tool result and never touches the JSON-RPC
@@ -266,7 +266,7 @@ func hostOnly(hostport string) string {
 }
 
 func registerCommandTools(srv *mcp.Server, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig) {
-	root, _ := buildRootCommand(commandIO{Stdout: nil, Stderr: nil}) // introspection only
+	root, _ := buildRootCommand(commandIO{Stdin: nil, Stdout: nil, Stderr: nil}) // introspection only
 	for _, sub := range commandToolSubcommands(root) {
 		name := sub.Name
 		mcp.AddTool(srv, &mcp.Tool{
@@ -280,12 +280,13 @@ func registerCommandTools(srv *mcp.Server, zordonHome string, miseVersion tools.
 
 // commandToolSubcommands is the single source of truth for which subcommands
 // become MCP tools: every one except `mcp` itself (can't serve an MCP server as
-// a tool inside MCP). Keeping it a function lets a test pin the surface so the
-// tool list can never silently drift from the CLI.
+// a tool inside MCP) and `sudo` (privileged host commands must not be reachable
+// via MCP). Keeping it a function lets a test pin the surface so the tool list
+// can never silently drift from the CLI.
 func commandToolSubcommands(root *ff.Command) []*ff.Command {
 	var out []*ff.Command
 	for _, sub := range root.Subcommands {
-		if sub.Name == "mcp" {
+		if sub.Name == "mcp" || sub.Name == "sudo" {
 			continue
 		}
 		out = append(out, sub)
@@ -303,19 +304,40 @@ func commandToolDescription(sub *ff.Command) string {
 
 // runCommandTool re-runs one subcommand against capture buffers and returns its
 // output as text. Output stays in the buffers — it must never reach os.Stdout,
-// which is the JSON-RPC channel.
+// which is the JSON-RPC channel — and Stdin is nil so tool invocations never
+// inherit or compete with the MCP server's stdin.
 func runCommandTool(ctx context.Context, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig, name string, args []string) (*mcp.CallToolResult, any, error) {
+	if strings.EqualFold(name, "mcp") || strings.EqualFold(name, "sudo") {
+		return errorResult(fmt.Sprintf("error: subcommand %q is not available via MCP", name)), nil, nil
+	}
+
 	var out, errBuf bytes.Buffer
-	root, _ := buildRootCommand(commandIO{Stdout: &out, Stderr: &errBuf})
+	root, _ := buildRootCommand(commandIO{Stdin: nil, Stdout: &out, Stderr: &errBuf})
+	sub := findSubcommand(root, name)
+	if sub == nil {
+		return errorResult(fmt.Sprintf("error: unknown subcommand %q", name)), nil, nil
+	}
+	if err := validateMCPToolArgs(root, sub, args); err != nil {
+		return errorResult("error: " + err.Error()), nil, nil
+	}
 
 	argv := commandArgv(zordonHome, miseVersion, buildMaxCPU, agent, testCfg, name, args)
-	err := root.ParseAndRun(ctx, argv, ff.WithEnvVarPrefix("ZORDON"))
+	err := root.Parse(argv, ff.WithEnvVarPrefix("ZORDON"))
+	if err == nil {
+		if checkErr := verifyMCPRootFlagsUnchanged(root, zordonHome, miseVersion, buildMaxCPU, agent, testCfg); checkErr != nil {
+			err = checkErr
+		} else {
+			err = root.Run(ctx)
+		}
+	}
 
 	text := joinOutput(out.String(), errBuf.String())
 	isErr := false
 	switch {
 	case errors.Is(err, ff.ErrHelp), errors.Is(err, ff.ErrNoExec):
-		if sub := findSubcommand(root, name); sub != nil {
+		if sel := root.GetSelected(); sel != nil && sel != root {
+			text = joinOutput(text, ffhelp.Command(sel).String())
+		} else {
 			text = joinOutput(text, ffhelp.Command(sub).String())
 		}
 	case err != nil:
@@ -331,10 +353,158 @@ func runCommandTool(ctx context.Context, zordonHome string, miseVersion tools.Mi
 	}, nil, nil
 }
 
+// mcpDisallowedSubcommandFlags are subcommand-defined flags that pick host
+// binaries or host file paths and must stay under server control.
+var mcpDisallowedSubcommandFlags = map[string]bool{
+	"alpha":     true,
+	"alpha-log": true,
+}
+
+func validateMCPToolArgs(root, sub *ff.Command, args []string) error {
+	rootLong, rootShort := collectRootFlags(root)
+	cur := sub
+	ownLong, ownShort := collectOwnFlags(root, cur)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			// ff strips "--" and still matches the next arg against nested
+			// subcommands, so keep scanning when descending into one.
+			if i+1 < len(args) {
+				if child := findSubcommandFold(cur, args[i+1]); child != nil {
+					i++
+					cur = child
+					ownLong, ownShort = collectOwnFlags(root, cur)
+					continue
+				}
+			}
+			break
+		}
+		if arg == "" || arg[0] != '-' || arg == "-" {
+			if child := findSubcommandFold(cur, arg); child != nil {
+				cur = child
+				ownLong, ownShort = collectOwnFlags(root, cur)
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			flagName, _, _ := strings.Cut(arg[2:], "=")
+			if mcpDisallowedSubcommandFlags[flagName] {
+				return fmt.Errorf("flag --%s is not allowed in MCP tool arguments", flagName)
+			}
+			if rootLong[flagName] && !ownLong[flagName] {
+				return fmt.Errorf("root flag --%s cannot be set in MCP tool arguments", flagName)
+			}
+			continue
+		}
+		shortSpec, _, _ := strings.Cut(arg[1:], "=")
+		for _, r := range shortSpec {
+			if rootShort[r] && !ownShort[r] {
+				return fmt.Errorf("root flag -%c cannot be set in MCP tool arguments", r)
+			}
+		}
+	}
+	return nil
+}
+
+func verifyMCPRootFlagsUnchanged(root *ff.Command, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig) error {
+	if root.Flags == nil {
+		return nil
+	}
+	baseline, _ := buildRootCommand(commandIO{})
+	prefix := commandRootArgv(zordonHome, miseVersion, buildMaxCPU, agent, testCfg)
+	if err := ff.Parse(baseline.Flags, prefix, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+		return fmt.Errorf("verify MCP root flags: %w", err)
+	}
+	var changedErr error
+	_ = root.Flags.WalkFlags(func(f ff.Flag) error {
+		long, hasLong := f.GetLongName()
+		short, hasShort := f.GetShortName()
+		key := long
+		if !hasLong && hasShort {
+			key = string(short)
+		}
+		if key == "" || key == "help" || key == "h" {
+			return nil
+		}
+		bf, ok := baseline.Flags.GetFlag(key)
+		if !ok {
+			return nil
+		}
+		if f.GetValue() != bf.GetValue() || f.IsSet() != bf.IsSet() {
+			if hasLong {
+				changedErr = fmt.Errorf("root flag --%s cannot be overridden in MCP tool arguments", long)
+			} else {
+				changedErr = fmt.Errorf("root flag -%c cannot be overridden in MCP tool arguments", short)
+			}
+			return changedErr
+		}
+		return nil
+	})
+	return changedErr
+}
+
+func collectRootFlags(root *ff.Command) (map[string]bool, map[rune]bool) {
+	longs := map[string]bool{}
+	shorts := map[rune]bool{}
+	if root == nil || root.Flags == nil {
+		return longs, shorts
+	}
+	_ = root.Flags.WalkFlags(func(f ff.Flag) error {
+		if name, ok := f.GetLongName(); ok && name != "help" {
+			longs[name] = true
+		}
+		if r, ok := f.GetShortName(); ok && r != 'h' {
+			shorts[r] = true
+		}
+		return nil
+	})
+	return longs, shorts
+}
+
+func collectOwnFlags(root, cmd *ff.Command) (map[string]bool, map[rune]bool) {
+	longs := map[string]bool{}
+	shorts := map[rune]bool{}
+	if cmd == nil || cmd.Flags == nil {
+		return longs, shorts
+	}
+	_ = cmd.Flags.WalkFlags(func(f ff.Flag) error {
+		if root != nil && f.GetFlags() == root.Flags {
+			return nil
+		}
+		if name, ok := f.GetLongName(); ok {
+			longs[name] = true
+		}
+		if r, ok := f.GetShortName(); ok {
+			shorts[r] = true
+		}
+		return nil
+	})
+	return longs, shorts
+}
+
+func findSubcommandFold(parent *ff.Command, name string) *ff.Command {
+	if parent == nil {
+		return nil
+	}
+	for _, sub := range parent.Subcommands {
+		if strings.EqualFold(sub.Name, name) {
+			return sub
+		}
+	}
+	return nil
+}
+
 // commandArgv reconstructs the root flags the MCP server itself resolved so the
 // rebuilt tree sees the same home / test-harness context, then appends the
 // subcommand and its tool args.
 func commandArgv(zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig, name string, args []string) []string {
+	argv := commandRootArgv(zordonHome, miseVersion, buildMaxCPU, agent, testCfg)
+	argv = append(argv, name)
+	return append(argv, args...)
+}
+
+func commandRootArgv(zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig) []string {
 	var argv []string
 	if zordonHome != "" {
 		argv = append(argv, "--home", zordonHome)
@@ -354,8 +524,7 @@ func commandArgv(zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU b
 			argv = append(argv, "--test-log", testCfg.LogPath)
 		}
 	}
-	argv = append(argv, name)
-	return append(argv, args...)
+	return argv
 }
 
 func registerProvisionTools(ctx context.Context, srv *mcp.Server, log *zlog.Logger, zordonHome string, kc zlock.GlobalKeychain, testCfg alphasfile.TestConfig) {

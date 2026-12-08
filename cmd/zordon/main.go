@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/control"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/parentwatch"
+	"github.com/piotrkowalczuk/zordon/internal/probe"
 	"github.com/piotrkowalczuk/zordon/internal/protocol"
 	"github.com/piotrkowalczuk/zordon/internal/ring"
 	"github.com/piotrkowalczuk/zordon/internal/summary"
@@ -48,10 +50,11 @@ type failure struct {
 	err     string
 }
 
-// commandIO is where the command tree writes. main wires it to the process
-// stdio; the MCP server swaps in buffers to capture a command's output as a
-// tool result instead of letting it leak onto the JSON-RPC stdout channel.
+// commandIO is where the command tree reads/writes. main wires it to the
+// process stdio; the MCP server sets Stdin to nil and swaps in buffers so tool
+// invocations never inherit the JSON-RPC stdio channels.
 type commandIO struct {
+	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 }
@@ -72,7 +75,7 @@ func main() {
 		return
 	}
 
-	rootCmd, agent := buildRootCommand(commandIO{Stdout: os.Stdout, Stderr: os.Stderr})
+	rootCmd, agent := buildRootCommand(commandIO{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
 
 	err := rootCmd.ParseAndRun(context.Background(), os.Args[1:],
 		ff.WithEnvVarPrefix("ZORDON"))
@@ -220,7 +223,7 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 			if err != nil {
 				return err
 			}
-			return runSudo(ctx, zlog.New(stdio.Stderr, *agent), zordonHome, kc, testCfg())
+			return runSudo(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdin, stdio.Stderr, zordonHome, kc, testCfg())
 		},
 	}
 
@@ -260,13 +263,18 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		},
 	}
 	wsRmFlags := ff.NewFlagSet("rm").SetParent(wsFlags)
+	wsRmForce := wsRmFlags.Bool('f', "force", "remove the workspace even if its alpha is still running")
 	wsRmCmd := &ff.Command{
 		Name:      "rm",
-		Usage:     "zordon workspace rm <name>",
+		Usage:     "zordon workspace rm [--force] <name>",
 		ShortHelp: "remove a workspace directory",
-		Flags:     wsRmFlags,
+		Flags:     withoutEnvFlags(wsRmFlags, "force"),
 		Exec: func(ctx context.Context, args []string) error {
-			return runWorkspaceRm(zlog.New(stdio.Stderr, *agent), args)
+			_, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
+			return runWorkspaceRm(zlog.New(stdio.Stderr, *agent), args, *wsRmForce, kc)
 		},
 	}
 	// workspace service add/rm: manage individual service checkouts inside an
@@ -812,36 +820,29 @@ func fmtDur(ms int64) string {
 	return fmt.Sprintf("%.2fs", float64(ms)/1000)
 }
 
-// pinnedFiles holds *os.File handles that must live for the rest of
-// the zordon process. Without this, the runtime's *os.File finalizer
-// would Close any fd whose only reference is a local variable that
-// went out of scope — which would prematurely close parent-watch pipe
-// write ends and trip a false-positive death signal on the alpha side.
-var pinnedFiles []*os.File
-
-func keepAlive(f *os.File) { pinnedFiles = append(pinnedFiles, f) }
-
-func spawnAlpha(alphaBin, alphaLog, sock, zordonHome string, timeout time.Duration, verbose bool, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, log *zlog.Logger, extraEnv map[string]string) error {
+// spawnAlpha starts alpha in workDir, waits for READY=1 on its handshake pipe,
+// and returns a release function that closes the parent-death pipe write end.
+// Callers must invoke release once bringup or teardown finishes; alpha releases
+// its parentwatch lifeline right before sending EventDone, so closing after
+// pushConfigure/pushClean never triggers a false parent-death shutdown and
+// avoids leaking file descriptors across long-lived MCP sessions.
+func spawnAlpha(alphaBin, alphaLog, sock, workDir, zordonHome string, timeout time.Duration, verbose bool, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, log *zlog.Logger, extraEnv map[string]string) (func(), error) {
 	logf := func(format string, a ...any) { log.Info("zordon", format, a...) }
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
-		return fmt.Errorf("pipe: %w", err)
+		return nil, fmt.Errorf("pipe: %w", err)
 	}
-	// Second pipe: parent-death watch. alpha holds the read end and
-	// blocks on it until it has signalled READY. If zordon (this
-	// process) dies BEFORE alpha reaches READY — SIGKILL/OOM included —
-	// the kernel closes parentW automatically, alpha sees EOF and runs
-	// graceful shutdown. After alpha signals READY it Stop()s the watch
-	// and detaches: zordon is free to exit on its own, which closes
-	// parentW; the now-dropped watch ignores it.
 	parentR, parentW, err := parentwatch.Pipe()
 	if err != nil {
-		readyR.Close()
-		readyW.Close()
-		return fmt.Errorf("parent pipe: %w", err)
+		_ = readyR.Close()
+		_ = readyW.Close()
+		return nil, fmt.Errorf("parent pipe: %w", err)
 	}
 
 	cmd := exec.Command(alphaBin, alphaRunArgs(sock, alphaLog, zordonHome, miseVersion, buildMaxCPU)...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
 	cmd.ExtraFiles = []*os.File{readyW}
 	cmd.Env = append(os.Environ(), "ZORDON_READY_FD="+strconv.Itoa(2+len(cmd.ExtraFiles)))
 	parentwatch.Attach(cmd, parentR, "ZORDON_PARENT_FD")
@@ -851,29 +852,22 @@ func spawnAlpha(alphaBin, alphaLog, sock, zordonHome string, timeout time.Durati
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
-		readyR.Close()
-		readyW.Close()
-		parentR.Close()
-		parentW.Close()
-		return fmt.Errorf("start alpha: %w", err)
+		_ = readyR.Close()
+		_ = readyW.Close()
+		_ = parentR.Close()
+		_ = parentW.Close()
+		return nil, fmt.Errorf("start alpha: %w", err)
 	}
 	logf("spawned alpha pid=%d log=%s", cmd.Process.Pid, alphaLog)
-	readyW.Close()
-	// alpha dup'd its own copy of parentR at Start; drop ours so only
-	// alpha holds a read end (kernel-closed when alpha exits — not
-	// that anything observes that side).
-	parentR.Close()
-	// parentW is intentionally NOT closed here. We let zordon's normal
-	// process exit close it; that final close is exactly the EOF alpha
-	// is watching for during its pre-READY window. Once alpha calls
-	// Stop after READY, the close has no observable effect.
-	//
-	// Pin parentW so Go's GC doesn't run *os.File's finalizer (which
-	// would Close the fd) just because we have no further references
-	// to it in this function. spawnAlpha may run multiple times in a
-	// federation chain — every parent-watch pipe is pinned for the
-	// rest of zordon's life.
-	keepAlive(parentW)
+	_ = readyW.Close()
+	_ = parentR.Close()
+
+	var closeOnce sync.Once
+	releaseParent := func() {
+		closeOnce.Do(func() {
+			_ = parentW.Close()
+		})
+	}
 
 	readyCh := make(chan struct{})
 	errCh := make(chan error, 1)
@@ -885,18 +879,21 @@ func spawnAlpha(alphaBin, alphaLog, sock, zordonHome string, timeout time.Durati
 	select {
 	case <-readyCh:
 		logf("alpha ready (pid=%d)", cmd.Process.Pid)
-		return nil
+		return releaseParent, nil
 	case err := <-errCh:
+		releaseParent()
 		_ = cmd.Process.Kill()
-		return err
+		return nil, err
 	case err := <-waitCh:
+		releaseParent()
 		if err == nil {
-			return errors.New("alpha exited before READY")
+			return nil, errors.New("alpha exited before READY")
 		}
-		return fmt.Errorf("alpha exited before READY: %w", err)
+		return nil, fmt.Errorf("alpha exited before READY: %w", err)
 	case <-time.After(timeout):
+		releaseParent()
 		_ = cmd.Process.Kill()
-		return fmt.Errorf("timed out after %s waiting for READY", timeout)
+		return nil, fmt.Errorf("timed out after %s waiting for READY", timeout)
 	}
 }
 
@@ -1082,13 +1079,33 @@ func liveHealth(ctx context.Context, s *alphasfile.Service) string {
 	return " [ready]"
 }
 
+const defaultProbePath = "/usr/local/bin:/usr/bin:/bin"
+
 func healthErr(ctx context.Context, s *alphasfile.Service) error {
 	if s.Runtime == nil || s.Runtime.Readiness == nil {
 		return nil
 	}
 	pctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	return s.Runtime.Readiness.Check(pctx)
+	return s.Runtime.Readiness.CheckWithOptions(pctx, probe.Options{BaseEnv: probeBaseEnv(s.Runtime)})
+}
+
+func probeBaseEnv(rt *alphasfile.RuntimeConfig) []string {
+	pathVal := ""
+	if rt != nil {
+		if v := rt.RunEnv["PATH"]; v != "" {
+			pathVal = v
+		} else if v := rt.Env["PATH"]; v != "" {
+			pathVal = v
+		}
+	}
+	if pathVal == "" {
+		pathVal = defaultProbePath
+	}
+	if rt != nil && rt.BinDir != "" {
+		pathVal = rt.BinDir + string(zfs.PathListSeparator) + pathVal
+	}
+	return []string{"PATH=" + pathVal}
 }
 
 func runStop(ctx context.Context, log *zlog.Logger, zordonHome string, kc zlock.GlobalKeychain, testCfg alphasfile.TestConfig) error {

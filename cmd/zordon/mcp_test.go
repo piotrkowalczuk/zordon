@@ -2,14 +2,18 @@ package main
 
 import (
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/peterbourgon/ff/v4"
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/buildquota"
+	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/tools"
+	"github.com/piotrkowalczuk/zordon/internal/zfs"
 )
 
 func TestRootCommand_buildMaxCPUFlagAndEnv(t *testing.T) {
@@ -46,8 +50,9 @@ func TestRootCommand_miseVersionFlagValidation(t *testing.T) {
 }
 
 // TestCommandToolSubcommands pins the MCP command surface to the CLI surface:
-// every subcommand except `mcp` becomes a tool. If a command is added or
-// removed, this fails so the author confirms the MCP surface intentionally.
+// every subcommand except `mcp` and `sudo` becomes a tool. If a command is
+// added or removed, this fails so the author confirms the MCP surface
+// intentionally.
 func TestCommandToolSubcommands(t *testing.T) {
 	root, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
 
@@ -61,14 +66,20 @@ func TestCommandToolSubcommands(t *testing.T) {
 		t.Fatalf("subcommands = %v; want %v (update the MCP surface intentionally)", all, wantAll)
 	}
 
-	var tools []string
+	var toolNames []string
 	for _, s := range commandToolSubcommands(root) {
-		tools = append(tools, s.Name)
+		toolNames = append(toolNames, s.Name)
 	}
-	slices.Sort(tools)
-	wantTools := []string{"clean", "get", "pkg", "plan", "start", "status", "stop", "sudo", "workspace"}
-	if !slices.Equal(tools, wantTools) {
-		t.Errorf("command tools = %v; want %v (mcp excluded)", tools, wantTools)
+	slices.Sort(toolNames)
+	wantTools := []string{"clean", "get", "pkg", "plan", "start", "status", "stop", "workspace"}
+	if !slices.Equal(toolNames, wantTools) {
+		t.Errorf("command tools = %v; want %v (mcp and sudo excluded)", toolNames, wantTools)
+	}
+	if slices.Contains(toolNames, "sudo") {
+		t.Error("commandToolSubcommands must not expose sudo")
+	}
+	if slices.Contains(toolNames, "mcp") {
+		t.Error("commandToolSubcommands must not expose mcp")
 	}
 }
 
@@ -189,4 +200,157 @@ func TestAlphaRunArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunCommandTool_rejectsSudoAndMCP(t *testing.T) {
+	home := t.TempDir()
+	for _, name := range []string{"sudo", "mcp"} {
+		t.Run(name, func(t *testing.T) {
+			res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, name, nil)
+			if err != nil {
+				t.Fatalf("runCommandTool(%q) protocol error = %v", name, err)
+			}
+			if !res.IsError {
+				t.Fatalf("runCommandTool(%q) IsError = false, want true; text=%q", name, mcpResultText(res))
+			}
+		})
+	}
+}
+
+func TestRunCommandTool_rejectsRootAndAlphaFlags(t *testing.T) {
+	serverHome := t.TempDir()
+	evilHome := filepath.Join(t.TempDir(), "evil-home")
+
+	cases := map[string]struct {
+		name     string
+		args     []string
+		wantFlag string
+	}{
+		"status --home":              {name: "status", args: []string{"--home", evilHome}, wantFlag: "--home"},
+		"status --home=":             {name: "status", args: []string{"--home=" + evilHome}, wantFlag: "--home"},
+		"start --alpha":              {name: "start", args: []string{"--alpha", "/bin/sh"}, wantFlag: "--alpha"},
+		"start --alpha=":             {name: "start", args: []string{"--alpha=/bin/sh"}, wantFlag: "--alpha"},
+		"start --alpha-log":          {name: "start", args: []string{"--alpha-log", "/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"start --alpha-log=":         {name: "start", args: []string{"--alpha-log=/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"stop --clean --alpha":       {name: "stop", args: []string{"--clean", "--alpha", "/bin/sh"}, wantFlag: "--alpha"},
+		"clean --alpha-log=":         {name: "clean", args: []string{"--alpha-log=/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"status --test-harness":      {name: "status", args: []string{"--test-harness"}, wantFlag: "--test-harness"},
+		"status --test-harness=true": {name: "status", args: []string{"--test-harness=true"}, wantFlag: "--test-harness"},
+		"status --test-log":          {name: "status", args: []string{"--test-log", "/tmp/pwn.log"}, wantFlag: "--test-log"},
+		"status --test-log=":         {name: "status", args: []string{"--test-log=/tmp/pwn.log"}, wantFlag: "--test-log"},
+		"status --agent":             {name: "status", args: []string{"--agent"}, wantFlag: "--agent"},
+		"start --mise.version":       {name: "start", args: []string{"--mise.version", "2026.10.4"}, wantFlag: "--mise.version"},
+		"start --mise.version=":      {name: "start", args: []string{"--mise.version=2026.10.4"}, wantFlag: "--mise.version"},
+		"start --build.maxcpu":       {name: "start", args: []string{"--build.maxcpu", "1"}, wantFlag: "--build.maxcpu"},
+		"start --build.maxcpu=":      {name: "start", args: []string{"--build.maxcpu=1"}, wantFlag: "--build.maxcpu"},
+		"status --verbose":           {name: "status", args: []string{"--verbose"}, wantFlag: "--verbose"},
+		"status -v":                  {name: "status", args: []string{"-v"}, wantFlag: "-v"},
+		"status -v=true":             {name: "status", args: []string{"-v=true"}, wantFlag: "-v"},
+		"status --format=json":       {name: "status", args: []string{"--format=json"}, wantFlag: "--format"},
+		"workspace rm --home":        {name: "workspace", args: []string{"rm", "--home", evilHome, "feat"}, wantFlag: "--home"},
+		"workspace rm --home=":       {name: "workspace", args: []string{"rm", "--home=" + evilHome, "feat"}, wantFlag: "--home"},
+		"workspace -- rm --home":     {name: "workspace", args: []string{"--", "rm", "--home", evilHome, "feat"}, wantFlag: "--home"},
+		"workspace RM --home":        {name: "workspace", args: []string{"RM", "--home", evilHome, "feat"}, wantFlag: "--home"},
+		"workspace rm -fv":           {name: "workspace", args: []string{"rm", "-fv", "feat"}, wantFlag: "-v"},
+		"workspace service add home": {name: "workspace", args: []string{"service", "add", "--workspace", "feat", "--home", evilHome, "api"}, wantFlag: "--home"},
+		"start --services then home": {name: "start", args: []string{"--services", "web", "--home", evilHome}, wantFlag: "--home"},
+		"start --pull then home":     {name: "start", args: []string{"--pull", "--home", evilHome}, wantFlag: "--home"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			res, _, err := runCommandTool(t.Context(), serverHome, "", 0, false, alphasfile.TestConfig{}, c.name, c.args)
+			if err != nil {
+				t.Fatalf("runCommandTool(%q, %v) protocol error = %v", c.name, c.args, err)
+			}
+			text := mcpResultText(res)
+			if !res.IsError {
+				t.Fatalf("runCommandTool(%q, %v) IsError = false, want true; text=%q", c.name, c.args, text)
+			}
+			if !strings.Contains(text, c.wantFlag) {
+				t.Errorf("runCommandTool(%q, %v) text = %q, want mention of %q", c.name, c.args, text, c.wantFlag)
+			}
+			if zfs.Exists(evilHome) {
+				t.Fatalf("evil home %s was created despite rejection", evilHome)
+			}
+		})
+	}
+}
+
+func TestRunCommandTool_allowsHelpAndSubcommandFlags(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, ".zordon")
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+sysenv = []
+service "go" "app" {
+  package = "example.com/app@v0.0.0"
+}
+`)
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feat"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create workspace: %v", err)
+	}
+	t.Chdir(root)
+
+	helpCases := map[string]struct {
+		name string
+		args []string
+		want string
+	}{
+		"status -h":       {name: "status", args: []string{"-h"}, want: "zordon status"},
+		"start --help":    {name: "start", args: []string{"--help"}, want: "zordon start"},
+		"workspace rm -h": {name: "workspace", args: []string{"rm", "-h"}, want: "--force"},
+	}
+	for hint, c := range helpCases {
+		t.Run(hint, func(t *testing.T) {
+			res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, c.name, c.args)
+			if err != nil {
+				t.Fatalf("runCommandTool protocol error = %v", err)
+			}
+			text := mcpResultText(res)
+			if res.IsError {
+				t.Fatalf("runCommandTool(%q, %v) IsError = true; text=%q", c.name, c.args, text)
+			}
+			if !strings.Contains(text, c.want) {
+				t.Errorf("help text = %q, want %q", text, c.want)
+			}
+		})
+	}
+
+	t.Run("plan --services flag works", func(t *testing.T) {
+		res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "plan", []string{"--services", "app"})
+		if err != nil {
+			t.Fatalf("runCommandTool protocol error = %v", err)
+		}
+		text := mcpResultText(res)
+		if res.IsError {
+			t.Fatalf("plan --services app errored: %s", text)
+		}
+		if !strings.Contains(text, `service "go" "app"`) {
+			t.Errorf("plan output = %q, want service block", text)
+		}
+	})
+
+	t.Run("workspace rm --force works", func(t *testing.T) {
+		res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "workspace", []string{"rm", "--force", "feat"})
+		if err != nil {
+			t.Fatalf("runCommandTool protocol error = %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("workspace rm --force errored: %s", mcpResultText(res))
+		}
+		if ws.Exists() {
+			t.Fatal("workspace still exists after workspace rm --force")
+		}
+	})
+}
+
+func mcpResultText(res *mcp.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+	return b.String()
 }

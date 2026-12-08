@@ -249,15 +249,17 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 	}
 	// The socket lives in inv.TmpDir ($TMPDIR/zordon-<FsHash>); alpha can't
 	// bind into a missing directory.
-	if err := zfs.EnsureSharedDir(inv.TmpDir); err != nil {
+	if err := zfs.EnsurePrivateDir(inv.TmpDir); err != nil {
 		return nil, fmt.Errorf("mkdir tmp dir: %w", err)
 	}
 
 	ctxLevel, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	if err := spawnAlpha(cfg.alphaBin, levelLog, sock, cfg.zordonHome, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env); err != nil {
+	releaseParent, err := spawnAlpha(cfg.alphaBin, levelLog, sock, inv.Dir, cfg.zordonHome, cfg.timeout, cfg.verbose, cfg.miseVersion, cfg.buildMaxCPU, log, inv.Env)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", lvl.afPath, err)
 	}
+	defer releaseParent()
 	if err := control.WaitListening(ctxLevel, sock); err != nil {
 		return nil, fmt.Errorf("%s: waiting for alpha socket: %w", lvl.afPath, err)
 	}
