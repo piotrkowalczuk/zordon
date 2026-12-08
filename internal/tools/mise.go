@@ -67,36 +67,53 @@ import (
 // the path so the caller controls the convention.
 func ResolveDataDir(from, defaultDataDir, tool, version string) string {
 	tool = miseToolName(tool)
-	if !isSafeSegment(tool) || !isSafeSegment(version) {
+	if !isSafeSegment(tool) || !isSafeSegment(version) || from == "" || defaultDataDir == "" {
 		return defaultDataDir
 	}
-	// When defaultDataDir uses the standard `<root>/.zordon/toolchain` layout,
-	// bound walk-up at `<root>` so project subdirs under `<root>` can override
-	// without ever climbing above `<root>`.
-	bound := filepath.Clean(filepath.Dir(defaultDataDir))
-	if filepath.Base(bound) == ".zordon" {
-		bound = filepath.Dir(bound)
+	absDefault, err := filepath.Abs(defaultDataDir)
+	if err != nil {
+		return defaultDataDir
 	}
-	dir := filepath.Clean(from)
+	// Resolve defaultDataDir's parent before checking for `.zordon` so a
+	// symlinked $HOME or ZORDON_HOME bounds the physical walk consistently.
+	realBound, err := zfs.EvalExisting(filepath.Dir(absDefault))
+	if err != nil {
+		return defaultDataDir
+	}
+	if filepath.Base(realBound) == ".zordon" {
+		realBound = filepath.Dir(realBound)
+	}
+	absFrom, err := filepath.Abs(from)
+	if err != nil {
+		return defaultDataDir
+	}
+	realDir, err := zfs.EvalExisting(absFrom)
+	if err != nil {
+		return defaultDataDir
+	}
 	for {
-		if !zfs.Within(bound, dir) {
+		if !zfs.Within(realBound, realDir) {
 			return defaultDataDir
 		}
-		if ww, err := zfs.IsWorldWritableDir(dir); err == nil && ww {
+		if ww, err := zfs.IsWorldWritableDir(realDir); err != nil || ww {
 			return defaultDataDir
 		}
-		candidate := filepath.Join(dir, ".zordon", "toolchain")
-		if zfs.Exists(filepath.Join(candidate, "installs", tool, version)) {
-			return candidate
-		}
-		if dir == bound {
+		candidate := filepath.Join(realDir, ".zordon", "toolchain")
+		installPath := filepath.Join(candidate, "installs", tool, version)
+		if _, err := zfs.Stat(installPath); err == nil {
+			if realCand, ok := trustedToolchainDir(candidate, installPath, realBound); ok {
+				return realCand
+			}
 			return defaultDataDir
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
+		if realDir == realBound {
 			return defaultDataDir
 		}
-		dir = parent
+		parent := filepath.Dir(realDir)
+		if parent == realDir {
+			return defaultDataDir
+		}
+		realDir = parent
 	}
 }
 
@@ -302,6 +319,42 @@ func miseToolName(lang string) string {
 		return "node"
 	}
 	return lang
+}
+
+func trustedToolchainDir(candidate, installPath, realBound string) (string, bool) {
+	info, err := zfs.Stat(candidate)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	realCand, err := zfs.EvalExisting(candidate)
+	if err != nil || !zfs.Within(realBound, realCand) {
+		return "", false
+	}
+	owned, err := zfs.OwnedByCurrentUser(candidate)
+	if err != nil || !owned {
+		return "", false
+	}
+	if ww, err := zfs.IsWorldWritableDir(realCand); err != nil || ww {
+		return "", false
+	}
+	realCandParent := filepath.Dir(realCand)
+	if ww, err := zfs.IsWorldWritableDir(realCandParent); err != nil || ww {
+		return "", false
+	}
+	if candParent := filepath.Dir(candidate); candParent != realCandParent {
+		if ww, err := zfs.IsWorldWritableDir(candParent); err != nil || ww {
+			return "", false
+		}
+	}
+	realInstall, err := zfs.EvalExisting(installPath)
+	if err != nil || !zfs.Within(realBound, realInstall) {
+		return "", false
+	}
+	ownedInstall, err := zfs.OwnedByCurrentUser(installPath)
+	if err != nil || !ownedInstall {
+		return "", false
+	}
+	return realCand, true
 }
 
 // isolatedEnv returns the env-var slice that pins mise to a zordon-

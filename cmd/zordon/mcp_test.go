@@ -386,6 +386,73 @@ service "go" "app" {
 	}
 }
 
+func TestValidateMCPToolArgs_boolLikeFlags(t *testing.T) {
+	root, _ := buildRootCommand(commandIO{})
+	startCmd := findSubcommand(root, "start")
+	if startCmd == nil {
+		t.Fatal("start subcommand not found")
+	}
+
+	rejectCases := map[string]struct {
+		args     []string
+		wantFlag string
+	}{
+		"failfast followed by --alpha": {
+			args:     []string{"--failfast", "--alpha", "/bin/sh"},
+			wantFlag: "--alpha",
+		},
+		"pull followed by --home": {
+			args:     []string{"--pull", "--home", "/evil"},
+			wantFlag: "--home",
+		},
+		"failfast before --services -- bypass": {
+			args:     []string{"--failfast", "--services", "--", "--alpha", "/bin/sh"},
+			wantFlag: "--alpha",
+		},
+		"failfast explicit bool then --alpha": {
+			args:     []string{"--failfast", "false", "--alpha", "/bin/sh"},
+			wantFlag: "--alpha",
+		},
+		"failfast empty eq then --alpha": {
+			args:     []string{"--failfast=", "--alpha", "/bin/sh"},
+			wantFlag: "--alpha",
+		},
+		"pull empty eq then --home": {
+			args:     []string{"--pull=", "--home", "/evil"},
+			wantFlag: "--home",
+		},
+	}
+
+	for hint, c := range rejectCases {
+		t.Run("reject "+hint, func(t *testing.T) {
+			err := validateMCPToolArgs(root, startCmd, c.args)
+			if err == nil {
+				t.Fatalf("validateMCPToolArgs(start, %v) = nil; want error mentioning %q", c.args, c.wantFlag)
+			}
+			if !strings.Contains(err.Error(), c.wantFlag) {
+				t.Errorf("validateMCPToolArgs(start, %v) err = %q; want mention of %q", c.args, err.Error(), c.wantFlag)
+			}
+		})
+	}
+
+	allowCases := map[string][]string{
+		"failfast before -- and positional -v":    {"--failfast", "--", "-v"},
+		"pull before -- and positional --home":    {"--pull", "--", "--home"},
+		"failfast empty eq before -- and -v":      {"--failfast=", "--", "-v"},
+		"failfast explicit false before -- -v":    {"--failfast", "false", "--", "-v"},
+		"pull explicit true before -- --home":     {"--pull", "true", "--", "--home"},
+		"pull explicit srv value before -- --all": {"--pull=srv", "--", "--home"},
+	}
+
+	for hint, args := range allowCases {
+		t.Run("allow "+hint, func(t *testing.T) {
+			if err := validateMCPToolArgs(root, startCmd, args); err != nil {
+				t.Fatalf("validateMCPToolArgs(start, %v) = %v; want nil", args, err)
+			}
+		})
+	}
+}
+
 func TestVerifyMCPFlagsUnchanged_rejectsDisallowedSubcommandFlagsPostParse(t *testing.T) {
 	home := t.TempDir()
 	cases := map[string]struct {

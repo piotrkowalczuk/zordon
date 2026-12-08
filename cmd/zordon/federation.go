@@ -157,13 +157,18 @@ func containsResolvedPath(paths []string, target string) bool {
 	if slices.Contains(paths, target) {
 		return true
 	}
-	realTarget, err := zfs.EvalExisting(target)
-	if err != nil {
-		return false
-	}
+	targetInfo, targetStatErr := zfs.Stat(target)
+	realTarget, targetEvalErr := zfs.EvalExisting(target)
 	for _, p := range paths {
-		if realP, err := zfs.EvalExisting(p); err == nil && realP == realTarget {
-			return true
+		if targetStatErr == nil {
+			if pInfo, err := zfs.Stat(p); err == nil && zfs.SameFile(targetInfo, pInfo) {
+				return true
+			}
+		}
+		if targetEvalErr == nil {
+			if realP, err := zfs.EvalExisting(p); err == nil && realP == realTarget {
+				return true
+			}
 		}
 	}
 	return false

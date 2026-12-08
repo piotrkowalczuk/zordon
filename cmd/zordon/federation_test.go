@@ -298,6 +298,57 @@ func TestDiscoverChain_rejectsWorldWritableParent(t *testing.T) {
 	}
 }
 
+func TestContainsResolvedPath(t *testing.T) {
+	dir := t.TempDir()
+	orig := filepath.Join(dir, invocation.AlphasfileName)
+	other := filepath.Join(dir, "OtherAlphasfile")
+	mustWrite(t, orig, "sysenv = []\n")
+	mustWrite(t, other, "sysenv = []\n")
+
+	sym := filepath.Join(dir, "Alphasfile.sym")
+	if err := zfs.Symlink(orig, sym); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	hard := filepath.Join(dir, "Alphasfile.hard")
+	if err := os.Link(orig, hard); err != nil {
+		t.Fatalf("hardlink: %v", err)
+	}
+	dirLink := filepath.Join(t.TempDir(), "dir-link")
+	if err := zfs.Symlink(dir, dirLink); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+
+	if !containsResolvedPath([]string{orig}, orig) {
+		t.Error("exact match = false, want true")
+	}
+	if !containsResolvedPath([]string{orig}, sym) {
+		t.Error("symlink match = false, want true")
+	}
+	if !containsResolvedPath([]string{orig}, hard) {
+		t.Error("hardlink match (SameFile) = false, want true")
+	}
+	if containsResolvedPath([]string{orig}, other) {
+		t.Error("distinct file = true, want false")
+	}
+	if !containsResolvedPath([]string{filepath.Join(dir, "missing")}, filepath.Join(dirLink, "missing")) {
+		t.Error("missing file via symlinked parent = false, want true")
+	}
+	if containsResolvedPath([]string{filepath.Join(dir, "missing-a")}, filepath.Join(dir, "missing-b")) {
+		t.Error("distinct missing files = true, want false")
+	}
+
+	// On case-insensitive filesystems (e.g. macOS APFS), case variants refer to
+	// the same inode even though lexical/resolved spellings differ.
+	caseVariant := filepath.Join(dir, strings.ToLower(invocation.AlphasfileName))
+	if origInfo, err := zfs.Stat(orig); err == nil {
+		if varInfo, err := zfs.Stat(caseVariant); err == nil && zfs.SameFile(origInfo, varInfo) {
+			if !containsResolvedPath([]string{orig}, caseVariant) {
+				t.Errorf("case-variant match (%q vs %q) = false, want true", orig, caseVariant)
+			}
+		}
+	}
+}
+
 func TestSpawnAlpha_workDirAndParentPipeCleanup(t *testing.T) {
 	scriptDir := t.TempDir()
 	fakeAlpha := filepath.Join(scriptDir, "fake-alpha")

@@ -20,7 +20,7 @@ import (
 // shadow the global cache.
 
 func TestResolveDataDir_walkUpFindsNearestExisting(t *testing.T) {
-	home := t.TempDir()
+	home := realTempDir(t)
 	project := filepath.Join(home, "work", "proj")
 	deep := filepath.Join(project, "sub", "deeper")
 	if err := os.MkdirAll(deep, 0o755); err != nil {
@@ -40,7 +40,7 @@ func TestResolveDataDir_walkUpFindsNearestExisting(t *testing.T) {
 func TestResolveDataDir_innerOverridesOuter(t *testing.T) {
 	// Two levels of override: home has 1.25.6, project also has 1.25.6.
 	// The closer (project) wins.
-	home := t.TempDir()
+	home := realTempDir(t)
 	project := filepath.Join(home, "work", "proj")
 	if err := os.MkdirAll(project, 0o755); err != nil {
 		t.Fatal(err)
@@ -287,6 +287,166 @@ func TestResolveDataDir_outsideBoundDoesNotWalkUp(t *testing.T) {
 	}
 }
 
+func TestResolveDataDir_rejectsSymlinkedToolchainOutsideBoundOrWorldWritable(t *testing.T) {
+	t.Run("toolchain symlink outside bound", func(t *testing.T) {
+		root := realTempDir(t)
+		home := filepath.Join(root, "home")
+		proj := filepath.Join(home, "work", "proj")
+		mustMkdir(t, filepath.Join(proj, ".zordon"))
+
+		outsideWW := filepath.Join(root, "attacker-ww")
+		outsideTC := filepath.Join(outsideWW, "toolchain")
+		mustMkdir(t, filepath.Join(outsideTC, "installs", "go", "1.25.6"))
+		if err := os.Chmod(outsideWW, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(outsideWW, 0o700) })
+
+		if err := os.Symlink(outsideTC, filepath.Join(proj, ".zordon", "toolchain")); err != nil {
+			t.Fatal(err)
+		}
+
+		defaultDD := filepath.Join(home, ".zordon", "toolchain")
+		if got := ResolveDataDir(proj, defaultDD, "go", "1.25.6"); got != defaultDD {
+			t.Errorf("ResolveDataDir = %s; want defaultDataDir %s", got, defaultDD)
+		}
+	})
+
+	t.Run("toolchain symlink to world-writable parent inside bound", func(t *testing.T) {
+		root := realTempDir(t)
+		home := filepath.Join(root, "home")
+		proj := filepath.Join(home, "work", "proj")
+		mustMkdir(t, filepath.Join(proj, ".zordon"))
+
+		wwParent := filepath.Join(home, "shared-ww")
+		targetTC := filepath.Join(wwParent, "toolchain")
+		mustMkdir(t, filepath.Join(targetTC, "installs", "go", "1.25.6"))
+		if err := os.Chmod(wwParent, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(wwParent, 0o700) })
+
+		if err := os.Symlink(targetTC, filepath.Join(proj, ".zordon", "toolchain")); err != nil {
+			t.Fatal(err)
+		}
+
+		defaultDD := filepath.Join(home, ".zordon", "toolchain")
+		if got := ResolveDataDir(proj, defaultDD, "go", "1.25.6"); got != defaultDD {
+			t.Errorf("ResolveDataDir = %s; want defaultDataDir %s", got, defaultDD)
+		}
+	})
+
+	t.Run("world-writable toolchain dir inside bound", func(t *testing.T) {
+		root := realTempDir(t)
+		home := filepath.Join(root, "home")
+		proj := filepath.Join(home, "work", "proj")
+		tc := filepath.Join(proj, ".zordon", "toolchain")
+		mustMkdir(t, filepath.Join(tc, "installs", "go", "1.25.6"))
+		if err := os.Chmod(tc, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(tc, 0o700) })
+
+		defaultDD := filepath.Join(home, ".zordon", "toolchain")
+		if got := ResolveDataDir(proj, defaultDD, "go", "1.25.6"); got != defaultDD {
+			t.Errorf("ResolveDataDir = %s; want defaultDataDir %s", got, defaultDD)
+		}
+	})
+}
+
+func TestResolveDataDir_rejectsSymlinkedFromOutsideBoundOrWorldWritable(t *testing.T) {
+	t.Run("from symlinked to world-writable dir outside bound", func(t *testing.T) {
+		root := realTempDir(t)
+		home := filepath.Join(root, "home")
+		mustMkdir(t, home)
+
+		outsideWW := filepath.Join(root, "attacker-ww")
+		outsideProj := filepath.Join(outsideWW, "proj")
+		mustMkdir(t, filepath.Join(outsideProj, ".zordon", "toolchain", "installs", "go", "1.25.6"))
+		if err := os.Chmod(outsideWW, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(outsideWW, 0o700) })
+
+		fromLink := filepath.Join(home, "proj-link")
+		if err := os.Symlink(outsideProj, fromLink); err != nil {
+			t.Fatal(err)
+		}
+
+		defaultDD := filepath.Join(home, ".zordon", "toolchain")
+		if got := ResolveDataDir(fromLink, defaultDD, "go", "1.25.6"); got != defaultDD {
+			t.Errorf("ResolveDataDir = %s; want defaultDataDir %s", got, defaultDD)
+		}
+	})
+
+	t.Run("missing from fails closed instead of walking past stat error", func(t *testing.T) {
+		home := realTempDir(t)
+		proj := filepath.Join(home, "work", "proj")
+		mustMkdir(t, filepath.Join(proj, ".zordon", "toolchain", "installs", "go", "1.25.6"))
+
+		defaultDD := filepath.Join(home, ".zordon", "toolchain")
+		missingSub := filepath.Join(proj, "does-not-exist")
+		if got := ResolveDataDir(missingSub, defaultDD, "go", "1.25.6"); got != defaultDD {
+			t.Errorf("ResolveDataDir(missing) = %s; want defaultDataDir %s", got, defaultDD)
+		}
+	})
+}
+
+func TestResolveDataDir_symlinkedHomeAndFromInsideBound(t *testing.T) {
+	root := realTempDir(t)
+	realHome := filepath.Join(root, "real-home")
+	proj := filepath.Join(realHome, "work", "proj")
+	deep := filepath.Join(proj, "sub")
+	mustMkdir(t, deep)
+	want := filepath.Join(proj, ".zordon", "toolchain")
+	mustMkdir(t, filepath.Join(want, "installs", "go", "1.25.6"))
+
+	links := filepath.Join(root, "links")
+	mustMkdir(t, links)
+	homeLink := filepath.Join(links, "home-link")
+	if err := os.Symlink(realHome, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	fromLink := filepath.Join(links, "from-link")
+	if err := os.Symlink(deep, fromLink); err != nil {
+		t.Fatal(err)
+	}
+	zordonHomeLink := filepath.Join(links, "zhome-link")
+	if err := os.Symlink(filepath.Join(realHome, ".zordon"), zordonHomeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		from           string
+		defaultDataDir string
+	}{
+		"symlinked home with physical from": {
+			from:           deep,
+			defaultDataDir: filepath.Join(homeLink, ".zordon", "toolchain"),
+		},
+		"physical home with symlinked from": {
+			from:           fromLink,
+			defaultDataDir: filepath.Join(realHome, ".zordon", "toolchain"),
+		},
+		"both home and from symlinked": {
+			from:           fromLink,
+			defaultDataDir: filepath.Join(homeLink, ".zordon", "toolchain"),
+		},
+		"symlinked zordon home dir": {
+			from:           deep,
+			defaultDataDir: filepath.Join(zordonHomeLink, "toolchain"),
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := ResolveDataDir(c.from, c.defaultDataDir, "go", "1.25.6"); got != want {
+				t.Errorf("ResolveDataDir(%q, %q) = %s; want %s", c.from, c.defaultDataDir, got, want)
+			}
+		})
+	}
+}
+
 func TestEnsurePackage_blocksMiseAndLoaderBuildEnvOverrides(t *testing.T) {
 	for _, k := range []string{"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "MISE_GLOBAL_CONFIG_FILE", "POSTGRES_EXTRA_CONFIGURE_OPTIONS"} {
 		osUnsetForTest(t, k)
@@ -479,6 +639,15 @@ func mustMkdir(t *testing.T, p string) {
 	if err := os.MkdirAll(p, 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func osUnsetForTest(t *testing.T, key string) {

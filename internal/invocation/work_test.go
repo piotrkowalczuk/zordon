@@ -112,6 +112,59 @@ func TestFindWorkFile_stopsAtHome(t *testing.T) {
 	}
 }
 
+func TestFindWorkFile_rejectsWorldWritableFile(t *testing.T) {
+	root := realTempDir(t)
+	proj := filepath.Join(root, "proj")
+	if err := zfs.EnsureDir(proj); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(proj, WorkFileName)
+	writeFile(t, work)
+	if err := os.Chmod(work, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(work, 0o600) })
+
+	if got, err := FindWorkFile(proj); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("FindWorkFile(0666 work file) = (%q, %v); want world-writable error", got, err)
+	}
+}
+
+func TestFindWorkFile_rejectsSymlinkIntoWorldWritableDir(t *testing.T) {
+	root := realTempDir(t)
+	proj := filepath.Join(root, "proj")
+	wwDir := filepath.Join(root, "ww-dir")
+	if err := zfs.EnsureDir(proj); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.EnsureDir(wwDir); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(wwDir, "evil.work")
+	writeFile(t, target)
+	if err := os.Chmod(wwDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(wwDir, 0o700) })
+
+	link := filepath.Join(proj, WorkFileName)
+	if err := zfs.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := FindWorkFile(proj); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("FindWorkFile(symlink into 0777 dir) = (%q, %v); want world-writable error", got, err)
+	}
+
+	// Tightening the target directory makes the owned symlink acceptable.
+	if err := os.Chmod(wwDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FindWorkFile(proj); err != nil || got != link {
+		t.Fatalf("FindWorkFile(symlink into 0700 dir) = (%q, %v); want (%q, nil)", got, err, link)
+	}
+}
+
 func realTempDir(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())

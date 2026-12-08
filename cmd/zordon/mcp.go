@@ -143,10 +143,19 @@ func resolveMCPListen(transport, listen string) (string, error) {
 	// A wildcard bind would expose host-stack control on every interface, and
 	// there is no authentication yet. Naming the interface is the guardrail
 	// until there is.
-	if host == "" || host == "0.0.0.0" || host == "::" {
+	if isWildcardHost(host) {
 		return "", fmt.Errorf("mcp --listen: refusing to bind the wildcard address %q; name the interface the client reaches you on", listen)
 	}
 	return listen, nil
+}
+
+func isWildcardHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	addr, _, _ := strings.Cut(host, "%")
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.IsUnspecified()
 }
 
 // validateMCPAllowHosts rejects --allow-host where it would do nothing, so a
@@ -364,6 +373,7 @@ func validateMCPToolArgs(root, sub *ff.Command, args []string) error {
 	rootLong, rootShort := collectRootFlags(root)
 	cur := sub
 	ownLong, ownShort := collectOwnFlags(root, cur)
+	boolFlags := boolFlagCache{}
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -397,7 +407,7 @@ func validateMCPToolArgs(root, sub *ff.Command, args []string) error {
 			}
 			// Match ff's parseLongFlag consumption so a "--" passed as a flag
 			// value never terminates scanning early.
-			if (!hasEq || val == "") && flagConsumesNextArg(cur, flagName, args, i) {
+			if (!hasEq || val == "") && flagConsumesNextArg(root, cur, boolFlags, flagName, args, i) {
 				i++
 			}
 			continue
@@ -408,11 +418,11 @@ func validateMCPToolArgs(root, sub *ff.Command, args []string) error {
 			if rootShort[r] && !ownShort[r] {
 				return fmt.Errorf("root flag -%c cannot be set in MCP tool arguments", r)
 			}
-			if f, ok := lookupCommandFlag(cur, string(r)); ok {
+			if f, ok := lookupShortFlag(cur, r); ok {
 				if long, hasLong := f.GetLongName(); hasLong && mcpDisallowedSubcommandFlags[long] {
 					return fmt.Errorf("flag -%c is not allowed in MCP tool arguments", r)
 				}
-				if f.GetPlaceholder() != "" {
+				if !boolFlags.isBoolLike(root, cur, "-"+string(r)) {
 					if !hasEq && idx == len(runes)-1 && i+1 < len(args) {
 						i++
 					}
@@ -507,26 +517,91 @@ func verifyMCPFlagsUnchanged(root *ff.Command, zordonHome string, miseVersion to
 	return nil
 }
 
-func lookupCommandFlag(cmd *ff.Command, name string) (ff.Flag, bool) {
+type boolFlagCache map[string]bool
+
+func (c boolFlagCache) isBoolLike(root, cmd *ff.Command, flagArg string) bool {
+	if c == nil {
+		return isBoolLikeFlag(root, cmd, flagArg)
+	}
+	path := selectedCommandPath(root, cmd)
+	key := strings.Join(path, "\x00") + "\x00" + flagArg
+	if cached, ok := c[key]; ok {
+		return cached
+	}
+	res := isBoolLikeFlag(root, cmd, flagArg)
+	c[key] = res
+	return res
+}
+
+var errStopFlagWalk = errors.New("stop flag walk")
+
+func lookupLongFlag(cmd *ff.Command, name string) (ff.Flag, bool) {
 	if cmd == nil || cmd.Flags == nil || name == "" {
 		return nil, false
 	}
-	return cmd.Flags.GetFlag(name)
+	var found ff.Flag
+	_ = cmd.Flags.WalkFlags(func(f ff.Flag) error {
+		if long, ok := f.GetLongName(); ok && long == name {
+			found = f
+			return errStopFlagWalk
+		}
+		return nil
+	})
+	return found, found != nil
 }
 
-func flagConsumesNextArg(cmd *ff.Command, flagName string, args []string, idx int) bool {
+func lookupShortFlag(cmd *ff.Command, short rune) (ff.Flag, bool) {
+	if cmd == nil || cmd.Flags == nil || short == 0 {
+		return nil, false
+	}
+	var found ff.Flag
+	_ = cmd.Flags.WalkFlags(func(f ff.Flag) error {
+		if r, ok := f.GetShortName(); ok && r == short {
+			found = f
+			return errStopFlagWalk
+		}
+		return nil
+	})
+	return found, found != nil
+}
+
+// isBoolLikeFlag probes a fresh command tree so default-true bools and custom
+// IsBoolFlag() values match ff's internal coreFlag.isBoolFlag check verbatim.
+func isBoolLikeFlag(root, cmd *ff.Command, flagArg string) bool {
+	if cmd == nil || flagArg == "" {
+		return false
+	}
+	probeRoot, _ := buildRootCommand(commandIO{})
+	probeCmd := findCommandByPath(probeRoot, selectedCommandPath(root, cmd))
+	if probeCmd == nil || probeCmd.Flags == nil {
+		return false
+	}
+	return probeCmd.Flags.Parse([]string{flagArg}) == nil
+}
+
+func flagConsumesNextArg(root, cmd *ff.Command, cache boolFlagCache, flagName string, args []string, idx int) bool {
 	if idx+1 >= len(args) {
 		return false
 	}
-	f, ok := lookupCommandFlag(cmd, flagName)
-	if !ok {
+	if _, ok := lookupLongFlag(cmd, flagName); !ok {
 		return false
 	}
-	if f.GetPlaceholder() != "" {
+	if !cache.isBoolLike(root, cmd, "--"+flagName) {
 		return true
 	}
 	_, err := strconv.ParseBool(args[idx+1])
 	return err == nil
+}
+
+func findCommandByPath(root *ff.Command, path []string) *ff.Command {
+	cur := root
+	for _, name := range path {
+		if cur == nil {
+			return nil
+		}
+		cur = findSubcommand(cur, name)
+	}
+	return cur
 }
 
 func selectedCommandPath(root, target *ff.Command) []string {
