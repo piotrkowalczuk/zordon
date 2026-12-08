@@ -286,13 +286,92 @@ func TestListen_replacesStaleSocketAndRejectsLiveSocket(t *testing.T) {
 	assertPerm(t, sock, 0o600)
 }
 
+func TestVerifyClientSocket_adoptsLegacyOwnedDirs(t *testing.T) {
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"legacy 0755": {mode: 0o755},
+		"legacy 0750": {mode: 0o750},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			dir := shortTempDir(t)
+			sock := filepath.Join(dir, "a.sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatalf("net.Listen: %v", err)
+			}
+			defer ln.Close()
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatalf("chmod %04o: %v", c.mode, err)
+			}
+
+			if err := verifyClientSocket(sock); err != nil {
+				t.Fatalf("verifyClientSocket(%s): %v", hint, err)
+			}
+			assertPerm(t, dir, 0o700)
+		})
+	}
+}
+
+func TestClient_adoptsLegacyOwnedDirs(t *testing.T) {
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"legacy 0755": {mode: 0o755},
+		"legacy 0750": {mode: 0o750},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			dir := shortTempDir(t)
+			sock := filepath.Join(dir, "a.sock")
+			startStateEchoServer(t, sock)
+
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatalf("chmod %04o: %v", c.mode, err)
+			}
+			conn, err := Dial(sock, 200*time.Millisecond)
+			if err != nil {
+				t.Fatalf("Dial in %s dir: %v", hint, err)
+			}
+			_ = conn.Close()
+			assertPerm(t, dir, 0o700)
+
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatalf("chmod %04o: %v", c.mode, err)
+			}
+			resp, err := Roundtrip(t.Context(), sock, &protocol.Request{Op: protocol.OpState})
+			if err != nil {
+				t.Fatalf("Roundtrip in %s dir: %v", hint, err)
+			}
+			if !resp.OK {
+				t.Fatalf("Roundtrip response OK = false; want true (%+v)", resp)
+			}
+			assertPerm(t, dir, 0o700)
+
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatalf("chmod %04o: %v", c.mode, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if err := WaitListening(ctx, sock); err != nil {
+				t.Fatalf("WaitListening in %s dir: %v", hint, err)
+			}
+			assertPerm(t, dir, 0o700)
+		})
+	}
+}
+
 func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
-	t.Run("permissive and shared parent dirs rejected fail-closed", func(t *testing.T) {
+	t.Run("group-writable, world-writable, and sticky parent dirs rejected fail-closed", func(t *testing.T) {
 		modes := map[string]os.FileMode{
-			"0755":         0o755,
-			"0750":         0o750,
+			"0775":         0o775,
+			"0770":         0o770,
 			"0777":         0o777,
 			"sticky-01755": os.ModeSticky | 0o755,
+			"sticky-01777": os.ModeSticky | 0o777,
 		}
 		for hint, mode := range modes {
 			t.Run(hint, func(t *testing.T) {
@@ -305,6 +384,10 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 				defer ln.Close()
 				if err := os.Chmod(dir, mode); err != nil {
 					t.Fatalf("chmod %o: %v", mode, err)
+				}
+				before, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
 				}
 
 				if conn, err := Dial(sock, 200*time.Millisecond); err == nil {
@@ -325,6 +408,14 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 				} else if IsNotRunning(err) {
 					t.Errorf("IsNotRunning(WaitListening err) = true for %s dir; want false (%v)", hint, err)
 				}
+
+				after, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.Mode() != before.Mode() {
+					t.Errorf("%s dir mode changed from %v to %v", hint, before.Mode(), after.Mode())
+				}
 			})
 		}
 	})
@@ -341,6 +432,9 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 			t.Fatalf("Listen: %v", err)
 		}
 		defer ln.Close()
+		if err := os.Chmod(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 
 		linkDir := filepath.Join(base, "link")
 		if err := os.Symlink(realDir, linkDir); err != nil {
@@ -366,6 +460,8 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 		} else if IsNotRunning(err) {
 			t.Errorf("IsNotRunning(WaitListening err) = true; want false (%v)", err)
 		}
+
+		assertPerm(t, realDir, 0o755)
 	})
 
 	t.Run("symlinked socket and regular file rejected fail-closed", func(t *testing.T) {
@@ -406,11 +502,12 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 		}
 	})
 
-	t.Run("missing dir or socket reports IsNotRunning", func(t *testing.T) {
+	t.Run("missing dir or socket reports IsNotRunning without creating dir", func(t *testing.T) {
 		dir := shortTempDir(t)
+		missingDir := filepath.Join(dir, "absent")
 		for hint, p := range map[string]string{
 			"missing socket": filepath.Join(dir, "missing.sock"),
-			"missing dir":    filepath.Join(dir, "absent", "a.sock"),
+			"missing dir":    filepath.Join(missingDir, "a.sock"),
 		} {
 			if conn, err := Dial(p, 200*time.Millisecond); err == nil {
 				_ = conn.Close()
@@ -424,6 +521,15 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 				t.Errorf("IsNotRunning(Roundtrip(%s)) = false; want true (%v)", hint, err)
 			}
 		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		if err := WaitListening(ctx, filepath.Join(missingDir, "a.sock")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("WaitListening(missing dir) = %v; want context.DeadlineExceeded", err)
+		}
+		if _, err := os.Lstat(missingDir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("missing dir was created by client probes: lstat err = %v", err)
+		}
 	})
 
 	t.Run("valid 0700 dir and owned socket succeed", func(t *testing.T) {
@@ -435,7 +541,9 @@ func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
 		}
 		defer ln.Close()
 
-		if err := WaitListening(t.Context(), sock); err != nil {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if err := WaitListening(ctx, sock); err != nil {
 			t.Fatalf("WaitListening(valid): %v", err)
 		}
 		conn, err := Dial(sock, 200*time.Millisecond)
@@ -476,6 +584,32 @@ func shortTempDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
+}
+
+func startStateEchoServer(t *testing.T, sock string) {
+	t.Helper()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Listen(%s): %v", sock, err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req protocol.Request
+			if err := protocol.NewDecoder(c).Read(&req); err == nil {
+				_ = protocol.NewEncoder(c).Write(&protocol.Response{OK: true})
+			}
+			_ = c.Close()
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
 }
 
 func assertPerm(t *testing.T, path string, want os.FileMode) {

@@ -165,7 +165,7 @@ func verifyClientSocket(path string) error {
 	if strings.TrimSpace(path) == "" || strings.HasSuffix(path, string(filepath.Separator)) {
 		return fmt.Errorf("control: invalid socket path %q", path)
 	}
-	if err := zfs.VerifyPrivateDir(filepath.Dir(path)); err != nil {
+	if err := zfs.AdoptPrivateDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("control dir %s: %w", filepath.Dir(path), err)
 	}
 	if err := zfs.VerifyOwnedSocket(path); err != nil {

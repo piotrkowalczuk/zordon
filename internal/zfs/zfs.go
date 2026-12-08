@@ -214,20 +214,9 @@ func EnsureSharedDir(path string) error {
 // Existing owned non-shared directories with broader modes (such as 0o755 or
 // 0o750) are tightened to 0o700 via an O_NOFOLLOW file descriptor.
 func EnsurePrivateDir(path string) error {
-	if strings.TrimSpace(path) == "" {
-		return fmt.Errorf("zfs: ensure private dir: empty path")
-	}
-	clean := filepath.Clean(path)
-	abs, err := filepath.Abs(clean)
+	clean, euid, err := preparePrivateDirPath("ensure", path)
 	if err != nil {
-		return fmt.Errorf("zfs: resolve private dir %s: %w", path, err)
-	}
-	if filepath.Dir(abs) == abs {
-		return fmt.Errorf("zfs: private dir %s must not be a filesystem root", path)
-	}
-	euid := os.Geteuid()
-	if euid < 0 {
-		return fmt.Errorf("zfs: invalid effective uid %d", euid)
+		return err
 	}
 
 	linfo, err := os.Lstat(clean)
@@ -278,32 +267,25 @@ func EnsurePrivateDir(path string) error {
 // (0o700). It never creates or modifies path, and preserves os.ErrNotExist when
 // path is absent.
 func VerifyPrivateDir(path string) error {
-	if strings.TrimSpace(path) == "" {
-		return fmt.Errorf("zfs: verify private dir: empty path")
-	}
-	clean := filepath.Clean(path)
-	abs, err := filepath.Abs(clean)
+	clean, euid, err := preparePrivateDirPath("verify", path)
 	if err != nil {
-		return fmt.Errorf("zfs: resolve private dir %s: %w", path, err)
-	}
-	if filepath.Dir(abs) == abs {
-		return fmt.Errorf("zfs: private dir %s must not be a filesystem root", path)
-	}
-	euid := os.Geteuid()
-	if euid < 0 {
-		return fmt.Errorf("zfs: invalid effective uid %d", euid)
-	}
-	linfo, err := os.Lstat(clean)
-	if err != nil {
-		return fmt.Errorf("zfs: lstat private dir %s: %w", path, err)
-	}
-	if err := validatePrivateDirInfo(path, linfo, euid); err != nil {
 		return err
 	}
-	if perm := linfo.Mode().Perm(); perm&0o077 != 0 {
-		return fmt.Errorf("zfs: private dir %s has group/other permissions %04o", path, perm)
+	return verifyPrivateDir(path, clean, euid)
+}
+
+// AdoptPrivateDir verifies that path already exists as a non-symlink directory
+// owned by the current effective UID with mode 0o700, transparently tightening
+// legacy owner-only-writable directories (such as 0o755 or 0o750) to 0o700 via
+// an O_NOFOLLOW file descriptor. It never creates missing directories
+// (preserving os.ErrNotExist) and refuses to modify group-writable,
+// world-writable, sticky, symlinked, or foreign-owned paths.
+func AdoptPrivateDir(path string) error {
+	clean, euid, err := preparePrivateDirPath("adopt", path)
+	if err != nil {
+		return err
 	}
-	return nil
+	return adoptPrivateDir(path, clean, euid)
 }
 
 // VerifyOwnedSocket checks that path exists as a non-symlink Unix domain socket
@@ -957,6 +939,84 @@ const (
 	execFilePerm   os.FileMode = 0o755
 	privateDirPerm os.FileMode = 0o700
 )
+
+func preparePrivateDirPath(op, path string) (string, int, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", 0, fmt.Errorf("zfs: %s private dir: empty path", op)
+	}
+	clean := filepath.Clean(path)
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return "", 0, fmt.Errorf("zfs: resolve private dir %s: %w", path, err)
+	}
+	if filepath.Dir(abs) == abs {
+		return "", 0, fmt.Errorf("zfs: private dir %s must not be a filesystem root", path)
+	}
+	euid := os.Geteuid()
+	if euid < 0 {
+		return "", 0, fmt.Errorf("zfs: invalid effective uid %d", euid)
+	}
+	return clean, euid, nil
+}
+
+func adoptPrivateDir(origPath, clean string, euid int) error {
+	linfo, err := os.Lstat(clean)
+	if err != nil {
+		return fmt.Errorf("zfs: lstat private dir %s: %w", origPath, err)
+	}
+	if linfo.IsDir() && linfo.Mode()&(os.ModeSymlink|os.ModeSticky) == 0 &&
+		linfo.Mode().Perm()&0o022 == 0 && linfo.Mode().Perm()&0o077 != 0 {
+		owned, err := ownedByUID(linfo, euid)
+		if err != nil {
+			return err
+		}
+		if owned {
+			if err := tightenLegacyPrivateDir(origPath, clean, euid); err != nil {
+				return err
+			}
+		}
+	}
+	return verifyPrivateDir(origPath, clean, euid)
+}
+
+func tightenLegacyPrivateDir(origPath, clean string, euid int) error {
+	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("zfs: open private dir %s: %w", origPath, err)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("zfs: fstat private dir %s: %w", origPath, err)
+	}
+	if err := validatePrivateDirInfo(origPath, finfo, euid); err != nil {
+		return err
+	}
+	if perm := finfo.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("zfs: private dir %s has group/other write permissions %04o", origPath, perm)
+	}
+	if finfo.Mode().Perm() != privateDirPerm {
+		if err := f.Chmod(privateDirPerm); err != nil {
+			return fmt.Errorf("zfs: chmod private dir %s: %w", origPath, err)
+		}
+	}
+	return nil
+}
+
+func verifyPrivateDir(origPath, clean string, euid int) error {
+	linfo, err := os.Lstat(clean)
+	if err != nil {
+		return fmt.Errorf("zfs: lstat private dir %s: %w", origPath, err)
+	}
+	if err := validatePrivateDirInfo(origPath, linfo, euid); err != nil {
+		return err
+	}
+	if perm := linfo.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("zfs: private dir %s has group/other permissions %04o", origPath, perm)
+	}
+	return nil
+}
 
 func validatePrivateDirInfo(path string, info os.FileInfo, euid int) error {
 	if info.Mode()&os.ModeSymlink != 0 {
