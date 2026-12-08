@@ -601,7 +601,7 @@ func (r *resolver) confinedAnchorDir(sub, display string) (string, error) {
 }
 
 func (r *resolver) confinedTmpDir(display string) (string, error) {
-	if r.inv == nil || !isSafeServiceFileRoot(r.inv.TmpDir) {
+	if r.inv == nil || !zfs.IsSafeFileRoot(r.inv.TmpDir) {
 		return "", nil
 	}
 	servicesDir, err := zfs.NewPathBuilder(r.inv.TmpDir, zfs.ConfinedRelative()).Build("services")
@@ -2726,7 +2726,7 @@ func (r *resolver) confineServiceFilePath(st *svcState, fileName, rawPath string
 
 func (r *resolver) relativeServiceFileBase(st *svcState) string {
 	if st != nil && st.dirs.confined {
-		if isSafeServiceFileRoot(st.dirs.etc) {
+		if zfs.IsSafeFileRoot(st.dirs.etc) {
 			return filepath.Clean(st.dirs.etc)
 		}
 		return ""
@@ -2734,10 +2734,10 @@ func (r *resolver) relativeServiceFileBase(st *svcState) string {
 	if r.inv == nil {
 		return ""
 	}
-	if isSafeServiceFileRoot(r.inv.StateDir) {
+	if zfs.IsSafeFileRoot(r.inv.StateDir) {
 		return filepath.Clean(r.inv.StateDir)
 	}
-	if isSafeServiceFileRoot(r.inv.TmpDir) {
+	if zfs.IsSafeFileRoot(r.inv.TmpDir) {
 		return filepath.Clean(r.inv.TmpDir)
 	}
 	return ""
@@ -2749,7 +2749,7 @@ func (r *resolver) relativeServiceFileBase(st *svcState) string {
 func (r *resolver) allowedServiceFileRoots(st *svcState) []string {
 	var roots []string
 	add := func(dir string) {
-		if !isSafeServiceFileRoot(dir) {
+		if !zfs.IsSafeFileRoot(dir) {
 			return
 		}
 		clean := filepath.Clean(strings.TrimSpace(dir))
@@ -2779,7 +2779,7 @@ func (r *resolver) allowedServiceFileRoots(st *svcState) []string {
 }
 
 func (r *resolver) localCheckoutFileRoot(checkout string) string {
-	if !isSafeServiceFileRoot(checkout) {
+	if !zfs.IsSafeFileRoot(checkout) {
 		return ""
 	}
 	if r.inv == nil || strings.TrimSpace(r.inv.StateDir) == "" {
@@ -2790,7 +2790,7 @@ func (r *resolver) localCheckoutFileRoot(checkout string) string {
 		return ""
 	}
 	projectRoot := r.inv.ProjectRoot()
-	if !isSafeServiceFileRoot(projectRoot) {
+	if !zfs.IsSafeFileRoot(projectRoot) {
 		return ""
 	}
 	checked, err := zfs.NewPathBuilder(projectRoot, zfs.Confine()).Check(checkout)
@@ -2798,26 +2798,6 @@ func (r *resolver) localCheckoutFileRoot(checkout string) string {
 		return ""
 	}
 	return checked.String()
-}
-
-func isSafeServiceFileRoot(dir string) bool {
-	trimmed := strings.TrimSpace(dir)
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
-		return false
-	}
-	clean := filepath.Clean(trimmed)
-	if filepath.Dir(clean) == clean {
-		return false
-	}
-	if clean == "/tmp" || clean == "/private/tmp" || clean == filepath.Clean(zfs.SystemTempDir()) {
-		return false
-	}
-	if fi, err := zfs.Lstat(clean); err == nil {
-		if fi.Mode()&fs.ModeSticky != 0 || fi.Mode().Perm()&0o002 != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func checkWithinAnyRoot(target string, roots []string, denyFile string) (zfs.Path, error) {

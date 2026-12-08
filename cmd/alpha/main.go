@@ -2010,7 +2010,7 @@ func alphaLocalBaseFileRoots(state *alphaState) ([]string, string) {
 	}
 	var roots []string
 	add := func(dir string) {
-		if !isSafeAlphaFileRoot(dir) {
+		if !zfs.IsSafeFileRoot(dir) {
 			return
 		}
 		clean := filepath.Clean(strings.TrimSpace(dir))
@@ -2027,7 +2027,7 @@ func alphaLocalBaseFileRoots(state *alphaState) ([]string, string) {
 		cleanState := filepath.Clean(state.stateDir)
 		if filepath.Base(filepath.Dir(cleanState)) == invocation.WorkspacesDirName {
 			candidate := (&invocation.InvocationState{StateDir: cleanState}).ProjectRoot()
-			if isSafeAlphaFileRoot(candidate) {
+			if zfs.IsSafeFileRoot(candidate) {
 				projectRoot = candidate
 				for _, anc := range alphaFederationAnchorRoots(projectRoot, state.zordonHome) {
 					add(anc)
@@ -2040,7 +2040,7 @@ func alphaLocalBaseFileRoots(state *alphaState) ([]string, string) {
 
 func alphaLocalServiceFileRoots(svc *alphasfile.Service, projectRoot string, baseRoots []string) []string {
 	roots := append([]string(nil), baseRoots...)
-	if svc == nil || svc.Package == nil || !svc.Package.InPlace || svc.Runtime == nil || !isSafeAlphaFileRoot(projectRoot) {
+	if svc == nil || svc.Package == nil || !svc.Package.InPlace || svc.Runtime == nil || !zfs.IsSafeFileRoot(projectRoot) {
 		return roots
 	}
 	checkout := svc.Runtime.Checkout
@@ -2051,7 +2051,7 @@ func alphaLocalServiceFileRoots(svc *alphasfile.Service, projectRoot string, bas
 		return roots
 	}
 	if checked, err := zfs.NewPathBuilder(projectRoot, zfs.Confine()).Check(checkout); err == nil {
-		if isSafeAlphaFileRoot(checked.String()) {
+		if zfs.IsSafeFileRoot(checked.String()) {
 			clean := filepath.Clean(checked.String())
 			if !slices.Contains(roots, clean) {
 				roots = append(roots, clean)
@@ -2062,7 +2062,7 @@ func alphaLocalServiceFileRoots(svc *alphasfile.Service, projectRoot string, bas
 }
 
 func alphaLocalRelativeFileBase(state *alphaState) string {
-	if state == nil || !isSafeAlphaFileRoot(state.stateDir) {
+	if state == nil || !zfs.IsSafeFileRoot(state.stateDir) {
 		return ""
 	}
 	return filepath.Clean(strings.TrimSpace(state.stateDir))
@@ -2077,7 +2077,7 @@ func alphaConfinedServiceFileScope(svc *alphasfile.Service, state *alphaState) (
 		return nil, ""
 	}
 	add := func(dir string) {
-		if !isSafeAlphaFileRoot(dir) {
+		if !zfs.IsSafeFileRoot(dir) {
 			return
 		}
 		clean := filepath.Clean(strings.TrimSpace(dir))
@@ -2085,9 +2085,9 @@ func alphaConfinedServiceFileScope(svc *alphasfile.Service, state *alphaState) (
 			roots = append(roots, clean)
 		}
 	}
-	if isSafeAlphaFileRoot(state.stateDir) {
+	if zfs.IsSafeFileRoot(state.stateDir) {
 		if etcBase, err := zfs.NewPathBuilder(state.stateDir, zfs.ConfinedRelative()).Build("etc"); err == nil {
-			if etcDir, err := zfs.NewPathBuilder(etcBase.String(), zfs.ConfinedRelative()).Build(subpath); err == nil && isSafeAlphaFileRoot(etcDir.String()) {
+			if etcDir, err := zfs.NewPathBuilder(etcBase.String(), zfs.ConfinedRelative()).Build(subpath); err == nil && zfs.IsSafeFileRoot(etcDir.String()) {
 				relBase = filepath.Clean(etcDir.String())
 				add(relBase)
 			}
@@ -2100,7 +2100,7 @@ func alphaConfinedServiceFileScope(svc *alphasfile.Service, state *alphaState) (
 	}
 	if state.sockPath != "" {
 		tmpBase := filepath.Dir(filepath.Clean(state.sockPath))
-		if isSafeAlphaFileRoot(tmpBase) {
+		if zfs.IsSafeFileRoot(tmpBase) {
 			if svcTmpBase, err := zfs.NewPathBuilder(tmpBase, zfs.ConfinedRelative()).Build("services"); err == nil {
 				if tmpDir, err := zfs.NewPathBuilder(svcTmpBase.String(), zfs.ConfinedRelative()).Build(subpath); err == nil {
 					add(tmpDir.String())
@@ -2259,7 +2259,7 @@ func resolveAlphaFilePath(rawPath, relBase, sockPath string, roots []string) (zf
 		return zfs.Path{}, fmt.Errorf("%q is outside allowed directories: %w", rawPath, zfs.ErrPathEscape)
 	}
 	if !filepath.IsAbs(trimmed) {
-		if !isSafeAlphaFileRoot(relBase) {
+		if !zfs.IsSafeFileRoot(relBase) {
 			return zfs.Path{}, fmt.Errorf("relative path %q requires a configured state directory: %w", rawPath, zfs.ErrPathEscape)
 		}
 		strategies := []zfs.PathStrategy{zfs.ConfinedRelative()}
@@ -2307,26 +2307,6 @@ func checkAlphaFileTarget(path string) error {
 		return fmt.Errorf("target %s is not a regular file", path)
 	}
 	return nil
-}
-
-func isSafeAlphaFileRoot(dir string) bool {
-	trimmed := strings.TrimSpace(dir)
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
-		return false
-	}
-	clean := filepath.Clean(trimmed)
-	if filepath.Dir(clean) == clean {
-		return false
-	}
-	if clean == "/tmp" || clean == "/private/tmp" || clean == filepath.Clean(zfs.SystemTempDir()) {
-		return false
-	}
-	if fi, err := zfs.Lstat(clean); err == nil {
-		if fi.Mode()&fs.ModeSticky != 0 || fi.Mode().Perm()&0o002 != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // ensureAnchorDirs pre-creates each service's persistent per-service anchor
@@ -2395,7 +2375,7 @@ func ensureConfinedTmpDirs(sockPath string, services []*alphasfile.Service, log 
 		return nil
 	}
 	tmpBase := filepath.Dir(filepath.Clean(sockPath))
-	if !isSafeAlphaFileRoot(tmpBase) {
+	if !zfs.IsSafeFileRoot(tmpBase) {
 		return nil
 	}
 	var toEnsure []zfs.Path

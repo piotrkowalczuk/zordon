@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
@@ -824,6 +825,151 @@ service "rust" "cli" {
 		_, err := ParseServices(afPath)
 		if err == nil || !strings.Contains(err.Error(), "cannot start with '-'") {
 			t.Fatalf("ParseServices error = %v, want leading-dash rejection", err)
+		}
+	})
+}
+
+func TestCompile_symlinkedRootValidation(t *testing.T) {
+	t.Run("allows symlinked StateDir and TmpDir pointing to safe directories", func(t *testing.T) {
+		base := t.TempDir()
+		realState := filepath.Join(base, "real-state")
+		realTmp := filepath.Join(base, "real-tmp")
+		for _, d := range []string{realState, realTmp} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stateLink := filepath.Join(base, "state-link")
+		tmpLink := filepath.Join(base, "tmp-link")
+		if err := os.Symlink(realState, stateLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realTmp, tmpLink); err != nil {
+			t.Fatal(err)
+		}
+
+		inv := &invocation.InvocationState{
+			Dir:       base,
+			Workspace: invocation.MainWorkspace,
+			StateDir:  stateLink,
+			TmpDir:    tmpLink,
+			FsHash:    "abcd1234ef567890",
+		}
+		src := `
+service "go" "app" {
+  git { url = "github.com/acme/app" }
+  file "rel" {
+    path = "etc/app/rel.conf"
+    body = "ok"
+  }
+  file "tmp" {
+    path = "` + filepath.Join(tmpLink, "app.conf") + `"
+    body = "ok"
+  }
+}
+`
+		if _, err := Compile(filepath.Join(base, "Alphasfile"), []byte(src), inv, nil, testCfgHash, TestConfig{}); err != nil {
+			t.Fatalf("Compile(safe symlinked roots): %v", err)
+		}
+	})
+
+	t.Run("rejects unsafe symlinked StateDir and TmpDir targets", func(t *testing.T) {
+		base := t.TempDir()
+		wwDir := filepath.Join(base, "ww")
+		stickyDir := filepath.Join(base, "sticky")
+		for _, spec := range []struct {
+			dir  string
+			mode os.FileMode
+		}{
+			{wwDir, 0o777},
+			{stickyDir, os.ModeSticky | 0o755},
+		} {
+			if err := os.MkdirAll(spec.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(spec.dir, spec.mode); err != nil {
+				t.Fatal(err)
+			}
+			dir := spec.dir
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		}
+		regFile := filepath.Join(base, "regular.txt")
+		if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := map[string]struct {
+			target        string
+			stateWantErr  error
+			tmpDirWantErr error
+		}{
+			"symlink to /tmp":         {target: "/tmp", stateWantErr: zfs.ErrPathEscape, tmpDirWantErr: zfs.ErrPathEscape},
+			"symlink to /":            {target: "/", stateWantErr: zfs.ErrPathEscape, tmpDirWantErr: zfs.ErrPathEscape},
+			"symlink to 0777 dir":     {target: wwDir, stateWantErr: zfs.ErrPathEscape, tmpDirWantErr: zfs.ErrPathEscape},
+			"symlink to sticky dir":   {target: stickyDir, stateWantErr: zfs.ErrPathEscape, tmpDirWantErr: zfs.ErrPathEscape},
+			"symlink to regular file": {target: regFile, stateWantErr: syscall.ENOTDIR, tmpDirWantErr: zfs.ErrPathEscape},
+			"dangling symlink":        {target: filepath.Join(base, "missing"), stateWantErr: zfs.ErrPathEscape, tmpDirWantErr: zfs.ErrPathEscape},
+		}
+
+		for hint, c := range cases {
+			t.Run("StateDir "+hint, func(t *testing.T) {
+				dir := t.TempDir()
+				link := filepath.Join(dir, "state-link")
+				if err := os.Symlink(c.target, link); err != nil {
+					t.Fatal(err)
+				}
+				inv := &invocation.InvocationState{
+					Dir:       dir,
+					Workspace: invocation.MainWorkspace,
+					StateDir:  link,
+					FsHash:    "abcd1234ef567890",
+				}
+				src := `
+service "go" "app" {
+  git { url = "github.com/acme/app" }
+  file "pwn" {
+    path = "` + filepath.Join(link, "pwn.conf") + `"
+    body = "no"
+  }
+}
+`
+				_, err := Compile(filepath.Join(dir, "Alphasfile"), []byte(src), inv, nil, testCfgHash, TestConfig{})
+				if !errors.Is(err, c.stateWantErr) {
+					t.Fatalf("Compile(StateDir %s) = %v, want %v", hint, err, c.stateWantErr)
+				}
+			})
+
+			t.Run("TmpDir "+hint, func(t *testing.T) {
+				dir := t.TempDir()
+				safeState := filepath.Join(dir, "state")
+				if err := os.MkdirAll(safeState, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(dir, "tmp-link")
+				if err := os.Symlink(c.target, link); err != nil {
+					t.Fatal(err)
+				}
+				inv := &invocation.InvocationState{
+					Dir:       dir,
+					Workspace: invocation.MainWorkspace,
+					StateDir:  safeState,
+					TmpDir:    link,
+					FsHash:    "abcd1234ef567890",
+				}
+				src := `
+service "go" "app" {
+  git { url = "github.com/acme/app" }
+  file "pwn" {
+    path = "` + filepath.Join(link, "pwn.conf") + `"
+    body = "no"
+  }
+}
+`
+				_, err := Compile(filepath.Join(dir, "Alphasfile"), []byte(src), inv, nil, testCfgHash, TestConfig{})
+				if !errors.Is(err, c.tmpDirWantErr) {
+					t.Fatalf("Compile(TmpDir %s) = %v, want %v", hint, err, c.tmpDirWantErr)
+				}
+			})
 		}
 	})
 }

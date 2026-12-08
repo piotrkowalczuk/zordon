@@ -910,6 +910,40 @@ func IsWorldWritableDir(dir string) (bool, error) {
 	return info.IsDir() && info.Mode().Perm()&0o002 != 0, nil
 }
 
+// IsSafeFileRoot reports whether dir is a safe root directory for service file
+// materialization: an absolute, non-root, non-shared-temp directory that is
+// neither world-writable nor sticky. Symlinks are followed so target
+// permissions (not link mode bits) are inspected; dangling symlinks and
+// non-directories are rejected, while not-yet-created directories are allowed.
+func IsSafeFileRoot(dir string) bool {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || !filepath.IsAbs(trimmed) {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	if isForbiddenFileRoot(clean) {
+		return false
+	}
+	resolved, err := EvalExisting(clean)
+	if err != nil {
+		return false
+	}
+	if isForbiddenFileRoot(filepath.Clean(resolved)) {
+		return false
+	}
+	fi, err := os.Stat(clean)
+	if err == nil {
+		return fi.IsDir() && fi.Mode()&os.ModeSticky == 0 && fi.Mode().Perm()&0o002 == 0
+	}
+	if !IsMissingErr(err) {
+		return false
+	}
+	if _, lerr := os.Lstat(clean); !IsMissingErr(lerr) {
+		return false
+	}
+	return true
+}
+
 // OwnedByCurrentUser reports whether path is owned by the current effective UID.
 // For symlinks, both the link itself and its target must be owned by the caller.
 func OwnedByCurrentUser(path string) (bool, error) {
@@ -1082,6 +1116,25 @@ func atomicWriteWithMode(path string, data []byte, mode os.FileMode) error {
 		return fmt.Errorf("zfs: rename %s -> %s: %w", tmpPath, path, err)
 	}
 	return nil
+}
+
+func isForbiddenFileRoot(clean string) bool {
+	if filepath.Dir(clean) == clean {
+		return true
+	}
+	if clean == "/tmp" || clean == "/private/tmp" {
+		return true
+	}
+	sysTmp := filepath.Clean(os.TempDir())
+	if filepath.IsAbs(sysTmp) {
+		if clean == sysTmp {
+			return true
+		}
+		if realSysTmp, err := EvalExisting(sysTmp); err == nil && clean == filepath.Clean(realSysTmp) {
+			return true
+		}
+	}
+	return false
 }
 
 func ownedByUID(info os.FileInfo, euid int) (bool, error) {

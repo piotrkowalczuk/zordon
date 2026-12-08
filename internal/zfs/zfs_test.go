@@ -694,6 +694,122 @@ func TestIsWorldWritableDir(t *testing.T) {
 	}
 }
 
+func TestIsSafeFileRoot(t *testing.T) {
+	base := t.TempDir()
+
+	safe0700 := filepath.Join(base, "safe-0700")
+	safe0750 := filepath.Join(base, "safe-0750")
+	safe0755 := filepath.Join(base, "safe-0755")
+	wwDir := filepath.Join(base, "world-writable")
+	stickyDir := filepath.Join(base, "sticky")
+	stickyWWDir := filepath.Join(base, "sticky-ww")
+	for _, spec := range []struct {
+		dir  string
+		mode os.FileMode
+	}{
+		{safe0700, 0o700},
+		{safe0750, 0o750},
+		{safe0755, 0o755},
+		{wwDir, 0o777},
+		{stickyDir, os.ModeSticky | 0o755},
+		{stickyWWDir, os.ModeSticky | 0o777},
+	} {
+		if err := os.Mkdir(spec.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(spec.dir, spec.mode); err != nil {
+			t.Fatal(err)
+		}
+		dir := spec.dir
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	}
+
+	regFile := filepath.Join(base, "regular.txt")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sysTmp := filepath.Clean(SystemTempDir())
+	realSysTmp, err := EvalExisting(sysTmp)
+	if err != nil {
+		t.Fatalf("EvalExisting(%q): %v", sysTmp, err)
+	}
+
+	linkSafe := filepath.Join(base, "link-safe")
+	linkTmp := filepath.Join(base, "link-tmp")
+	linkSysTmp := filepath.Join(base, "link-systmp")
+	linkRoot := filepath.Join(base, "link-root")
+	linkWW := filepath.Join(base, "link-ww")
+	linkSticky := filepath.Join(base, "link-sticky")
+	linkFile := filepath.Join(base, "link-file")
+	linkDangling := filepath.Join(base, "link-dangling")
+	loopA := filepath.Join(base, "loop-a")
+	loopB := filepath.Join(base, "loop-b")
+	for _, l := range []struct {
+		link   string
+		target string
+	}{
+		{linkSafe, safe0750},
+		{linkTmp, "/tmp"},
+		{linkSysTmp, sysTmp},
+		{linkRoot, "/"},
+		{linkWW, wwDir},
+		{linkSticky, stickyDir},
+		{linkFile, regFile},
+		{linkDangling, filepath.Join(base, "does-not-exist")},
+		{loopA, loopB},
+		{loopB, loopA},
+	} {
+		if err := os.Symlink(l.target, l.link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"safe dir 0700":                  {dir: safe0700, want: true},
+		"safe dir 0750":                  {dir: safe0750, want: true},
+		"safe dir 0755":                  {dir: safe0755, want: true},
+		"not-yet-created dir":            {dir: filepath.Join(safe0750, "workspaces", "main", "etc"), want: true},
+		"symlink to safe dir":            {dir: linkSafe, want: true},
+		"symlink to safe dir with slash": {dir: linkSafe + string(filepath.Separator), want: true},
+		"missing subdir via safe link":   {dir: filepath.Join(linkSafe, "workspaces", "main", "etc"), want: true},
+		"empty":                          {dir: "", want: false},
+		"whitespace":                     {dir: "   ", want: false},
+		"nul byte":                       {dir: safe0750 + "\x00x", want: false},
+		"relative path":                  {dir: "workspaces/main", want: false},
+		"filesystem root":                {dir: "/", want: false},
+		"/tmp":                           {dir: "/tmp", want: false},
+		"/private/tmp":                   {dir: "/private/tmp", want: false},
+		"system temp dir":                {dir: sysTmp, want: false},
+		"resolved system temp dir":       {dir: realSysTmp, want: false},
+		"regular file":                   {dir: regFile, want: false},
+		"path through regular file":      {dir: filepath.Join(regFile, "sub"), want: false},
+		"world-writable dir 0777":        {dir: wwDir, want: false},
+		"sticky dir 1755":                {dir: stickyDir, want: false},
+		"sticky world-writable dir 1777": {dir: stickyWWDir, want: false},
+		"symlink to /tmp":                {dir: linkTmp, want: false},
+		"symlink to system temp dir":     {dir: linkSysTmp, want: false},
+		"symlink to /":                   {dir: linkRoot, want: false},
+		"symlink to 0777 dir":            {dir: linkWW, want: false},
+		"symlink to sticky dir":          {dir: linkSticky, want: false},
+		"symlink to regular file":        {dir: linkFile, want: false},
+		"dangling symlink":               {dir: linkDangling, want: false},
+		"dangling symlink with slash":    {dir: linkDangling + string(filepath.Separator), want: false},
+		"symlink loop":                   {dir: loopA, want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := IsSafeFileRoot(c.dir); got != c.want {
+				t.Errorf("IsSafeFileRoot(%q) = %v; want %v", c.dir, got, c.want)
+			}
+		})
+	}
+}
+
 func TestOwnedByCurrentUser(t *testing.T) {
 	dir := t.TempDir()
 	f := filepath.Join(dir, "mine")

@@ -1481,6 +1481,134 @@ func TestEnsureConfinedTmpDirs_createsAndConfines(t *testing.T) {
 	}
 }
 
+func TestMaterializeFiles_symlinkedRootValidation(t *testing.T) {
+	t.Run("allows symlinked stateDir pointing to safe directory", func(t *testing.T) {
+		base := t.TempDir()
+		realState := filepath.Join(base, "real-state")
+		if err := os.MkdirAll(realState, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		stateLink := filepath.Join(base, "state-link")
+		if err := os.Symlink(realState, stateLink); err != nil {
+			t.Fatal(err)
+		}
+		state := &alphaState{
+			stateDir:   stateLink,
+			shutdownCh: make(chan struct{}),
+		}
+		var logBuf bytes.Buffer
+		absTarget := filepath.Join(stateLink, "etc", "app", "abs.conf")
+		if err := materializeFiles(localFileServices(
+			&alphasfile.File{Name: "rel", Path: "etc/app/rel.conf", Body: "REL=1\n"},
+			&alphasfile.File{Name: "abs", Path: absTarget, Body: "ABS=1\n"},
+		), state, zlog.New(&logBuf, true)); err != nil {
+			t.Fatalf("materializeFiles(safe symlinked stateDir): %v", err)
+		}
+		for _, p := range []string{filepath.Join(realState, "etc", "app", "rel.conf"), filepath.Join(realState, "etc", "app", "abs.conf")} {
+			if !zfs.Exists(p) {
+				t.Errorf("expected materialized file %s to exist", p)
+			}
+		}
+	})
+
+	t.Run("rejects unsafe symlinked stateDir targets", func(t *testing.T) {
+		base := t.TempDir()
+		wwDir := filepath.Join(base, "ww")
+		stickyDir := filepath.Join(base, "sticky")
+		for _, spec := range []struct {
+			dir  string
+			mode os.FileMode
+		}{
+			{wwDir, 0o777},
+			{stickyDir, os.ModeSticky | 0o755},
+		} {
+			if err := os.MkdirAll(spec.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(spec.dir, spec.mode); err != nil {
+				t.Fatal(err)
+			}
+			dir := spec.dir
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		}
+		regFile := filepath.Join(base, "regular.txt")
+		if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := map[string]struct {
+			target string
+		}{
+			"symlink to /tmp":         {target: "/tmp"},
+			"symlink to /":            {target: "/"},
+			"symlink to 0777 dir":     {target: wwDir},
+			"symlink to sticky dir":   {target: stickyDir},
+			"symlink to regular file": {target: regFile},
+			"dangling symlink":        {target: filepath.Join(base, "missing")},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				link := filepath.Join(t.TempDir(), "state-link")
+				if err := os.Symlink(c.target, link); err != nil {
+					t.Fatal(err)
+				}
+				state := &alphaState{
+					stateDir:   link,
+					shutdownCh: make(chan struct{}),
+				}
+				var logBuf bytes.Buffer
+				log := zlog.New(&logBuf, true)
+
+				if err := materializeFiles(localFileServices(
+					&alphasfile.File{Name: "rel", Path: "pwn.conf", Body: "NO\n"},
+				), state, log); !errors.Is(err, zfs.ErrPathEscape) {
+					t.Fatalf("materializeFiles(relative, %s) = %v, want zfs.ErrPathEscape", hint, err)
+				}
+				absTarget := filepath.Join(link, "pwn-abs.conf")
+				if err := materializeFiles(localFileServices(
+					&alphasfile.File{Name: "abs", Path: absTarget, Body: "NO\n"},
+				), state, log); !errors.Is(err, zfs.ErrPathEscape) {
+					t.Fatalf("materializeFiles(absolute, %s) = %v, want zfs.ErrPathEscape", hint, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects unsafe symlinked sockPath parent dir", func(t *testing.T) {
+		base := t.TempDir()
+		safeState := filepath.Join(base, "state")
+		wwDir := filepath.Join(base, "ww")
+		if err := os.MkdirAll(safeState, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(wwDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wwDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(wwDir, 0o700) })
+
+		sockDirLink := filepath.Join(base, "sock-dir")
+		if err := os.Symlink(wwDir, sockDirLink); err != nil {
+			t.Fatal(err)
+		}
+		state := &alphaState{
+			stateDir:   safeState,
+			sockPath:   filepath.Join(sockDirLink, "alpha.sock"),
+			shutdownCh: make(chan struct{}),
+		}
+		var logBuf bytes.Buffer
+		target := filepath.Join(sockDirLink, "pwn.conf")
+		if err := materializeFiles(localFileServices(
+			&alphasfile.File{Name: "pwn", Path: target, Body: "NO\n"},
+		), state, zlog.New(&logBuf, true)); !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("materializeFiles(0777 symlink sockDir) = %v, want zfs.ErrPathEscape", err)
+		}
+	})
+}
+
 func plantSymlink(t *testing.T, stateDir, linkRel, target string) {
 	t.Helper()
 	linkPath := filepath.Join(stateDir, linkRel)
