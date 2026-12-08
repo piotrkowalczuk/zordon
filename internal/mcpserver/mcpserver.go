@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
@@ -169,8 +170,8 @@ var invalidToolChar = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 // underscore and the result is clamped to 64 bytes. Empty input yields "_".
 func SanitizeToolName(s string) string {
 	s = invalidToolChar.ReplaceAllString(s, "_")
-	if len(s) > 64 {
-		s = s[:64]
+	if len(s) > maxToolNameLen {
+		s = s[:maxToolNameLen]
 	}
 	if s == "" {
 		return "_"
@@ -179,21 +180,32 @@ func SanitizeToolName(s string) string {
 }
 
 // Unique returns base if unseen, else base with a numeric suffix, and records
-// the chosen name in seen. It keeps tool names distinct when two federation
-// levels expose a provision that sanitizes to the same base.
+// the chosen name in seen. It keeps tool names distinct and within the 64-byte
+// MCP limit when two federation levels expose a provision that sanitizes to the
+// same base.
 func Unique(seen map[string]struct{}, base string) string {
+	base = SanitizeToolName(base)
 	if _, ok := seen[base]; !ok {
 		seen[base] = struct{}{}
 		return base
 	}
 	for i := 2; ; i++ {
-		candidate := SanitizeToolName(fmt.Sprintf("%s_%d", base, i))
+		suffix := "_" + strconv.Itoa(i)
+		prefix := base
+		if maxPrefix := maxToolNameLen - len(suffix); maxPrefix <= 0 {
+			prefix = ""
+		} else if len(prefix) > maxPrefix {
+			prefix = prefix[:maxPrefix]
+		}
+		candidate := prefix + suffix
 		if _, ok := seen[candidate]; !ok {
 			seen[candidate] = struct{}{}
 			return candidate
 		}
 	}
 }
+
+const maxToolNameLen = 64
 
 func sortedKeys(m map[string]string) []string {
 	if len(m) == 0 {

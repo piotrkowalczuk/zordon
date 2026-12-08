@@ -36,6 +36,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/piotrkowalczuk/zordon/internal/buildquota"
 	"github.com/piotrkowalczuk/zordon/internal/daemon"
@@ -66,9 +67,24 @@ import (
 // the path so the caller controls the convention.
 func ResolveDataDir(from, defaultDataDir, tool, version string) string {
 	tool = miseToolName(tool)
-	bound := filepath.Dir(defaultDataDir)
-	dir := from
+	if !isSafeSegment(tool) || !isSafeSegment(version) {
+		return defaultDataDir
+	}
+	// When defaultDataDir uses the standard `<root>/.zordon/toolchain` layout,
+	// bound walk-up at `<root>` so project subdirs under `<root>` can override
+	// without ever climbing above `<root>`.
+	bound := filepath.Clean(filepath.Dir(defaultDataDir))
+	if filepath.Base(bound) == ".zordon" {
+		bound = filepath.Dir(bound)
+	}
+	dir := filepath.Clean(from)
 	for {
+		if !zfs.Within(bound, dir) {
+			return defaultDataDir
+		}
+		if ww, err := zfs.IsWorldWritableDir(dir); err == nil && ww {
+			return defaultDataDir
+		}
 		candidate := filepath.Join(dir, ".zordon", "toolchain")
 		if zfs.Exists(filepath.Join(candidate, "installs", tool, version)) {
 			return candidate
@@ -86,7 +102,11 @@ func ResolveDataDir(from, defaultDataDir, tool, version string) string {
 
 // IsInstalled reports whether tool@version is already materialized under dataDir.
 func IsInstalled(dataDir, tool, version string) bool {
-	return zfs.Exists(filepath.Join(dataDir, "installs", miseToolName(tool), version))
+	tool = miseToolName(tool)
+	if !isSafeSegment(tool) || !isSafeSegment(version) {
+		return false
+	}
+	return zfs.Exists(filepath.Join(dataDir, "installs", tool, version))
 }
 
 // EnsureToolchain materializes a language runtime version under dataDir via
@@ -98,6 +118,12 @@ func EnsureToolchain(ctx context.Context, limiter *buildquota.Limiter, setPhase 
 	}
 	if limiter == nil {
 		panic("tools: EnsureToolchain requires non-nil limiter")
+	}
+	if err := validateSegment("toolchain", lang); err != nil {
+		return err
+	}
+	if err := validateSegment("version", version); err != nil {
+		return err
 	}
 	if IsInstalled(dataDir, lang, version) {
 		return nil
@@ -131,8 +157,14 @@ func MiseEnv(binPath, dataDir, tool, version string, logOut io.Writer) (map[stri
 // layers onto a *different* service's PATH so a provision can find a binary
 // that ships with another service's package. Same locking contract as MiseEnv.
 func MiseEnvWithBinDirs(binPath, dataDir, tool, version string, logOut io.Writer) (map[string]string, []string, error) {
+	if err := validatePackageSpec("tool", tool); err != nil {
+		return nil, nil, err
+	}
+	if err := validateSegment("version", version); err != nil {
+		return nil, nil, err
+	}
 	spec := miseToolName(tool) + "@" + version
-	cmd := miseCommand(binPath, dataDir, "env", "--json", spec)
+	cmd := miseCommand(binPath, dataDir, "env", "--json", "--", spec)
 	base := cmd.Env
 	cmd.Stderr = logOut
 	out, err := cmd.Output()
@@ -170,8 +202,14 @@ func EnsurePackage(ctx context.Context, limiter *buildquota.Limiter, setPhase fu
 	if limiter == nil {
 		panic("tools: EnsurePackage requires non-nil limiter")
 	}
+	if err := validatePackageSpec("package", name); err != nil {
+		return err
+	}
+	if err := validateSegment("version", version); err != nil {
+		return err
+	}
 	spec := name + "@" + version
-	if miseCommand(binPath, dataDir, "where", spec).Run() == nil {
+	if miseCommand(binPath, dataDir, "where", "--", spec).Run() == nil {
 		return nil
 	}
 	release, quota, err := limiter.AcquireWithPhase(ctx, setPhase, "waiting for build slot", "installing")
@@ -180,8 +218,11 @@ func EnsurePackage(ctx context.Context, limiter *buildquota.Limiter, setPhase fu
 	}
 	defer release()
 
-	cmd := miseCommand(binPath, dataDir, "install", spec)
+	cmd := miseCommand(binPath, dataDir, "install", "--", spec)
 	for _, k := range slices.Sorted(maps.Keys(buildEnv)) {
+		if isBlockedBuildEnvKey(k) || strings.IndexByte(buildEnv[k], 0) >= 0 {
+			continue
+		}
 		cmd.Env = setEnvKey(cmd.Env, k, buildEnv[k])
 	}
 	cmd.Env = buildquota.WithBuildEnv(cmd.Env, quota)
@@ -212,11 +253,23 @@ func EnsureTools(ctx context.Context, limiter *buildquota.Limiter, setPhase func
 	if limiter == nil {
 		panic("tools: EnsureTools requires non-nil limiter")
 	}
+	if err := validateSegment("toolchain", toolchain); err != nil {
+		return err
+	}
+	if err := validateSegment("version", version); err != nil {
+		return err
+	}
 	if len(items) == 0 {
 		return nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(items)) {
 		ver := items[name]
+		if err := validatePackageSpec("tool", name); err != nil {
+			return err
+		}
+		if err := validateSegment("tool version", ver); err != nil {
+			return err
+		}
 		if check := toolPresentCmd(binPath, dataDir, toolchain, version, name, ver); check != nil && check.Run() == nil {
 			continue
 		}
@@ -259,7 +312,7 @@ func isolatedEnv(dataDir, miseBin string) []string {
 	cfgRoot := filepath.Dir(dataDir)
 	var env []string
 	for _, kv := range withoutMakeJobserverEnv(zenv.Environ()) {
-		if strings.HasPrefix(kv, "MISE_") {
+		if strings.HasPrefix(strings.ToUpper(kv), "MISE_") {
 			continue
 		}
 		env = append(env, kv)
@@ -291,19 +344,33 @@ func miseCommand(binPath, dataDir string, args ...string) *exec.Cmd {
 }
 
 func toolInstallCmd(binPath, dataDir, toolchain, version, name, ver string) (*exec.Cmd, error) {
+	if err := validateSegment("toolchain", toolchain); err != nil {
+		return nil, err
+	}
+	if err := validateSegment("version", version); err != nil {
+		return nil, err
+	}
+	if err := validatePackageSpec("tool", name); err != nil {
+		return nil, err
+	}
+	if err := validateSegment("tool version", ver); err != nil {
+		return nil, err
+	}
 	spec := miseToolName(toolchain) + "@" + version
 	var argv []string
 	switch toolchain {
 	case "ruby":
-		argv = []string{"gem", "install", name, "--version", ver, "--no-document"}
+		// RubyGems treats `--` as the separator for native-extension build_args,
+		// not end-of-options for gem names; leading `-` is rejected above.
+		argv = []string{"gem", "install", "--version", ver, "--no-document", name}
 	case "python":
-		argv = []string{"pip", "install", name + "==" + ver}
+		argv = []string{"pip", "install", "--", name + "==" + ver}
 	case "rust":
-		argv = []string{"cargo", "install", name, "--version", ver, "--locked"}
+		argv = []string{"cargo", "install", "--version", ver, "--locked", "--", name}
 	case "go":
-		argv = []string{"go", "install", name + "@" + ver}
+		argv = []string{"go", "install", "--", name + "@" + ver}
 	case "nodejs":
-		argv = []string{"npm", "install", "-g", "--no-fund", "--no-audit", name + "@" + ver}
+		argv = []string{"npm", "install", "-g", "--no-fund", "--no-audit", "--", name + "@" + ver}
 	case "java":
 		return nil, fmt.Errorf("toolchain java: no tool installer — Maven/Gradle come from the project wrapper (./mvnw / ./gradlew), not toolchain.java.tools")
 	default:
@@ -317,9 +384,9 @@ func toolPresentCmd(binPath, dataDir, toolchain, version, name, ver string) *exe
 	var argv []string
 	switch toolchain {
 	case "ruby":
-		argv = []string{"gem", "list", "--installed", "--exact", name, "--version", ver}
+		argv = []string{"gem", "list", "--installed", "--exact", "--version", ver, name}
 	case "nodejs":
-		argv = []string{"npm", "ls", "--global", "--depth=0", name + "@" + ver}
+		argv = []string{"npm", "ls", "--global", "--depth=0", "--", name + "@" + ver}
 	default:
 		return nil
 	}
@@ -336,6 +403,49 @@ func setEnvKey(env []string, key, val string) []string {
 		}
 	}
 	return append(env, prefix+val)
+}
+
+func isBlockedBuildEnvKey(k string) bool {
+	if k == "" || strings.ContainsAny(k, "=\x00") {
+		return true
+	}
+	u := strings.ToUpper(strings.TrimSpace(k))
+	return strings.HasPrefix(u, "MISE_") ||
+		strings.HasPrefix(u, "LD_") ||
+		strings.HasPrefix(u, "DYLD_") ||
+		u == "PATH" ||
+		u == "HOME"
+}
+
+func validateSegment(kind, s string) error {
+	if !isSafeSegment(s) {
+		return fmt.Errorf("tools: invalid %s %q", kind, s)
+	}
+	return nil
+}
+
+func isSafeSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, "-") || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if r == '/' || r == '\\' || r == '@' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePackageSpec(kind, s string) error {
+	if s == "" || s == "." || strings.HasPrefix(s, "-") || strings.Contains(s, "..") {
+		return fmt.Errorf("tools: invalid %s %q", kind, s)
+	}
+	for _, r := range s {
+		if r == '\\' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("tools: invalid %s %q", kind, s)
+		}
+	}
+	return nil
 }
 
 func withoutMakeJobserverEnv(env []string) []string {

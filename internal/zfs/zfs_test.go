@@ -593,6 +593,142 @@ func TestLock_holderDiesMidWait(t *testing.T) {
 	}
 }
 
+func TestTryLock_sanitizedEmptyNamePanics(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]string{
+		"dotdot":    "..",
+		"dot":       ".",
+		"slash":     "/",
+		"slashes":   "///...",
+		"dashes":    "---",
+		"colons":    ":::",
+		"backslash": `\`,
+	}
+	for hint, name := range cases {
+		t.Run(hint, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("TryLock(dir, %q) did not panic", name)
+				}
+			}()
+			_, _ = TryLock(dir, name)
+		})
+	}
+}
+
+func TestAtomicWriteKeepingMode_replacesSymlinkWithoutChmodTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := AtomicWriteKeepingMode(link, []byte("replaced")); err != nil {
+		t.Fatalf("AtomicWriteKeepingMode: %v", err)
+	}
+
+	linfo, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("link is still a symlink; want atomic replacement with regular file")
+	}
+	if got := linfo.Mode().Perm(); got != filePerm {
+		t.Errorf("replaced file mode = %o; want %o", got, filePerm)
+	}
+	gotTarget, err := os.ReadFile(target)
+	if err != nil || string(gotTarget) != "original" {
+		t.Errorf("symlink target modified: (%q, %v)", gotTarget, err)
+	}
+	tinfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tinfo.Mode().Perm(); got != 0o644 {
+		t.Errorf("symlink target mode changed to %o; want 0644", got)
+	}
+}
+
+func TestIsWorldWritableDir(t *testing.T) {
+	base := t.TempDir()
+	cases := map[string]struct {
+		mode os.FileMode
+		file bool
+		want bool
+	}{
+		"private 0700":        {mode: 0o700, want: false},
+		"standard 0755":       {mode: 0o755, want: false},
+		"world writable 0777": {mode: 0o777, want: true},
+		"sticky 1777":         {mode: os.ModeSticky | 0o777, want: true},
+		"world writable file": {mode: 0o666, file: true, want: false},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := filepath.Join(base, strings.ReplaceAll(hint, " ", "_"))
+			if c.file {
+				if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			got, err := IsWorldWritableDir(p)
+			if err != nil {
+				t.Fatalf("IsWorldWritableDir: %v", err)
+			}
+			if got != c.want {
+				t.Errorf("IsWorldWritableDir(%o) = %v; want %v", c.mode, got, c.want)
+			}
+		})
+	}
+}
+
+func TestOwnedByCurrentUser(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "mine")
+	if err := AtomicWrite(f, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	owned, err := OwnedByCurrentUser(f)
+	if err != nil || !owned {
+		t.Fatalf("OwnedByCurrentUser(own file) = (%v, %v); want (true, nil)", owned, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(f, link); err != nil {
+		t.Fatal(err)
+	}
+	owned, err = OwnedByCurrentUser(link)
+	if err != nil || !owned {
+		t.Fatalf("OwnedByCurrentUser(own symlink) = (%v, %v); want (true, nil)", owned, err)
+	}
+	if _, err := OwnedByCurrentUser(filepath.Join(dir, "missing")); !IsMissingErr(err) {
+		t.Errorf("OwnedByCurrentUser(missing) err = %v; want ErrNotExist", err)
+	}
+}
+
+func TestUserHomeDir(t *testing.T) {
+	want := t.TempDir()
+	t.Setenv("HOME", want)
+	got, err := UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	if got != want {
+		t.Errorf("UserHomeDir = %q; want %q", got, want)
+	}
+}
+
 func reapedChildPID(t *testing.T) int {
 	t.Helper()
 	exe, err := os.Executable()

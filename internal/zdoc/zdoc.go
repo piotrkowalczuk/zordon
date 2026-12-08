@@ -155,6 +155,11 @@ func Region(existing []byte, name, body, comment string) ([]byte, error) {
 	}
 	openMark := fmt.Sprintf("%s >>> zordon: %s", comment, name)
 	closeMark := fmt.Sprintf("%s <<< zordon: %s", comment, name)
+	for line := range strings.SplitSeq(body, "\n") {
+		if trimmed := strings.TrimRight(line, "\r"); trimmed == openMark || trimmed == closeMark {
+			return nil, fmt.Errorf("region %q body contains marker line %q", name, trimmed)
+		}
+	}
 
 	block := openMark + "\n"
 	if body = strings.Trim(body, "\n"); body != "" {

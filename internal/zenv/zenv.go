@@ -18,7 +18,9 @@ package zenv
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"strings"
@@ -110,38 +112,39 @@ func (e EnvironmentVariables) pathJoin(key string, dirs []string, prepend bool) 
 // Values are NOT shell-expanded (no $VAR / `cmd` substitution) — that's
 // what the service's env block is for.
 //
-// Missing or unreadable files are silently skipped — federation lets a
-// parent Alphasfile reference a dotenv that only exists in some
-// checkouts, and we don't want absence to abort a service spawn.
+// Missing, unreadable, or malformed (e.g. NUL-containing) files are skipped —
+// federation lets a parent Alphasfile reference a dotenv that only exists in
+// some checkouts, and we don't want absence to abort a service spawn. Callers
+// that want parse errors should use ParseFile.
 func (e EnvironmentVariables) JoinFile(paths ...string) EnvironmentVariables {
 	out := make(EnvironmentVariables, len(e))
 	maps.Copy(out, e)
 	for _, p := range paths {
-		f, err := zfs.Open(p)
+		parsed, err := ParseFile(p)
 		if err != nil {
 			continue
 		}
-		scanner := bufio.NewScanner(f)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			line = strings.TrimPrefix(line, "export ")
-			k, v, ok := strings.Cut(line, "=")
-			if !ok {
-				continue
-			}
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
-				v = v[1 : len(v)-1]
-			}
-			out[k] = v
-		}
-		_ = f.Close()
+		maps.Copy(out, parsed)
 	}
 	return out
+}
+
+// ParseFile parses a KEY=VAL dotenv file into an EnvironmentVariables map.
+// Blank lines, `#` comments, and entries with an empty key are skipped;
+// optional leading `export` followed by spaces or tabs is stripped. Lines
+// longer than 64 KiB are read without truncation, and NUL bytes anywhere in
+// the file return an error.
+func ParseFile(path string) (EnvironmentVariables, error) {
+	f, err := zfs.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	parsed, err := parseDotenv(f)
+	if err != nil {
+		return nil, fmt.Errorf("zenv: %s: %w", path, err)
+	}
+	return parsed, nil
 }
 
 // Slice serializes to the KEY=VAL list shape exec.Cmd.Env expects.
@@ -208,6 +211,45 @@ func UserHomeDir() (string, error) {
 		return "", fmt.Errorf("zenv: user home dir: %w", err)
 	}
 	return h, nil
+}
+
+const maxDotenvFileBytes = 16 << 20
+
+func parseDotenv(r io.Reader) (EnvironmentVariables, error) {
+	lr := &io.LimitedReader{R: r, N: maxDotenvFileBytes + 1}
+	br := bufio.NewReader(lr)
+	out := EnvironmentVariables{}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if lr.N == 0 {
+			return nil, fmt.Errorf("dotenv file exceeds %d bytes", maxDotenvFileBytes)
+		}
+		if strings.IndexByte(line, 0) >= 0 {
+			return nil, errors.New("dotenv contains NUL byte")
+		}
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			if rest, ok := strings.CutPrefix(line, "export"); ok && len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+				line = strings.TrimLeft(rest, " \t")
+			}
+			if k, v, ok := strings.Cut(line, "="); ok {
+				k = strings.TrimSpace(k)
+				if k != "" {
+					v = strings.TrimSpace(v)
+					if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
+						v = v[1 : len(v)-1]
+					}
+					out[k] = v
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+	}
 }
 
 // dedupStrings returns s with empty entries dropped and later duplicates

@@ -213,10 +213,14 @@ func TryLock(stateDir, name string) (UnlockFunc, error) {
 	if stateDir == "" || strings.TrimSpace(name) == "" {
 		panic("zfs: TryLock requires non-empty stateDir and name")
 	}
+	cleanName := sanitizeLockName(name)
+	if cleanName == "" {
+		panic(fmt.Sprintf("zfs: TryLock name %q sanitizes to empty", name))
+	}
 	if err := EnsureDir(stateDir); err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(stateDir, sanitizeLockName(name)+".lock")
+	lockPath := filepath.Join(stateDir, cleanName+".lock")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf("zfs: open lock %s: %w", lockPath, err)
@@ -309,32 +313,7 @@ func ProcessAlive(pid int) bool {
 // good state. The parent directory must already exist (callers
 // typically pair this with EnsureDir on the parent). Mode is 0o600.
 func AtomicWrite(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp.*")
-	if err != nil {
-		return fmt.Errorf("zfs: tempfile in %s: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath) // no-op if rename succeeded
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("zfs: write %s: %w", tmpPath, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("zfs: sync %s: %w", tmpPath, err)
-	}
-	if err := tmp.Chmod(filePerm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("zfs: chmod %s: %w", tmpPath, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("zfs: close %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("zfs: rename %s -> %s: %w", tmpPath, path, err)
-	}
-	return nil
+	return atomicWriteWithMode(path, data, filePerm)
 }
 
 // OpenAppendLog opens path in append-create mode with 0o600. Used
@@ -496,17 +475,13 @@ func ZordonHome(override string) (string, error) {
 //
 // A file that does not exist yet is created with AtomicWrite's own mode.
 func AtomicWriteKeepingMode(path string, data []byte) error {
-	mode := os.FileMode(0)
-	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
-		mode = fi.Mode().Perm()
+	mode := filePerm
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		if perm := fi.Mode().Perm(); perm != 0 {
+			mode = perm
+		}
 	}
-	if err := AtomicWrite(path, data); err != nil {
-		return err
-	}
-	if mode == 0 || mode == filePerm {
-		return nil
-	}
-	return os.Chmod(path, mode)
+	return atomicWriteWithMode(path, data, mode)
 }
 
 // Resolve joins a manifest-supplied relative path onto base and reports
@@ -778,7 +753,88 @@ func AtomicWriteExecutable(path string, r io.Reader) error {
 	return nil
 }
 
+// UserHomeDir returns the current user's home directory.
+func UserHomeDir() (string, error) {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("zfs: user home dir: %w", err)
+	}
+	return h, nil
+}
+
+// IsWorldWritableDir reports whether dir is a directory writable by other
+// users (including sticky directories such as /tmp at 0o1777).
+func IsWorldWritableDir(dir string) (bool, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false, err
+	}
+	return info.IsDir() && info.Mode().Perm()&0o002 != 0, nil
+}
+
+// OwnedByCurrentUser reports whether path is owned by the current effective UID.
+// For symlinks, both the link itself and its target must be owned by the caller.
+func OwnedByCurrentUser(path string) (bool, error) {
+	euid := os.Geteuid()
+	if euid < 0 {
+		return false, fmt.Errorf("zfs: invalid effective uid %d", euid)
+	}
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	owned, err := ownedByUID(linfo, euid)
+	if err != nil || !owned {
+		return owned, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		info, err := os.Stat(path)
+		if err != nil {
+			return false, err
+		}
+		return ownedByUID(info, euid)
+	}
+	return true, nil
+}
+
 const execFilePerm os.FileMode = 0o755
+
+func atomicWriteWithMode(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return fmt.Errorf("zfs: tempfile in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath) // no-op if rename succeeded
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("zfs: write %s: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("zfs: sync %s: %w", tmpPath, err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("zfs: chmod %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("zfs: close %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("zfs: rename %s -> %s: %w", tmpPath, path, err)
+	}
+	return nil
+}
+
+func ownedByUID(info os.FileInfo, euid int) (bool, error) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, fmt.Errorf("zfs: cannot inspect owner of %s", info.Name())
+	}
+	return int64(st.Uid) == int64(euid), nil
+}
 
 func sanitizeLockName(name string) string {
 	s := strings.NewReplacer("/", "-", ":", "-", "\\", "-").Replace(strings.TrimSpace(name))

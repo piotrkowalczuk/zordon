@@ -164,3 +164,29 @@ func TestUnique_disambiguates(t *testing.T) {
 		t.Errorf("collisions not disambiguated: %q %q %q", a, b, c)
 	}
 }
+
+func TestUnique_collidingMaxLengthNamesTerminate(t *testing.T) {
+	cases := map[string]string{
+		"exact 64 bytes": strings.Repeat("a", 64),
+		"over 64 bytes":  "provision__" + strings.Repeat("svc/part_", 10) + "step",
+	}
+	for hint, base := range cases {
+		t.Run(hint, func(t *testing.T) {
+			seen := map[string]struct{}{}
+			got := map[string]struct{}{}
+			for i := range 15 {
+				name := Unique(seen, base)
+				if len(name) == 0 || len(name) > 64 {
+					t.Fatalf("call %d: len(%q) = %d; want 1..64", i, name, len(name))
+				}
+				if SanitizeToolName(name) != name {
+					t.Fatalf("call %d: %q is not a valid sanitized tool name", i, name)
+				}
+				if _, dup := got[name]; dup {
+					t.Fatalf("call %d: duplicate tool name %q", i, name)
+				}
+				got[name] = struct{}{}
+			}
+		})
+	}
+}

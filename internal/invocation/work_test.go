@@ -1,6 +1,7 @@
 package invocation
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,6 +53,62 @@ func TestFindWorkFile_followsThePhysicalPath(t *testing.T) {
 	got, err := FindWorkFile(link)
 	if err != nil || got != filepath.Join(root, "real", WorkFileName) {
 		t.Fatalf("got %q, %v; the file above the symlink target applies", got, err)
+	}
+}
+
+func TestFindWorkFile_stopsAtWorldWritableDir(t *testing.T) {
+	outer := realTempDir(t)
+	ww := filepath.Join(outer, "shared-tmp")
+	sub := filepath.Join(ww, "sub")
+	proj := filepath.Join(sub, "proj")
+	if err := zfs.EnsureDir(proj); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ww, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ww, 0o700) })
+
+	// zordon.work inside the world-writable dir and above it must be ignored.
+	writeFile(t, filepath.Join(ww, WorkFileName))
+	writeFile(t, filepath.Join(outer, WorkFileName))
+
+	if got, err := FindWorkFile(proj); err != nil || got != "" {
+		t.Fatalf("FindWorkFile(below world-writable) = (%q, %v); want (\"\", nil)", got, err)
+	}
+	if got, err := FindWorkFile(ww); err != nil || got != "" {
+		t.Fatalf("FindWorkFile(world-writable) = (%q, %v); want (\"\", nil)", got, err)
+	}
+
+	// A trusted work file inside the non-world-writable child still applies
+	// without colliding with the ignored files in or above ww.
+	subWork := filepath.Join(sub, WorkFileName)
+	writeFile(t, subWork)
+	if got, err := FindWorkFile(proj); err != nil || got != subWork {
+		t.Fatalf("FindWorkFile(proj with sub work) = (%q, %v); want (%q, nil)", got, err, subWork)
+	}
+}
+
+func TestFindWorkFile_stopsAtHome(t *testing.T) {
+	outer := realTempDir(t)
+	home := filepath.Join(outer, "home")
+	proj := filepath.Join(home, "work", "proj")
+	if err := zfs.EnsureDir(proj); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+
+	// A zordon.work above $HOME must never be adopted.
+	writeFile(t, filepath.Join(outer, WorkFileName))
+	if got, err := FindWorkFile(proj); err != nil || got != "" {
+		t.Fatalf("FindWorkFile(under HOME with work above HOME) = (%q, %v); want (\"\", nil)", got, err)
+	}
+
+	// A zordon.work inside $HOME applies and does not conflict with the one above $HOME.
+	homeWork := filepath.Join(home, WorkFileName)
+	writeFile(t, homeWork)
+	if got, err := FindWorkFile(proj); err != nil || got != homeWork {
+		t.Fatalf("FindWorkFile(under HOME with work in HOME) = (%q, %v); want (%q, nil)", got, err, homeWork)
 	}
 }
 
