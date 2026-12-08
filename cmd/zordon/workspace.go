@@ -298,26 +298,28 @@ func workspaceAlphaRunning(inv *invocation.InvocationState, kc zlock.GlobalKeych
 	if kc.IsSet() && zfs.Exists(filepath.Join(inv.StateDir, "alpha.lock")) && kc.ForWorkspace(inv.StateDir).IsAlphaLockedBy(0) {
 		return true, nil
 	}
-	sock := inv.SocketPath()
-	fi, err := zfs.Lstat(sock)
-	if err != nil {
-		if zfs.IsMissingErr(err) {
-			return false, nil
+	for _, sock := range inv.SocketPaths() {
+		fi, err := zfs.Lstat(sock)
+		if err != nil {
+			if zfs.IsMissingErr(err) {
+				continue
+			}
+			return false, fmt.Errorf("inspect control socket %s: %w", sock, err)
 		}
-		return false, fmt.Errorf("inspect control socket %s: %w", sock, err)
+		if fi.Mode()&fs.ModeSocket == 0 {
+			continue
+		}
+		c, err := control.Dial(sock, 200*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return true, nil
+		}
+		if zfs.IsMissingErr(err) || errors.Is(err, syscall.ECONNREFUSED) {
+			continue
+		}
+		return false, fmt.Errorf("probe control socket %s: %w", sock, err)
 	}
-	if fi.Mode()&fs.ModeSocket == 0 {
-		return false, nil
-	}
-	c, err := control.Dial(sock, 200*time.Millisecond)
-	if err == nil {
-		_ = c.Close()
-		return true, nil
-	}
-	if zfs.IsMissingErr(err) || errors.Is(err, syscall.ECONNREFUSED) {
-		return false, nil
-	}
-	return false, fmt.Errorf("probe control socket %s: %w", sock, err)
+	return false, nil
 }
 
 // runWorkspaceServiceAdd materializes additional service checkouts into an

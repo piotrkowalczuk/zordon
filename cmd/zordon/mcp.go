@@ -715,7 +715,7 @@ func registerProvisionTools(ctx context.Context, srv *mcp.Server, log *zlog.Logg
 		if lv.state == nil {
 			continue
 		}
-		socket := lv.inv.SocketPath()
+		socket := lv.socketPath()
 		for _, p := range mcpserver.Provisions(lv.state.Services) {
 			name := mcpserver.Unique(seen, p.ToolName())
 			provID, sock := p.ID, socket

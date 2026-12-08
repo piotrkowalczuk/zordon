@@ -12,6 +12,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/control"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/protocol"
+	"github.com/piotrkowalczuk/zordon/internal/registry"
 	"github.com/piotrkowalczuk/zordon/internal/summary"
 	"github.com/piotrkowalczuk/zordon/internal/tools"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
@@ -158,6 +159,7 @@ type startConfig struct {
 	alphaBin    string
 	alphaLog    string
 	zordonHome  string
+	kc          zlock.GlobalKeychain
 	timeout     time.Duration
 	failfast    bool
 	verbose     bool
@@ -184,33 +186,40 @@ func canReuse(isLeaf bool, old *protocol.StateInfo, cfgHash string) bool {
 //	reused=true  → adopt the running alpha as-is (af is nil; old carries its state)
 //	reused=false → af is freshly resolved; old (if non-nil) is a running alpha
 //	               the caller must stop before spawning the replacement.
-func resolveLevel(ctx context.Context, lvl ChainLevel, cfgHash string, parentCtx *alphasfile.ParentContext, testCfg alphasfile.TestConfig, kc zlock.GlobalKeychain) (af *alphasfile.Alphasfile, ports *znet.Picker, old *protocol.StateInfo, reused bool, err error) {
+func resolveLevel(ctx context.Context, lvl ChainLevel, cfgHash string, parentCtx *alphasfile.ParentContext, testCfg alphasfile.TestConfig, kc zlock.GlobalKeychain) (af *alphasfile.Alphasfile, ports *znet.Picker, old *protocol.StateInfo, oldSock string, reused bool, err error) {
 	stateCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	resp, stateErr := control.Roundtrip(stateCtx, lvl.inv.SocketPath(), &protocol.Request{Op: protocol.OpState})
-	switch {
-	case stateErr == nil && resp != nil && resp.State != nil:
-		old = resp.State
-	case stateErr != nil && !control.IsNotRunning(stateErr):
-		return nil, nil, nil, false, fmt.Errorf("query running alpha state: %w", stateErr)
+	oldSock = lvl.inv.SocketPath()
+	for _, sock := range lvl.inv.SocketPaths() {
+		resp, stateErr := control.Roundtrip(stateCtx, sock, &protocol.Request{Op: protocol.OpState})
+		switch {
+		case stateErr == nil && resp != nil && resp.State != nil:
+			old = resp.State
+			oldSock = sock
+		case stateErr != nil && !control.IsNotRunning(stateErr):
+			return nil, nil, nil, "", false, fmt.Errorf("query running alpha state: %w", stateErr)
+		}
+		if old != nil {
+			break
+		}
 	}
 	if canReuse(lvl.IsLeaf(), old, cfgHash) {
-		return nil, nil, old, true, nil
+		return nil, nil, old, oldSock, true, nil
 	}
 	// Fresh: Plan (ordering; a cycle fails here) then Compute (eval + effects),
 	// over the tree loaded once at discovery, the same bytes cfgHash covers.
 	plan, err := alphasfile.NewManifestStateFromTree(lvl.tree, lvl.inv).Plan(parentCtx, cfgHash, testCfg)
 	if err != nil {
-		return nil, nil, old, false, err
+		return nil, nil, old, oldSock, false, err
 	}
 	if kc.IsSet() {
 		ports = plan.ReservePorts(kc)
 	}
 	af, err = plan.Compute()
 	if err != nil {
-		return nil, nil, old, false, err
+		return nil, nil, old, oldSock, false, err
 	}
-	return af, ports, old, false, nil
+	return af, ports, old, oldSock, false, nil
 }
 
 // reconcileAlpha brings a freshly resolved level's alpha into being: stop a
@@ -218,9 +227,12 @@ func resolveLevel(ctx context.Context, lvl ChainLevel, cfgHash string, parentCtx
 // replacement and block until it has accepted the config (EventDone) or
 // failed. Resolution already happened (resolveLevel) — so a config that
 // won't even parse never tears down the old, healthy alpha.
-func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfile, ports *znet.Picker, old *protocol.StateInfo, parentDotenv []string, parentEnv map[string]string, cfg startConfig, log *zlog.Logger) (*summary.StartSummary, error) {
+func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfile, ports *znet.Picker, old *protocol.StateInfo, oldSock string, parentDotenv []string, parentEnv map[string]string, cfg startConfig, log *zlog.Logger) (*summary.StartSummary, error) {
 	inv := lvl.inv
 	sock := inv.SocketPath()
+	if oldSock == "" {
+		oldSock = sock
+	}
 
 	oldPID := 0
 	oldHasLock := false
@@ -232,12 +244,23 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 			reason = "drift detected (config changed since alpha started)"
 		}
 		log.Info("zordon", "%s [%s]: %s, restarting alpha pid=%d", lvl.afPath, inv.FsHash, reason, old.PID)
-		if _, e := control.Roundtrip(ctx, sock, &protocol.Request{Op: protocol.OpShutdown}); e != nil && !control.IsNotRunning(e) {
+		if _, e := control.Roundtrip(ctx, oldSock, &protocol.Request{Op: protocol.OpShutdown}); e != nil && !control.IsNotRunning(e) {
 			log.Error("zordon", "shutdown %s: %v", lvl.afPath, e)
 		}
 	}
-	if err := waitAlphaGone(ctx, lvl.Keychain(), sock, oldPID, oldHasLock, cfg.timeout, log); err != nil {
+	if err := waitAlphaGone(ctx, lvl.Keychain(), oldSock, oldPID, oldHasLock, cfg.timeout, log); err != nil {
 		return nil, fmt.Errorf("%s: waiting for old alpha to exit: %w", lvl.afPath, err)
+	}
+	if oldSock != sock {
+		if err := waitAlphaGone(ctx, lvl.Keychain(), sock, 0, true, cfg.timeout, log); err != nil {
+			return nil, fmt.Errorf("%s: waiting for old alpha to exit: %w", lvl.afPath, err)
+		}
+	}
+	if legacyHash := inv.LegacyFsHash(); legacyHash != "" && cfg.zordonHome != "" && cfg.kc.IsSet() {
+		const legacyReapGrace = 2 * time.Second
+		if err := registry.ReapByFsHash(cfg.kc, cfg.zordonHome, legacyHash, legacyReapGrace, log); err != nil {
+			log.Error("zordon", "legacy registry reap: %v", err)
+		}
 	}
 
 	levelLog := inv.AlphaLogPath()

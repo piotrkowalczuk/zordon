@@ -970,6 +970,86 @@ func assertCaseVariantWorkspacesDir(t *testing.T, root, variant string) {
 	assertResolveErr(t, "ResolveInvocation", upperMain, err, nil, "reserved")
 }
 
+func TestInvocationState_SocketPaths_symlinkCanonicalization(t *testing.T) {
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	realRoot := filepath.Join(base, "real-project")
+	writeAlphasfile(t, realRoot)
+	realWS := filepath.Join(realRoot, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, realWS)
+
+	linkRoot := filepath.Join(base, "link-project")
+	mustSymlink(t, realRoot, linkRoot)
+	linkWS := filepath.Join(linkRoot, WorkspacesDirName, "feat")
+
+	invReal, err := NewInvocationState(realRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState(realRoot): %v", err)
+	}
+	invLink, err := NewInvocationState(linkRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState(linkRoot): %v", err)
+	}
+	if invReal.FsHash != invLink.FsHash {
+		t.Fatalf("FsHash mismatch: real=%q link=%q", invReal.FsHash, invLink.FsHash)
+	}
+	if invReal.SocketPath() != invLink.SocketPath() {
+		t.Fatalf("SocketPath mismatch: real=%q link=%q", invReal.SocketPath(), invLink.SocketPath())
+	}
+	if got := invReal.LegacySocketPath(); got != "" {
+		t.Errorf("realRoot LegacySocketPath() = %q, want empty", got)
+	}
+	if got := invReal.LegacyFsHash(); got != "" {
+		t.Errorf("realRoot LegacyFsHash() = %q, want empty", got)
+	}
+	wantLegacyHash := shortSum([]byte(linkRoot))
+	if got := invLink.LegacyFsHash(); got != wantLegacyHash {
+		t.Errorf("linkRoot LegacyFsHash() = %q, want %q", got, wantLegacyHash)
+	}
+	wantLegacy := filepath.Join(zfs.SystemTempDir(), "zordon-"+wantLegacyHash, "alpha.sock")
+	if got := invLink.LegacySocketPath(); got != wantLegacy {
+		t.Errorf("linkRoot LegacySocketPath() = %q, want %q", got, wantLegacy)
+	}
+	if paths := invReal.SocketPaths(); len(paths) != 1 || paths[0] != invReal.SocketPath() {
+		t.Errorf("realRoot SocketPaths() = %v, want [%s]", paths, invReal.SocketPath())
+	}
+	if paths := invLink.SocketPaths(); len(paths) != 2 || paths[0] != invLink.SocketPath() || paths[1] != wantLegacy {
+		t.Errorf("linkRoot SocketPaths() = %v, want [%s %s]", paths, invLink.SocketPath(), wantLegacy)
+	}
+
+	wsReal, err := NewInvocationState(realWS)
+	if err != nil {
+		t.Fatalf("NewInvocationState(realWS): %v", err)
+	}
+	wsLink, err := NewInvocationState(linkWS)
+	if err != nil {
+		t.Fatalf("NewInvocationState(linkWS): %v", err)
+	}
+	if wsReal.FsHash != wsLink.FsHash || wsReal.SocketPath() != wsLink.SocketPath() {
+		t.Fatalf("workspace canonical mismatch: real=(%q,%q) link=(%q,%q)", wsReal.FsHash, wsReal.SocketPath(), wsLink.FsHash, wsLink.SocketPath())
+	}
+	if wsLink.LegacySocketPath() == "" || wsLink.LegacySocketPath() == wsLink.SocketPath() {
+		t.Errorf("workspace link LegacySocketPath() = %q, want distinct non-empty path", wsLink.LegacySocketPath())
+	}
+
+	atReal, err := NewInvocationStateAt(realRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationStateAt(realRoot): %v", err)
+	}
+	atLink, err := NewInvocationStateAt(linkRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationStateAt(linkRoot): %v", err)
+	}
+	if atReal.SocketPath() != atLink.SocketPath() {
+		t.Errorf("NewInvocationStateAt SocketPath mismatch: real=%q link=%q", atReal.SocketPath(), atLink.SocketPath())
+	}
+	if atLink.LegacySocketPath() != wantLegacy {
+		t.Errorf("NewInvocationStateAt LegacySocketPath() = %q, want %q", atLink.LegacySocketPath(), wantLegacy)
+	}
+}
+
 func assertResolveErr(t *testing.T, fn, arg string, err, wantErr error, wantText string) {
 	t.Helper()
 	if err == nil {

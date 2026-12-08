@@ -39,7 +39,7 @@ Both reject `--workspace=main`, which has no per-service checkout.
 project's `Alphasfile`, and adopts it as the leaf — same file on disk,
 different invocation. Every level carries two short hashes:
 
-- **`fs::hash()`** — `sha(invocation_dir)`. Identifies *which alpha
+- **`fs::hash()`** — `sha(realpath(invocation_dir))`. Identifies *which alpha
   instance* this is; names the socket / tmp dir. `main` and `feature`
   get distinct `fs::hash()` ⇒ distinct sockets, state dirs, and fresh
   `pickport()` values — they run side by side without colliding.
