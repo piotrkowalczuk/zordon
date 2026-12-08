@@ -729,6 +729,164 @@ func TestUserHomeDir(t *testing.T) {
 	}
 }
 
+func TestLstat(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	info, err := Lstat(link)
+	if err != nil {
+		t.Fatalf("Lstat(link): %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("Lstat(link) mode = %v; want symlink", info.Mode())
+	}
+}
+
+func TestEnsurePrivateDir_createsAndTightensOwnedDirs(t *testing.T) {
+	t.Run("creates missing leaf at 0700", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "leaf")
+		if err := EnsurePrivateDir(dir); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		assertDirMode(t, dir, 0o700)
+	})
+
+	t.Run("creates nested missing parents at 0700", func(t *testing.T) {
+		base := t.TempDir()
+		parent := filepath.Join(base, "a")
+		leaf := filepath.Join(parent, "b")
+		if err := EnsurePrivateDir(leaf); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		assertDirMode(t, parent, 0o700)
+		assertDirMode(t, leaf, 0o700)
+	})
+
+	t.Run("tightens owned 0755 dir to 0700", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "owned")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsurePrivateDir(dir); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		assertDirMode(t, dir, 0o700)
+	})
+}
+
+func TestEnsurePrivateDir_rejectsSymlinkWithoutChmodTarget(t *testing.T) {
+	base := t.TempDir()
+	victim := filepath.Join(base, "victim")
+	if err := os.Mkdir(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("EnsurePrivateDir(symlink) = nil; want error")
+	}
+	if err := EnsurePrivateDir(link + string(filepath.Separator)); err == nil {
+		t.Fatal("EnsurePrivateDir(symlink/) = nil; want error")
+	}
+	assertDirMode(t, victim, 0o755)
+}
+
+func TestEnsurePrivateDir_rejectsDanglingSymlink(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "nonexistent")
+	link := filepath.Join(base, "dangling")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("EnsurePrivateDir(dangling symlink) = nil; want error")
+	}
+	if Exists(target) {
+		t.Fatal("dangling symlink target was created")
+	}
+}
+
+func TestEnsurePrivateDir_rejectsSharedAndInvalidPaths(t *testing.T) {
+	base := t.TempDir()
+
+	filePath := filepath.Join(base, "regular")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(filePath); err == nil {
+		t.Fatal("EnsurePrivateDir(regular file) = nil; want error")
+	}
+
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"world writable 0777": {mode: 0o777},
+		"sticky 1755":         {mode: os.ModeSticky | 0o755},
+		"sticky world 1777":   {mode: os.ModeSticky | 0o777},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			dir := filepath.Join(base, strings.ReplaceAll(hint, " ", "_"))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := EnsurePrivateDir(dir); err == nil {
+				t.Fatalf("EnsurePrivateDir(%o) = nil; want error", c.mode)
+			}
+			after, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode() != before.Mode() {
+				t.Errorf("mode changed from %v to %v on rejected dir", before.Mode(), after.Mode())
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "   ", "/", "/tmp"} {
+		if err := EnsurePrivateDir(bad); err == nil {
+			t.Errorf("EnsurePrivateDir(%q) = nil; want error", bad)
+		}
+	}
+}
+
+func assertDirMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%s is not a directory", path)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Errorf("%s mode = %04o; want %04o", path, got, want)
+	}
+}
+
 func reapedChildPID(t *testing.T) int {
 	t.Helper()
 	exe, err := os.Executable()

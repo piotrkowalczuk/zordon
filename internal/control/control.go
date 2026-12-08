@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,8 +27,11 @@ import (
 // 0700 parent directory so process-global umask never needs to be mutated.
 // Stale sockets from a dead previous alpha are removed automatically.
 func Listen(path string) (net.Listener, error) {
-	if err := ensureSocketDir(filepath.Dir(path)); err != nil {
-		return nil, err
+	if strings.TrimSpace(path) == "" || strings.HasSuffix(path, string(filepath.Separator)) {
+		return nil, fmt.Errorf("control: invalid socket path %q", path)
+	}
+	if err := zfs.EnsurePrivateDir(filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("control dir %s: %w", filepath.Dir(path), err)
 	}
 	if err := unlinkStale(path); err != nil {
 		return nil, err
@@ -135,28 +140,28 @@ func WaitListening(ctx context.Context, path string) error {
 	}
 }
 
-func ensureSocketDir(dir string) error {
-	if err := zfs.EnsureDir(dir); err != nil {
-		return fmt.Errorf("control dir %s: %w", dir, err)
-	}
-	if err := syscall.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("chmod control dir %s: %w", dir, err)
-	}
-	return nil
-}
-
 // unlinkStale removes a socket file if and only if no one is listening on it.
 func unlinkStale(path string) error {
-	if zfs.Missing(path) {
-		return nil
+	fi, err := zfs.Lstat(path)
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return nil
+		}
+		return fmt.Errorf("lstat %s: %w", path, err)
 	}
-	if _, err := zfs.Stat(path); err != nil {
-		return fmt.Errorf("stat %s: %w", path, err)
+	if fi.Mode()&fs.ModeSocket == 0 {
+		return fmt.Errorf("%s exists and is not a unix socket", path)
 	}
 	c, err := net.DialTimeout("unix", path, 200*time.Millisecond)
 	if err == nil {
 		_ = c.Close()
 		return fmt.Errorf("%s is already in use by another alpha", path)
+	}
+	if zfs.IsMissingErr(err) {
+		return nil
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("probe existing socket %s: %w", path, err)
 	}
 	return zfs.RemoveIfPresent(path)
 }

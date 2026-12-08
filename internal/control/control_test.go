@@ -103,6 +103,189 @@ func TestListen_concurrentCallsSafeUnderRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestListen_rejectsUnsafeParentDir(t *testing.T) {
+	t.Run("symlinked parent dir leaves target untouched", func(t *testing.T) {
+		base := shortTempDir(t)
+		victim := filepath.Join(base, "victim")
+		if err := os.Mkdir(victim, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victim, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(base, "link")
+		if err := os.Symlink(victim, link); err != nil {
+			t.Fatal(err)
+		}
+
+		ln, err := Listen(filepath.Join(link, "a.sock"))
+		if err == nil {
+			_ = ln.Close()
+			t.Fatal("Listen under symlink parent = nil; want error")
+		}
+		assertPerm(t, victim, 0o755)
+		if _, err := os.Lstat(filepath.Join(victim, "a.sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("socket created inside symlink target: %v", err)
+		}
+	})
+
+	t.Run("shared world-writable or sticky parent dir untouched", func(t *testing.T) {
+		base := shortTempDir(t)
+		cases := map[string]os.FileMode{
+			"world-writable": 0o777,
+			"sticky":         os.ModeSticky | 0o755,
+			"sticky-world":   os.ModeSticky | 0o777,
+		}
+		for hint, mode := range cases {
+			t.Run(hint, func(t *testing.T) {
+				dir := filepath.Join(base, hint)
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, mode); err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				ln, err := Listen(filepath.Join(dir, "a.sock"))
+				if err == nil {
+					_ = ln.Close()
+					t.Fatalf("Listen in %s dir = nil; want error", hint)
+				}
+				after, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.Mode() != before.Mode() {
+					t.Errorf("%s dir mode changed from %v to %v", hint, before.Mode(), after.Mode())
+				}
+			})
+		}
+	})
+
+	t.Run("direct /tmp socket rejected", func(t *testing.T) {
+		sock := filepath.Join("/tmp", fmt.Sprintf("zctl-reject-%d.sock", os.Getpid()))
+		ln, err := Listen(sock)
+		if err == nil {
+			_ = ln.Close()
+			t.Fatal("Listen(/tmp/...) = nil; want error")
+		}
+	})
+}
+
+func TestListen_refusesToUnlinkNonSocket(t *testing.T) {
+	t.Run("regular file", func(t *testing.T) {
+		dir := shortTempDir(t)
+		path := filepath.Join(dir, "keep.txt")
+		if err := os.WriteFile(path, []byte("keep-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ln, err := Listen(path)
+		if err == nil {
+			_ = ln.Close()
+			t.Fatal("Listen on regular file = nil; want error")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "keep-me" {
+			t.Fatalf("regular file modified or unlinked: (%q, %v)", got, err)
+		}
+	})
+
+	t.Run("symlink to regular file", func(t *testing.T) {
+		dir := shortTempDir(t)
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("keep-target"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "a.sock")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		ln, err := Listen(link)
+		if err == nil {
+			_ = ln.Close()
+			t.Fatal("Listen on symlink = nil; want error")
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink unlinked or modified: (%v, %v)", fi, err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "keep-target" {
+			t.Fatalf("target modified or unlinked: (%q, %v)", got, err)
+		}
+	})
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		dir := shortTempDir(t)
+		link := filepath.Join(dir, "a.sock")
+		if err := os.Symlink(filepath.Join(dir, "missing"), link); err != nil {
+			t.Fatal(err)
+		}
+
+		ln, err := Listen(link)
+		if err == nil {
+			_ = ln.Close()
+			t.Fatal("Listen on dangling symlink = nil; want error")
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("dangling symlink unlinked or modified: (%v, %v)", fi, err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		dir := shortTempDir(t)
+		sub := filepath.Join(dir, "a.sock")
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		ln, err := Listen(sub)
+		if err == nil {
+			_ = ln.Close()
+			t.Fatal("Listen on directory = nil; want error")
+		}
+		if fi, err := os.Lstat(sub); err != nil || !fi.IsDir() {
+			t.Fatalf("directory unlinked or modified: (%v, %v)", fi, err)
+		}
+	})
+}
+
+func TestListen_replacesStaleSocketAndRejectsLiveSocket(t *testing.T) {
+	dir := shortTempDir(t)
+	sock := filepath.Join(dir, "a.sock")
+
+	first, err := Listen(sock)
+	if err != nil {
+		t.Fatalf("initial Listen: %v", err)
+	}
+	uln, ok := first.(*net.UnixListener)
+	if !ok {
+		_ = first.Close()
+		t.Fatalf("listener type = %T; want *net.UnixListener", first)
+	}
+
+	if dup, err := Listen(sock); err == nil {
+		_ = dup.Close()
+		_ = first.Close()
+		t.Fatal("second Listen on active socket = nil; want error")
+	}
+
+	uln.SetUnlinkOnClose(false)
+	_ = first.Close()
+
+	rebound, err := Listen(sock)
+	if err != nil {
+		t.Fatalf("Listen replacing stale socket: %v", err)
+	}
+	defer rebound.Close()
+	assertPerm(t, sock, 0o600)
+}
+
 func TestRoundtrip_honorsPreCanceledContext(t *testing.T) {
 	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "missing.sock")

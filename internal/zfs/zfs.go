@@ -207,6 +207,72 @@ func EnsureSharedDir(path string) error {
 	return nil
 }
 
+// EnsurePrivateDir makes path exist as a non-symlink directory owned by the
+// current effective UID with mode 0o700. It rejects symlinks, non-directories,
+// foreign-owned directories, filesystem roots, and world-writable or sticky
+// shared directories (such as /tmp) instead of following or chmodding them.
+// Existing owned non-shared directories with broader modes (such as 0o755 or
+// 0o750) are tightened to 0o700 via an O_NOFOLLOW file descriptor.
+func EnsurePrivateDir(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("zfs: ensure private dir: empty path")
+	}
+	clean := filepath.Clean(path)
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return fmt.Errorf("zfs: resolve private dir %s: %w", path, err)
+	}
+	if filepath.Dir(abs) == abs {
+		return fmt.Errorf("zfs: private dir %s must not be a filesystem root", path)
+	}
+	euid := os.Geteuid()
+	if euid < 0 {
+		return fmt.Errorf("zfs: invalid effective uid %d", euid)
+	}
+
+	linfo, err := os.Lstat(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.Mkdir(clean, privateDirPerm); mkErr != nil {
+			if errors.Is(mkErr, os.ErrNotExist) {
+				if pErr := os.MkdirAll(filepath.Dir(clean), privateDirPerm); pErr != nil {
+					return fmt.Errorf("zfs: ensure private dir %s: %w", path, pErr)
+				}
+				mkErr = os.Mkdir(clean, privateDirPerm)
+			}
+			if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return fmt.Errorf("zfs: ensure private dir %s: %w", path, mkErr)
+			}
+		}
+		linfo, err = os.Lstat(clean)
+	}
+	if err != nil {
+		return fmt.Errorf("zfs: lstat private dir %s: %w", path, err)
+	}
+	if err := validatePrivateDirInfo(path, linfo, euid); err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("zfs: open private dir %s: %w", path, err)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("zfs: fstat private dir %s: %w", path, err)
+	}
+	if err := validatePrivateDirInfo(path, finfo, euid); err != nil {
+		return err
+	}
+	if finfo.Mode().Perm() != privateDirPerm {
+		if err := f.Chmod(privateDirPerm); err != nil {
+			return fmt.Errorf("zfs: chmod private dir %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
 // TryLock attempts a non-blocking exclusive flock on <stateDir>/<name>.lock.
 // When held by another process, it returns a *LockError wrapping ErrLocked.
 func TryLock(stateDir, name string) (UnlockFunc, error) {
@@ -396,6 +462,10 @@ func IsMissingErr(err error) bool {
 // exposed so business logic doesn't import "os" just for one call.
 // FileInfo is os.FileInfo (interface from io/fs).
 func Stat(path string) (FileInfo, error) { return os.Stat(path) }
+
+// Lstat is a thin chokepoint for lstat(2), inspecting path without following a
+// trailing symlink.
+func Lstat(path string) (FileInfo, error) { return os.Lstat(path) }
 
 // SameFile reports whether fi1 and fi2 describe the same underlying file
 // (inode + device on Unix). Used by alpha's file teardown to verify a path has
@@ -797,7 +867,30 @@ func OwnedByCurrentUser(path string) (bool, error) {
 	return true, nil
 }
 
-const execFilePerm os.FileMode = 0o755
+const (
+	execFilePerm   os.FileMode = 0o755
+	privateDirPerm os.FileMode = 0o700
+)
+
+func validatePrivateDirInfo(path string, info os.FileInfo, euid int) error {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("zfs: private dir %s must not be a symlink", path)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("zfs: private dir %s is not a directory", path)
+	}
+	owned, err := ownedByUID(info, euid)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return fmt.Errorf("zfs: private dir %s is not owned by current user", path)
+	}
+	if info.Mode()&os.ModeSticky != 0 || info.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("zfs: private dir %s must not be world-writable or sticky", path)
+	}
+	return nil
+}
 
 func atomicWriteWithMode(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
