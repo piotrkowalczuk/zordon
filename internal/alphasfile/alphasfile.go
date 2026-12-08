@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1329,9 +1330,10 @@ func NewManifestStateFromTree(tree *Tree, inv *invocation.InvocationState) *Mani
 // the cumulative toolchain pins (so the child inherits go/rust/ruby
 // versions from above without having to re-declare).
 type ParentContext struct {
-	byModule  map[string]map[string]map[string]cty.Value // module → toolchain → name
-	toolchain map[string]*ToolchainConfig
-	sysenv    []string
+	byModule   map[string]map[string]map[string]cty.Value // module → toolchain → name
+	toolchain  map[string]*ToolchainConfig
+	sysenv     []string
+	anchorDirs []string
 }
 
 // NewParentContext builds a ParentContext from already-resolved services
@@ -1346,6 +1348,11 @@ func NewParentContext(services []*Service) *ParentContext {
 	for _, s := range services {
 		if s == nil || s.Runtime == nil {
 			continue
+		}
+		for _, dir := range []string{s.Runtime.EtcDir, s.Runtime.VarDir} {
+			if clean, ok := cleanAnchorRoot(dir); ok && !slices.Contains(pc.anchorDirs, clean) {
+				pc.anchorDirs = append(pc.anchorDirs, clean)
+			}
 		}
 		tc, name := s.Toolchain, s.Runtime.Name
 		obj := map[string]cty.Value{
@@ -1395,6 +1402,11 @@ func (pc *ParentContext) Merge(services []*Service) *ParentContext {
 				pc.byModule[module][tc] = map[string]cty.Value{}
 			}
 			maps.Copy(pc.byModule[module][tc], byName)
+		}
+	}
+	for _, dir := range next.anchorDirs {
+		if !slices.Contains(pc.anchorDirs, dir) {
+			pc.anchorDirs = append(pc.anchorDirs, dir)
 		}
 	}
 	return pc
@@ -1772,4 +1784,16 @@ func checkConfinedExe(f *treeFile, checkout, exe string, inConfine bool) error {
 		return fmt.Errorf("exe path %q: %w", exe, zfs.ErrPathEscape)
 	}
 	return nil
+}
+
+func cleanAnchorRoot(dir string) (string, bool) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return "", false
+	}
+	clean := filepath.Clean(trimmed)
+	if filepath.Dir(clean) == clean {
+		return "", false
+	}
+	return clean, true
 }

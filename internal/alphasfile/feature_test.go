@@ -15,13 +15,13 @@ package "web" {
       git { url = "github.com/x/web" }
 
       file "base" {
-        path = "/tmp/base"
+        path = "${fs::tmp()}/base"
         body = "base"
       }
 
       file "extra" {
         enabled = features.extra
-        path    = "/tmp/extra"
+        path    = "${fs::tmp()}/extra"
         body    = "extra"
       }
 
@@ -106,7 +106,7 @@ package "web" {
 
       file "scrape" {
         enabled = features.metrics
-        path    = "/tmp/scrape"
+        path    = "${fs::tmp()}/scrape"
         body    = "port=${package.prom.component.prom.service.go.prom.vars.port}"
       }
     }

@@ -26,8 +26,12 @@ func TestExampleFederationPrint(t *testing.T) {
 	parent := NewParentContext([]*Service{{
 		Toolchain: ToolchainGo,
 		Runtime: &RuntimeConfig{
-			Name: "caddy",
-			Vars: map[string]any{"http": int64(8080), "config_dir": "/tmp/conf.d"},
+			Name:   "caddy",
+			EtcDir: "/repo/examples/federation_macos/workspaces/main/etc/caddy",
+			Vars: map[string]any{
+				"http":       int64(8080),
+				"config_dir": "/repo/examples/federation_macos/workspaces/main/etc/caddy/conf.d",
+			},
 		},
 		Package: &Package{Toolchain: ToolchainGo, Git: "github.com/caddyserver/caddy"},
 	}})

@@ -219,7 +219,7 @@ func TestAlphaState_shutdownAll_ownerAwareFileCleanup(t *testing.T) {
 	replacedPath := filepath.Join(dir, "replaced.env")
 	modifiedPath := filepath.Join(dir, "modified.env")
 
-	state := &alphaState{shutdownCh: make(chan struct{})}
+	state := &alphaState{stateDir: dir, shutdownCh: make(chan struct{})}
 	var logBuf bytes.Buffer
 	log := zlog.New(&logBuf, true)
 
@@ -270,7 +270,7 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 	// parallel while their supervised services are still draining.
 	var teardownWG sync.WaitGroup
 	for i := range generations - 1 {
-		st := &alphaState{shutdownCh: make(chan struct{})}
+		st := &alphaState{stateDir: dir, shutdownCh: make(chan struct{})}
 		sc := newServiceCtx(fmt.Sprintf("svc-%d", i), "go")
 		st.addService(sc)
 		body := fmt.Sprintf("GEN=%d\n", i)
@@ -294,7 +294,7 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 	}
 
 	// Create the final surviving alpha while all prior generations are mid-teardown.
-	finalState := &alphaState{shutdownCh: make(chan struct{})}
+	finalState := &alphaState{stateDir: dir, shutdownCh: make(chan struct{})}
 	wantFinal := fmt.Sprintf("GEN=%d\n", generations-1)
 	if err := materializeFiles([]*alphasfile.File{{Name: "dotenv", Path: envPath, Body: wantFinal}}, finalState, log); err != nil {
 		t.Fatalf("materializeFiles final: %v", err)
@@ -333,7 +333,7 @@ func TestAlphaState_concurrentCreateAndDestroy_consistentFileSideEffect(t *testi
 			}
 			defer unlock()
 
-			st := &alphaState{shutdownCh: make(chan struct{})}
+			st := &alphaState{stateDir: dir, shutdownCh: make(chan struct{})}
 			body := fmt.Sprintf("LOCKED_GEN=%d\n", id)
 			if err := materializeFiles([]*alphasfile.File{{Name: "dotenv", Path: envPath, Body: body}}, st, log); err != nil {
 				t.Errorf("materializeFiles(%d): %v", id, err)

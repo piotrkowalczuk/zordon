@@ -650,6 +650,288 @@ func TestNewRootCommand_workspaceEnvEmptyDefaultsAndCLIEmptyRejected(t *testing.
 	}
 }
 
+func TestMaterializeFiles_allowsConfinedRoots(t *testing.T) {
+	base := t.TempDir()
+	zordonHome := filepath.Join(base, ".zordon")
+	parentRoot := filepath.Join(base, "fed")
+	projectRoot := filepath.Join(parentRoot, "project")
+	stateDir := filepath.Join(projectRoot, "workspaces", "main")
+	svcSrc := filepath.Join(projectRoot, "src", "svc1")
+	sockDir := filepath.Join(t.TempDir(), "zordon-abcd1234ef567890")
+	sockPath := filepath.Join(sockDir, "alpha.sock")
+
+	for _, d := range []string{zordonHome, parentRoot, stateDir, svcSrc, sockDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(parentRoot, "Alphasfile"), []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parentVhost := filepath.Join(parentRoot, "workspaces", "main", "etc", "caddy", "conf.d", "httpbin.caddy")
+	etcFile := filepath.Join(stateDir, "etc", "app", "app.conf")
+	tmpFile := filepath.Join(sockDir, "app.env")
+	srcFile := filepath.Join(svcSrc, ".env")
+
+	state := &alphaState{
+		zordonHome: zordonHome,
+		stateDir:   stateDir,
+		sockPath:   sockPath,
+		shutdownCh: make(chan struct{}),
+		config: &alphasfile.Alphasfile{
+			Services: []*alphasfile.Service{{
+				Toolchain: alphasfile.ToolchainGo,
+				Package:   &alphasfile.Package{Src: svcSrc, InPlace: true},
+				Runtime:   &alphasfile.RuntimeConfig{Name: "svc1", Checkout: svcSrc, Dir: svcSrc},
+			}},
+		},
+	}
+	var logBuf bytes.Buffer
+	log := zlog.New(&logBuf, true)
+
+	err := materializeFiles([]*alphasfile.File{
+		{Name: "etc", Path: etcFile, Body: "ETC=1\n"},
+		{Name: "tmp", Path: tmpFile, Body: "TMP=1\n"},
+		{Name: "rel", Path: "cfg/app.yaml", Body: "REL=1\n"},
+		{Name: "src", Path: srcFile, Body: "SRC=1\n"},
+		{Name: "fed", Path: parentVhost, Body: "FED=1\n"},
+	}, state, log)
+	if err != nil {
+		t.Fatalf("materializeFiles: %v", err)
+	}
+
+	wantContents := map[string]string{
+		etcFile:                                 "ETC=1\n",
+		tmpFile:                                 "TMP=1\n",
+		filepath.Join(stateDir, "cfg/app.yaml"): "REL=1\n",
+		srcFile:                                 "SRC=1\n",
+		parentVhost:                             "FED=1\n",
+	}
+	for p, want := range wantContents {
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", p, string(got), want)
+		}
+	}
+}
+
+func TestMaterializeFiles_rejectsEscapesAndSymlinks(t *testing.T) {
+	t.Run("escapes and invalid targets", func(t *testing.T) {
+		cases := map[string]struct {
+			pathKind string
+			wantErr  error
+		}{
+			"empty path":                        {pathKind: "empty", wantErr: zfs.ErrEmptyPath},
+			"outside absolute path":             {pathKind: "outside", wantErr: zfs.ErrPathEscape},
+			"tilde home path":                   {pathKind: "tilde", wantErr: zfs.ErrPathEscape},
+			"relative dotdot escape":            {pathKind: "rel_escape", wantErr: zfs.ErrPathEscape},
+			"nested relative dotdot escape":     {pathKind: "rel_nested_escape", wantErr: zfs.ErrPathEscape},
+			"equals stateDir":                   {pathKind: "state_root", wantErr: zfs.ErrPathEscape},
+			"equals tmpDir":                     {pathKind: "tmp_root", wantErr: zfs.ErrPathEscape},
+			"symlink dir escapes stateDir":      {pathKind: "symlink_dir", wantErr: zfs.ErrPathEscape},
+			"uncleaned symlink dotdot":          {pathKind: "symlink_dotdot", wantErr: zfs.ErrPathEscape},
+			"trailing symlink at target":        {pathKind: "trailing_symlink", wantErr: zfs.ErrPathEscape},
+			"socket in /tmp does not open /tmp": {pathKind: "raw_tmp", wantErr: zfs.ErrPathEscape},
+			"forged in-place outside root":      {pathKind: "forged_inplace", wantErr: zfs.ErrPathEscape},
+			"parent outside zordonHome bound":   {pathKind: "unbounded_parent", wantErr: zfs.ErrPathEscape},
+			"no configured roots fails closed":  {pathKind: "no_roots", wantErr: zfs.ErrPathEscape},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				base := t.TempDir()
+				outside := t.TempDir()
+				outsideSub := filepath.Join(outside, "sub")
+				if err := os.MkdirAll(outsideSub, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				sentinel := filepath.Join(outside, "keep.txt")
+				if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				zordonHome := filepath.Join(base, "home", ".zordon")
+				projRoot := filepath.Join(base, "outside-bound", "proj")
+				stateDir := filepath.Join(projRoot, "workspaces", "main")
+				sockDir := filepath.Join(t.TempDir(), "zordon-abcd1234ef567890")
+				sockPath := filepath.Join(sockDir, "alpha.sock")
+				for _, d := range []string{zordonHome, filepath.Join(stateDir, "etc", "app"), sockDir} {
+					if err := os.MkdirAll(d, 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(base, "outside-bound", "Alphasfile"), []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				state := &alphaState{
+					zordonHome: zordonHome,
+					stateDir:   stateDir,
+					sockPath:   sockPath,
+					shutdownCh: make(chan struct{}),
+					config: &alphasfile.Alphasfile{
+						Services: []*alphasfile.Service{{
+							Toolchain: alphasfile.ToolchainGo,
+							Package:   &alphasfile.Package{Src: outside, InPlace: true},
+							Runtime:   &alphasfile.RuntimeConfig{Name: "forged", Checkout: outside, Dir: outside},
+						}},
+					},
+				}
+
+				inStateVictim := filepath.Join(stateDir, "etc", "app", "victim.conf")
+				if err := os.WriteFile(inStateVictim, []byte("untouched"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var target string
+				switch c.pathKind {
+				case "empty":
+					target = ""
+				case "outside":
+					target = filepath.Join(outside, "pwn.conf")
+				case "tilde":
+					target = "~/.ssh/authorized_keys"
+				case "rel_escape":
+					target = "../pwn.conf"
+				case "rel_nested_escape":
+					target = "etc/../../pwn.conf"
+				case "state_root":
+					target = stateDir
+				case "tmp_root":
+					target = sockDir
+				case "symlink_dir":
+					plantSymlink(t, stateDir, filepath.Join("etc", "link"), outsideSub)
+					target = filepath.Join(stateDir, "etc", "link", "pwn.conf")
+				case "symlink_dotdot":
+					plantSymlink(t, stateDir, filepath.Join("etc", "link"), outsideSub)
+					target = filepath.Join(stateDir, "etc", "link") + string(filepath.Separator) + filepath.FromSlash("../pwn.conf")
+				case "trailing_symlink":
+					plantSymlink(t, stateDir, filepath.Join("etc", "app", "link.conf"), inStateVictim)
+					target = filepath.Join(stateDir, "etc", "app", "link.conf")
+				case "raw_tmp":
+					state.sockPath = "/tmp/alpha.sock"
+					target = "/tmp/zordon-escape-test.conf"
+				case "forged_inplace":
+					target = filepath.Join(outside, "pwn.conf")
+				case "unbounded_parent":
+					target = filepath.Join(base, "outside-bound", "workspaces", "main", "etc", "caddy", "pwn.caddy")
+				case "no_roots":
+					state = &alphaState{shutdownCh: make(chan struct{})}
+					target = filepath.Join(outside, "pwn.conf")
+				}
+
+				var logBuf bytes.Buffer
+				log := zlog.New(&logBuf, true)
+				err := materializeFiles([]*alphasfile.File{{Name: "bad", Path: target, Body: "pwned"}}, state, log)
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("materializeFiles(%q) error = %v, want errors.Is(_, %v)", target, err, c.wantErr)
+				}
+
+				gotVictim, err := os.ReadFile(inStateVictim)
+				if err != nil || string(gotVictim) != "untouched" {
+					t.Errorf("in-state victim modified: (%q, %v)", string(gotVictim), err)
+				}
+				entries, err := os.ReadDir(outside)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 2 || entries[0].Name() != "keep.txt" || entries[1].Name() != "sub" {
+					t.Errorf("outside directory was modified: %v", entries)
+				}
+			})
+		}
+	})
+
+	t.Run("existing directory target rejected", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "workspaces", "main")
+		dirTarget := filepath.Join(stateDir, "etc", "app", "existing-dir")
+		if err := os.MkdirAll(dirTarget, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
+		var logBuf bytes.Buffer
+		err := materializeFiles([]*alphasfile.File{{Name: "dir", Path: dirTarget, Body: "x"}}, state, zlog.New(&logBuf, true))
+		if err == nil {
+			t.Fatal("materializeFiles(existing dir) = nil; want error")
+		}
+	})
+
+	t.Run("all-or-nothing pre-validation writes nothing on batch error", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "workspaces", "main")
+		outside := t.TempDir()
+		goodPath := filepath.Join(stateDir, "etc", "app", "good.conf")
+		badPath := filepath.Join(outside, "bad.conf")
+		state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
+		var logBuf bytes.Buffer
+
+		err := materializeFiles([]*alphasfile.File{
+			{Name: "good", Path: goodPath, Body: "GOOD=1\n"},
+			{Name: "bad", Path: badPath, Body: "BAD=1\n"},
+		}, state, zlog.New(&logBuf, true))
+		if !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("materializeFiles error = %v, want zfs.ErrPathEscape", err)
+		}
+		if zfs.Exists(goodPath) {
+			t.Fatalf("good file %s was written despite later invalid file in batch", goodPath)
+		}
+		if zfs.Exists(badPath) {
+			t.Fatalf("bad file %s was written", badPath)
+		}
+	})
+}
+
+func TestRemoveWrittenFiles_skipsSymlinkAndNonRegular(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "workspaces", "main")
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("ORIG=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	symPath := filepath.Join(stateDir, "etc", "app", "sym.env")
+	dirPath := filepath.Join(stateDir, "etc", "app", "dir.env")
+	state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
+	var logBuf bytes.Buffer
+	log := zlog.New(&logBuf, true)
+
+	if err := materializeFiles([]*alphasfile.File{
+		{Name: "sym", Path: symPath, Body: "ORIG=1\n"},
+		{Name: "dir", Path: dirPath, Body: "ORIG=1\n"},
+	}, state, log); err != nil {
+		t.Fatalf("materializeFiles: %v", err)
+	}
+
+	// Replace the written regular files with a symlink and a directory before shutdown.
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dirPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	state.shutdownAll(log)
+
+	if fi, err := os.Lstat(symPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink at %s was removed or altered: (%v, %v)", symPath, fi, err)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "ORIG=1\n" {
+		t.Errorf("symlink target victim was modified or deleted: (%q, %v)", string(got), err)
+	}
+	if fi, err := os.Lstat(dirPath); err != nil || !fi.IsDir() {
+		t.Errorf("directory at %s was removed or altered: (%v, %v)", dirPath, fi, err)
+	}
+}
+
 func plantSymlink(t *testing.T, stateDir, linkRel, target string) {
 	t.Helper()
 	linkPath := filepath.Join(stateDir, linkRel)

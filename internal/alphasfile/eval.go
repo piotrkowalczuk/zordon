@@ -3,10 +3,12 @@ package alphasfile
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math/big"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -143,6 +145,7 @@ type resolver struct {
 	// test:: HCL functions need; zero value disables them.
 	testCfg TestConfig
 
+	parentAnchorDirs []string
 	curSvc           string
 	ports            *znet.Picker
 	resolvedServices []*Service
@@ -168,8 +171,10 @@ type Plan struct {
 func (m *ManifestState) Plan(parent *ParentContext, cfgHash string, testCfg TestConfig) (*Plan, error) {
 	name, root := m.name, m.root
 	var seed map[string]map[string]map[string]cty.Value
+	var parentAnchors []string
 	if parent != nil {
 		seed = parent.byModule
+		parentAnchors = slices.Clone(parent.anchorDirs)
 	}
 	if seed == nil {
 		seed = map[string]map[string]map[string]cty.Value{}
@@ -184,16 +189,17 @@ func (m *ManifestState) Plan(parent *ParentContext, cfgHash string, testCfg Test
 		excludePorts = []int{WorkspacePort(m.inv.FsHash)}
 	}
 	r := &resolver{
-		path:            name,
-		afDir:           filepath.Dir(absPath),
-		root:            root,
-		inv:             m.inv,
-		cfgHash:         cfgHash,
-		serviceByModule: seed,
-		tree:            m.tree,
-		taken:           map[string]string{},
-		testCfg:         testCfg,
-		ports:           znet.NewPicker(zlock.GlobalKeychain{}, excludePorts...),
+		path:             name,
+		afDir:            filepath.Dir(absPath),
+		root:             root,
+		inv:              m.inv,
+		cfgHash:          cfgHash,
+		serviceByModule:  seed,
+		tree:             m.tree,
+		taken:            map[string]string{},
+		testCfg:          testCfg,
+		parentAnchorDirs: parentAnchors,
+		ports:            znet.NewPicker(zlock.GlobalKeychain{}, excludePorts...),
 	}
 
 	parentKnown := map[string]struct{}{}
@@ -883,6 +889,10 @@ func (r *resolver) evalProducerNode(n *node, st *svcState) error {
 			return fmt.Errorf("file %q: block lost between parse and eval", n.name)
 		}
 		path, body, err := evalFileExpr(fb, r.ctxWith(st.self, st.dirs))
+		if err != nil {
+			return err
+		}
+		path, err = r.confineServiceFilePath(st, fb.Name, path)
 		if err != nil {
 			return err
 		}
@@ -2613,4 +2623,133 @@ func valueDesc(v cty.Value) string {
 		return "null"
 	}
 	return v.Type().FriendlyName()
+}
+
+func (r *resolver) confineServiceFilePath(st *svcState, fileName, rawPath string) (string, error) {
+	if strings.ContainsRune(rawPath, '\x00') {
+		return "", fmt.Errorf("file.%s.path: path contains NUL byte: %w", fileName, zfs.ErrPathEscape)
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("file.%s.path: %w", fileName, zfs.ErrEmptyPath)
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return "", fmt.Errorf("file.%s.path %q must stay inside invocation directories: %w", fileName, rawPath, zfs.ErrPathEscape)
+	}
+
+	var resolved zfs.Path
+	if !filepath.IsAbs(trimmed) {
+		base := r.relativeServiceFileBase()
+		if base == "" {
+			return "", fmt.Errorf("file.%s.path %q cannot be resolved without invocation state directory: %w", fileName, rawPath, zfs.ErrPathEscape)
+		}
+		p, err := zfs.NewPathBuilder(base, zfs.ConfinedRelative()).Build(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("file.%s.path: %w", fileName, err)
+		}
+		resolved = p
+	} else {
+		roots := r.allowedServiceFileRoots(st)
+		if len(roots) == 0 {
+			return "", fmt.Errorf("file.%s.path %q has no allowed root directory: %w", fileName, rawPath, zfs.ErrPathEscape)
+		}
+		p, err := checkWithinAnyRoot(trimmed, roots)
+		if err != nil {
+			return "", fmt.Errorf("file.%s.path: %w", fileName, err)
+		}
+		resolved = p
+	}
+	if err := rejectTrailingSymlink(resolved.String()); err != nil {
+		return "", fmt.Errorf("file.%s.path: %w", fileName, err)
+	}
+	return resolved.String(), nil
+}
+
+func (r *resolver) relativeServiceFileBase() string {
+	if r.inv == nil {
+		return ""
+	}
+	if isSafeServiceFileRoot(r.inv.StateDir) {
+		return filepath.Clean(r.inv.StateDir)
+	}
+	if isSafeServiceFileRoot(r.inv.TmpDir) {
+		return filepath.Clean(r.inv.TmpDir)
+	}
+	return ""
+}
+
+func (r *resolver) allowedServiceFileRoots(st *svcState) []string {
+	var roots []string
+	add := func(dir string) {
+		if !isSafeServiceFileRoot(dir) {
+			return
+		}
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		if !slices.Contains(roots, clean) {
+			roots = append(roots, clean)
+		}
+	}
+	if r.inv != nil {
+		add(r.inv.StateDir)
+		add(r.inv.TmpDir)
+	}
+	if !st.dirs.confined {
+		add(st.dirs.root)
+		for _, dir := range r.parentAnchorDirs {
+			add(dir)
+		}
+	}
+	return roots
+}
+
+func isSafeServiceFileRoot(dir string) bool {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	if filepath.Dir(clean) == clean {
+		return false
+	}
+	if clean == "/tmp" || clean == "/private/tmp" || clean == filepath.Clean(zfs.SystemTempDir()) {
+		return false
+	}
+	if fi, err := zfs.Lstat(clean); err == nil {
+		if fi.Mode()&fs.ModeSticky != 0 || fi.Mode().Perm()&0o002 != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func checkWithinAnyRoot(target string, roots []string) (zfs.Path, error) {
+	var lexicalErr error
+	cleanedTarget := filepath.Clean(target)
+	for _, root := range roots {
+		p, err := zfs.NewPathBuilder(root, zfs.Confine(), zfs.StrictDescendant()).Check(target)
+		if err == nil {
+			return p, nil
+		}
+		if lexicalErr == nil && zfs.Within(root, cleanedTarget) {
+			lexicalErr = err
+		}
+	}
+	if lexicalErr != nil {
+		return zfs.Path{}, lexicalErr
+	}
+	return zfs.Path{}, fmt.Errorf("%q is outside allowed directories: %w", target, zfs.ErrPathEscape)
+}
+
+func rejectTrailingSymlink(path string) error {
+	fi, err := zfs.Lstat(path)
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s must not be a symlink: %w", path, zfs.ErrPathEscape)
+	}
+	return nil
 }

@@ -382,13 +382,35 @@ func AtomicWrite(path string, data []byte) error {
 	return atomicWriteWithMode(path, data, filePerm)
 }
 
-// OpenAppendLog opens path in append-create mode with 0o600. Used
-// for long-lived log files (alpha.log, level logs) where multiple
-// writes from the same process are concatenated. Caller closes.
+// OpenAppendLog opens path in append-create mode with 0o600 without following
+// trailing symlinks, and verifies via fstat that the opened descriptor is a
+// regular file owned by the current effective UID with no group/other
+// permissions. Caller closes.
 func OpenAppendLog(path string) (*File, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, filePerm)
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("zfs: open append log: empty path")
+	}
+	euid := os.Geteuid()
+	if euid < 0 {
+		return nil, fmt.Errorf("zfs: invalid effective uid %d", euid)
+	}
+	// O_NONBLOCK prevents hanging if an attacker pre-created a readerless FIFO.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf("zfs: open append log %s: %w", path, err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("zfs: fstat append log %s: %w", path, err)
+	}
+	if err := validateAppendLogInfo(path, fi, euid); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := syscall.SetNonblock(int(f.Fd()), false); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("zfs: configure append log %s: %w", path, err)
 	}
 	return f, nil
 }
@@ -888,6 +910,23 @@ func validatePrivateDirInfo(path string, info os.FileInfo, euid int) error {
 	}
 	if info.Mode()&os.ModeSticky != 0 || info.Mode().Perm()&0o002 != 0 {
 		return fmt.Errorf("zfs: private dir %s must not be world-writable or sticky", path)
+	}
+	return nil
+}
+
+func validateAppendLogInfo(path string, info os.FileInfo, euid int) error {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("zfs: append log %s must be a regular file", path)
+	}
+	owned, err := ownedByUID(info, euid)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return fmt.Errorf("zfs: append log %s is not owned by current user", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("zfs: append log %s has group/other permissions %04o", path, perm)
 	}
 	return nil
 }

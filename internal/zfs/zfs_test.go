@@ -873,6 +873,210 @@ func TestEnsurePrivateDir_rejectsSharedAndInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestOpenAppendLog_createsAndAppendsOwnedFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "alpha.log")
+
+	f, err := OpenAppendLog(p)
+	if err != nil {
+		t.Fatalf("OpenAppendLog(fresh): %v", err)
+	}
+	if _, err := f.WriteString("first\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("write first: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
+
+	info, err := os.Lstat(p)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", p, err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("fresh log mode = %04o; want 0600", got)
+	}
+
+	f, err = OpenAppendLog(p)
+	if err != nil {
+		t.Fatalf("OpenAppendLog(existing): %v", err)
+	}
+	if _, err := f.WriteString("second\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("write second: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close second: %v", err)
+	}
+
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	if string(got) != "first\nsecond\n" {
+		t.Errorf("log content = %q; want %q", string(got), "first\nsecond\n")
+	}
+}
+
+func TestOpenAppendLog_rejectsSymlinks(t *testing.T) {
+	t.Run("symlink to regular file", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "victim.txt")
+		if err := os.WriteFile(target, []byte("untouched\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(base, "alpha.log")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := OpenAppendLog(link)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(symlink) = nil; want error")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "untouched\n" {
+			t.Errorf("symlink target modified: got %q; want %q", string(got), "untouched\n")
+		}
+	})
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "nonexistent.log")
+		link := filepath.Join(base, "alpha.log")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := OpenAppendLog(link)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(dangling symlink) = nil; want error")
+		}
+		if Exists(target) {
+			t.Fatal("dangling symlink target was created")
+		}
+	})
+}
+
+func TestOpenAppendLog_rejectsGroupAndOtherPermissions(t *testing.T) {
+	cases := map[string]struct {
+		mode os.FileMode
+	}{
+		"world readable 0644": {mode: 0o644},
+		"group readable 0640": {mode: 0o640},
+		"other readable 0604": {mode: 0o604},
+		"group writable 0660": {mode: 0o660},
+		"world writable 0666": {mode: 0o666},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "alpha.log")
+			if err := os.WriteFile(p, []byte("orig\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, c.mode); err != nil {
+				t.Fatal(err)
+			}
+
+			f, err := OpenAppendLog(p)
+			if err == nil {
+				_ = f.Close()
+				t.Fatalf("OpenAppendLog(mode %04o) = nil; want error", c.mode)
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != c.mode {
+				t.Errorf("mode changed from %04o to %04o on rejected log", c.mode, got)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != "orig\n" {
+				t.Errorf("file modified on rejected open: got %q", string(data))
+			}
+		})
+	}
+}
+
+func TestOpenAppendLog_rejectsNonRegularFiles(t *testing.T) {
+	t.Run("fifo without reader", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "alpha.fifo")
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenAppendLog(p)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(fifo without reader) = nil; want error")
+		}
+	})
+
+	t.Run("fifo with reader", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "alpha.fifo")
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		f, err := OpenAppendLog(p)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(fifo with reader) = nil; want error")
+		}
+		if !strings.Contains(err.Error(), "regular file") {
+			t.Errorf("error = %v; want substring %q", err, "regular file")
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "dir")
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenAppendLog(p)
+		if err == nil {
+			_ = f.Close()
+			t.Fatal("OpenAppendLog(dir) = nil; want error")
+		}
+	})
+
+	t.Run("empty path", func(t *testing.T) {
+		for _, bad := range []string{"", "   "} {
+			if f, err := OpenAppendLog(bad); err == nil {
+				_ = f.Close()
+				t.Errorf("OpenAppendLog(%q) = nil; want error", bad)
+			}
+		}
+	})
+}
+
+func TestValidateAppendLogInfo_rejectsForeignOwner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "alpha.log")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = validateAppendLogInfo(p, fi, os.Geteuid()+1)
+	if err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Fatalf("validateAppendLogInfo(foreign uid) = %v; want ownership error", err)
+	}
+}
+
 func assertDirMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
 	info, err := os.Lstat(path)

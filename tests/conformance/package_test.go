@@ -66,7 +66,7 @@ package "proxy" {
     service "go" "proxy" {
       package = "example.com/proxy@v0.0.0"
       file "routes" {
-        path = "/tmp/routes"
+        path = "${fs::tmp()}/routes"
         body = "%{for name, s in inputs.sites}${s.host}=${s.port};%{endfor}"
       }
     }
