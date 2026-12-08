@@ -437,7 +437,7 @@ func newRootCommand(runFn func(context.Context, runConfig) error) *ff.Command {
 		Name:      "run",
 		Usage:     "alpha run --socket <path> [--log-file <path>]",
 		ShortHelp: "run the alpha supervisor; signals readiness on --ready-fd if set",
-		Flags:     runFlags,
+		Flags:     ignoreEmptyEnvFlags(runFlags, "workspace"),
 		Exec: func(ctx context.Context, args []string) error {
 			zordonHome, err := zfs.ZordonHome(home.Path())
 			if err != nil {
@@ -1943,8 +1943,10 @@ func materializeFiles(files []*alphasfile.File, state *alphaState, log *zlog.Log
 // worktree, so only etc/var need pre-creation here.
 func ensureAnchorDirs(stateDir string, services []*alphasfile.Service, log *zlog.Logger) error {
 	type anchorDir struct {
-		svc string
-		dir string
+		svc  string
+		dir  string
+		path zfs.Path
+		has  bool
 	}
 	var toEnsure []anchorDir
 	for _, s := range services {
@@ -1962,20 +1964,31 @@ func ensureAnchorDirs(stateDir string, services []*alphasfile.Service, log *zlog
 			if a.dir == "" {
 				continue
 			}
+			item := anchorDir{svc: s.Name(), dir: a.dir}
 			if stateDir != "" {
 				base, err := zfs.NewPathBuilder(stateDir, zfs.ConfinedRelative()).Build(a.sub)
 				if err != nil {
 					return fmt.Errorf("service %s: %s dir: %w", s.Name(), a.sub, err)
 				}
-				if _, err := zfs.NewPathBuilder(base.String(), zfs.Confine(), zfs.StrictDescendant()).Check(a.dir); err != nil {
+				checked, err := zfs.NewPathBuilder(base.String(), zfs.Confine(), zfs.StrictDescendant()).Check(a.dir)
+				if err != nil {
 					return fmt.Errorf("service %s: %s dir: %w", s.Name(), a.sub, err)
 				}
+				item.path = checked
+				item.dir = checked.String()
+				item.has = true
 			}
-			toEnsure = append(toEnsure, anchorDir{svc: s.Name(), dir: a.dir})
+			toEnsure = append(toEnsure, item)
 		}
 	}
 	for _, item := range toEnsure {
-		if err := zfs.EnsureDir(item.dir); err != nil {
+		var err error
+		if item.has {
+			err = item.path.EnsureDir()
+		} else {
+			err = zfs.EnsureDir(item.dir)
+		}
+		if err != nil {
 			return fmt.Errorf("service %s: %w", item.svc, err)
 		}
 		log.Info("alpha", "ensured anchor dir %s", item.dir)
@@ -4279,7 +4292,9 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 		if svc.Runtime != nil && svc.Runtime.Checkout != "" {
 			checkout = svc.Runtime.Checkout
 		}
-		if err := verifyCheckoutPaths(stateDir, checkout, dest); err != nil {
+		var err error
+		checkout, dest, err = verifyCheckoutPaths(stateDir, checkout, dest)
+		if err != nil {
 			return "", err
 		}
 		var workspace *source.Workspace
@@ -4308,7 +4323,8 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 			// Re-check after materialization so a symlink committed inside the
 			// repository (e.g. exe offset pointing outside checkout) cannot
 			// escape on the first checkout.
-			if err := verifyCheckoutPaths(stateDir, checkout, dest); err != nil {
+			_, dest, err = verifyCheckoutPaths(stateDir, checkout, dest)
+			if err != nil {
 				return "", err
 			}
 			return dest, nil
@@ -4336,7 +4352,8 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 		if warn != "" {
 			log.Warn("alpha", "prepare %s: %s", name, warn)
 		}
-		if err := verifyCheckoutPaths(stateDir, checkout, dest); err != nil {
+		_, dest, err = verifyCheckoutPaths(stateDir, checkout, dest)
+		if err != nil {
 			return "", err
 		}
 		return dest, nil
@@ -4346,32 +4363,42 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 	}
 }
 
-func verifyCheckoutPaths(stateDir, checkout, dest string) error {
+func verifyCheckoutPaths(stateDir, checkout, dest string) (string, string, error) {
+	checkedCheckout := checkout
+	checkedDest := dest
 	if stateDir != "" {
 		srcDir, err := zfs.NewPathBuilder(stateDir, zfs.ConfinedRelative()).Build("src")
 		if err != nil {
-			return fmt.Errorf("checkout path: %w", err)
+			return "", "", fmt.Errorf("checkout path: %w", err)
 		}
 		srcCheck := zfs.NewPathBuilder(srcDir.String(), zfs.Confine(), zfs.StrictDescendant())
-		if _, err := srcCheck.Check(checkout); err != nil {
-			return fmt.Errorf("checkout path: %w", err)
+		cPath, err := srcCheck.Check(checkout)
+		if err != nil {
+			return "", "", fmt.Errorf("checkout path: %w", err)
 		}
+		checkedCheckout = cPath.String()
 		if dest != checkout {
-			if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dest); err != nil {
-				return fmt.Errorf("checkout dir: %w", err)
+			dPath, err := zfs.NewPathBuilder(checkedCheckout, zfs.Confine()).Check(dest)
+			if err != nil {
+				return "", "", fmt.Errorf("checkout dir: %w", err)
 			}
 			if _, err := srcCheck.Check(dest); err != nil {
-				return fmt.Errorf("checkout dir: %w", err)
+				return "", "", fmt.Errorf("checkout dir: %w", err)
 			}
+			checkedDest = dPath.String()
+		} else {
+			checkedDest = checkedCheckout
 		}
-		return nil
+		return checkedCheckout, checkedDest, nil
 	}
 	if dest != checkout {
-		if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dest); err != nil {
-			return fmt.Errorf("checkout dir: %w", err)
+		dPath, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dest)
+		if err != nil {
+			return "", "", fmt.Errorf("checkout dir: %w", err)
 		}
+		checkedDest = dPath.String()
 	}
-	return nil
+	return checkedCheckout, checkedDest, nil
 }
 
 // prepareBuild runs the service's build step in dest (the worktree from
@@ -4395,11 +4422,15 @@ func prepareBuild(ctx context.Context, svc *alphasfile.Service, sc *serviceCtx, 
 			if err != nil {
 				return fmt.Errorf("bin dir: %w", err)
 			}
-			if _, err := zfs.NewPathBuilder(binBase.String(), zfs.Confine()).Check(binDir); err != nil {
+			checkedBin, err := zfs.NewPathBuilder(binBase.String(), zfs.Confine()).Check(binDir)
+			if err != nil {
 				return fmt.Errorf("bin dir: %w", err)
 			}
-		}
-		if err := zfs.EnsureDir(binDir); err != nil {
+			binDir = checkedBin.String()
+			if err := checkedBin.EnsureDir(); err != nil {
+				return fmt.Errorf("mkdir bin dir: %w", err)
+			}
+		} else if err := zfs.EnsureDir(binDir); err != nil {
 			return fmt.Errorf("mkdir bin dir: %w", err)
 		}
 	}
@@ -4564,4 +4595,39 @@ func newPrepareRunner(name string, stream *safeEncoder, log *zlog.Logger) source
 			return ctx.Err()
 		}
 	}
+}
+
+// ignoreEmptyEnvFlagSet treats an empty environment value as unset for the
+// named flags while preserving explicit CLI validation (e.g. `--workspace ""`).
+type ignoreEmptyEnvFlagSet struct {
+	*ff.FlagSet
+	names map[string]bool
+}
+
+func ignoreEmptyEnvFlags(fs *ff.FlagSet, names ...string) *ignoreEmptyEnvFlagSet {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return &ignoreEmptyEnvFlagSet{FlagSet: fs, names: m}
+}
+
+func (s *ignoreEmptyEnvFlagSet) WalkFlags(fn func(ff.Flag) error) error {
+	return s.FlagSet.WalkFlags(func(f ff.Flag) error {
+		if name, ok := f.GetLongName(); ok && s.names[name] {
+			return fn(ignoreEmptyEnvFlag{Flag: f})
+		}
+		return fn(f)
+	})
+}
+
+type ignoreEmptyEnvFlag struct {
+	ff.Flag
+}
+
+func (f ignoreEmptyEnvFlag) SetValue(v string) error {
+	if v == "" {
+		return nil
+	}
+	return f.Flag.SetValue(v)
 }

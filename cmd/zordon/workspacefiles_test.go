@@ -553,6 +553,38 @@ func TestWorkspaceFilePath_rejectsReservedMetadataAndCaseVariants(t *testing.T) 
 			})
 		}
 	})
+
+	t.Run("child paths under reserved files rejected", func(t *testing.T) {
+		root := t.TempDir()
+		named := namedWorkspaceInv(root, "feature")
+		mustDir(t, named.Dir)
+		for _, rel := range []string{
+			"alpha.lock/pwn.txt",
+			"alpha.log/pwn.txt",
+			"zordon.lock/pwn.txt",
+			"upstream.json/pwn.txt",
+			".workspace/pwn.txt",
+			".WORKSPACE/pwn.txt",
+			"Alphasfile/pwn.txt",
+			"ALPHASFILE/nested/pwn.txt",
+		} {
+			if _, err := workspaceFilePath(named, nil, rel); err == nil {
+				t.Errorf("workspaceFilePath(%q) in named workspace succeeded, want refusal", rel)
+			}
+		}
+		for _, rel := range []string{"alpha.lock.tmp", "Alphasfile.bak", ".workspace_notes"} {
+			if _, err := workspaceFilePath(named, nil, rel); err != nil {
+				t.Errorf("workspaceFilePath(%q) in named workspace = %v, want accepted", rel, err)
+			}
+		}
+
+		mainInv := mainWorkspaceInv(root)
+		for _, rel := range []string{"Alphasfile/pwn.txt", "zordon.lock/pwn.txt"} {
+			if _, err := workspaceFilePath(mainInv, nil, rel); err == nil {
+				t.Errorf("workspaceFilePath(%q) in main succeeded, want refusal", rel)
+			}
+		}
+	})
 }
 
 func discardLogger() *zlog.Logger { return zlog.New(io.Discard, false) }

@@ -497,6 +497,159 @@ func TestPrepareWorkspace_refusesCommittedExeSymlinkOnFirstCheckout(t *testing.T
 	}
 }
 
+func TestAlphaConfinement_rejectsUncleanedSymlinkDotDot(t *testing.T) {
+	outside := t.TempDir()
+	outsideSub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(outsideSub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "workspaces", "feat")
+	plantSymlink(t, stateDir, filepath.Join("etc", "link"), outsideSub)
+	plantSymlink(t, stateDir, filepath.Join("bin", "link"), outsideSub)
+	plantSymlink(t, stateDir, filepath.Join("src", "app", "link"), outsideSub)
+
+	var logBuf, wireBuf bytes.Buffer
+	log := zlog.New(&logBuf, true)
+	stream := newSafeEncoder(protocol.NewEncoder(&wireBuf))
+
+	t.Run("ensureAnchorDirs", func(t *testing.T) {
+		uncleanEtc := filepath.Join(stateDir, "etc", "link") + string(filepath.Separator) + filepath.FromSlash("../pwn-etc")
+		svc := &alphasfile.Service{
+			Toolchain: alphasfile.ToolchainGo,
+			Runtime:   &alphasfile.RuntimeConfig{Name: "app", EtcDir: uncleanEtc},
+		}
+		err := ensureAnchorDirs(stateDir, []*alphasfile.Service{svc}, log)
+		if !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("ensureAnchorDirs(%q) = %v, want zfs.ErrPathEscape", uncleanEtc, err)
+		}
+		if zfs.Exists(filepath.Join(outside, "pwn-etc")) {
+			t.Fatal("ensureAnchorDirs created directory outside stateDir via symlink/..")
+		}
+	})
+
+	t.Run("prepareBuild", func(t *testing.T) {
+		uncleanBin := filepath.Join(stateDir, "bin", "link") + string(filepath.Separator) + filepath.FromSlash("../pwn-bin")
+		svc := &alphasfile.Service{
+			Toolchain: alphasfile.ToolchainGo,
+			Package:   &alphasfile.Package{Src: t.TempDir()},
+			Runtime:   &alphasfile.RuntimeConfig{Name: "app", BinDir: uncleanBin},
+		}
+		state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
+		err := prepareBuild(t.Context(), svc, newServiceCtx("app", "go"), "app", t.TempDir(), false, state, stream, log)
+		if !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("prepareBuild(%q) = %v, want zfs.ErrPathEscape", uncleanBin, err)
+		}
+		if zfs.Exists(filepath.Join(outside, "pwn-bin")) {
+			t.Fatal("prepareBuild created bin directory outside stateDir via symlink/..")
+		}
+	})
+
+	t.Run("verifyCheckoutPaths", func(t *testing.T) {
+		checkout := filepath.Join(stateDir, "src", "app")
+		uncleanDest := filepath.Join(checkout, "link") + string(filepath.Separator) + filepath.FromSlash("../pwn-exe")
+		if _, _, err := verifyCheckoutPaths(stateDir, checkout, uncleanDest); !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("verifyCheckoutPaths(%q) = %v, want zfs.ErrPathEscape", uncleanDest, err)
+		}
+	})
+
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", outside, err)
+	}
+	if len(entries) != 2 || entries[0].Name() != "keep.txt" || entries[1].Name() != "sub" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("outside entries = %v, want [keep.txt sub]", names)
+	}
+}
+
+func TestNewRootCommand_workspaceEnvEmptyDefaultsAndCLIEmptyRejected(t *testing.T) {
+	homeDir := t.TempDir()
+	cases := map[string]struct {
+		envWS   string
+		setEnv  bool
+		args    []string
+		wantWS  string
+		wantSet bool
+		wantErr bool
+	}{
+		"empty ZORDON_WORKSPACE defaults to main": {
+			setEnv: true,
+			envWS:  "",
+			args:   []string{"run", "--socket", "/tmp/a.sock", "--home", homeDir},
+			wantWS: "main",
+		},
+		"named ZORDON_WORKSPACE accepted": {
+			setEnv:  true,
+			envWS:   "feature",
+			args:    []string{"run", "--socket", "/tmp/a.sock", "--home", homeDir},
+			wantWS:  "feature",
+			wantSet: true,
+		},
+		"reserved ZORDON_WORKSPACE=MAIN rejected": {
+			setEnv:  true,
+			envWS:   "MAIN",
+			args:    []string{"run", "--socket", "/tmp/a.sock", "--home", homeDir},
+			wantErr: true,
+		},
+		"explicit CLI --workspace empty rejected": {
+			args:    []string{"run", "--socket", "/tmp/a.sock", "--home", homeDir, "--workspace", ""},
+			wantErr: true,
+		},
+		"explicit CLI --workspace overrides empty env": {
+			setEnv:  true,
+			envWS:   "",
+			args:    []string{"run", "--socket", "/tmp/a.sock", "--home", homeDir, "--workspace", "feat"},
+			wantWS:  "feat",
+			wantSet: true,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if c.setEnv {
+				t.Setenv("ZORDON_WORKSPACE", c.envWS)
+			} else {
+				t.Setenv("ZORDON_WORKSPACE", "")
+			}
+			var gotRC runConfig
+			var called bool
+			cmd := newRootCommand(func(_ context.Context, rc runConfig) error {
+				called = true
+				gotRC = rc
+				return nil
+			})
+			err := cmd.ParseAndRun(t.Context(), c.args, ff.WithEnvVarPrefix("ZORDON"))
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("ParseAndRun(%v) = nil, want error", c.args)
+				}
+				if called {
+					t.Error("runFn must not be invoked on invalid workspace")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseAndRun(%v): %v", c.args, err)
+			}
+			if !called {
+				t.Fatal("runFn was not invoked")
+			}
+			if gotRC.Workspace.Name() != c.wantWS || gotRC.Workspace.IsSet() != c.wantSet {
+				t.Errorf("Workspace = (Name=%q IsSet=%v), want (Name=%q IsSet=%v)",
+					gotRC.Workspace.Name(), gotRC.Workspace.IsSet(), c.wantWS, c.wantSet)
+			}
+		})
+	}
+}
+
 func plantSymlink(t *testing.T, stateDir, linkRel, target string) {
 	t.Helper()
 	linkPath := filepath.Join(stateDir, linkRel)
