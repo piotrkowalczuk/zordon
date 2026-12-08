@@ -43,15 +43,18 @@ func TestExample_mcp(t *testing.T) {
 		t.Errorf("server instructions missing or unscoped: %+v", init)
 	}
 
-	// (1,2) tools/list: every command (except `mcp` itself) and every provision.
+	// (1,2) tools/list: every command (except `mcp` and `sudo`) and every provision.
 	tools := listTools(ctx, t, cs)
-	for _, want := range []string{"start", "status", "stop", "get", "plan", "workspace", "sudo"} {
+	for _, want := range []string{"start", "status", "stop", "get", "plan", "workspace"} {
 		if tools[want] == nil {
 			t.Errorf("tools/list missing command tool %q\n%s", want, stderr())
 		}
 	}
 	if tools["mcp"] != nil {
 		t.Error("tools/list must not expose the `mcp` command as a tool")
+	}
+	if tools["sudo"] != nil {
+		t.Error("tools/list must not expose the `sudo` command as a tool")
 	}
 	for _, want := range []string{
 		"provision__go_app__seed-data",
