@@ -9,6 +9,7 @@ import (
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/ztest"
 )
 
@@ -152,19 +153,22 @@ func TestUpdateLock(t *testing.T) {
 // localFetcher serves repository identities from local git repositories.
 type localFetcher map[string]string
 
-func (f localFetcher) Resolve(repo, ref string) (string, error) {
-	out, err := exec.Command("git", "-C", f[repo], "rev-parse", "--verify", ref+"^{commit}").Output()
-	return strings.TrimSpace(string(out)), err
+func (f localFetcher) Resolve(repo zgit.Repo, ref zgit.Ref) (zgit.Commit, error) {
+	out, err := exec.Command("git", "-C", f[repo.String()], "rev-parse", "--verify", ref.String()+"^{commit}").Output()
+	if err != nil {
+		return zgit.Commit{}, err
+	}
+	return zgit.ParseCommit(strings.TrimSpace(string(out)))
 }
 
-func (f localFetcher) Materialize(repo, commit, dest string) error {
+func (f localFetcher) Materialize(repo zgit.Repo, commit zgit.Commit, dest string) error {
 	if zfs.Exists(dest) {
 		return nil
 	}
-	if err := exec.Command("git", "clone", "-q", f[repo], dest).Run(); err != nil {
+	if err := exec.Command("git", "clone", "-q", f[repo.String()], dest).Run(); err != nil {
 		return err
 	}
-	return exec.Command("git", "-C", dest, "checkout", "-q", "--detach", commit).Run()
+	return exec.Command("git", "-C", dest, "checkout", "-q", "--detach", commit.String()).Run()
 }
 
 func writeFiles(t *testing.T, dir string, files map[string]string) {

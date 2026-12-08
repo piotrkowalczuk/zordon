@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 func TestCompile_readinessProbeValidation(t *testing.T) {
@@ -108,15 +109,15 @@ service "go" "api" {
 	})
 }
 
-func TestCleanSparse(t *testing.T) {
+func TestWorkspaceSparse_validation(t *testing.T) {
 	t.Run("valid entries normalized", func(t *testing.T) {
-		got, err := cleanSparse([]string{"./cmd/api", "examples/workspace/src/serviceA/", "pkg/sub-dir"})
+		got, err := zgit.ParseSparse([]string{"./cmd/api", "examples/workspace/src/serviceA/", "pkg/sub-dir"})
 		if err != nil {
-			t.Fatalf("cleanSparse: %v", err)
+			t.Fatalf("ParseSparse: %v", err)
 		}
 		want := []string{"cmd/api", "examples/workspace/src/serviceA", "pkg/sub-dir"}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
+		if !reflect.DeepEqual(got.Paths(), want) {
+			t.Errorf("got %v, want %v", got.Paths(), want)
 		}
 	})
 
@@ -142,8 +143,8 @@ func TestCleanSparse(t *testing.T) {
 		}
 		for hint, c := range cases {
 			t.Run(hint, func(t *testing.T) {
-				if _, err := cleanSparse([]string{c.entry}); err == nil || !strings.Contains(err.Error(), c.wantErr) {
-					t.Fatalf("cleanSparse(%q) error = %v, want substring %q", c.entry, err, c.wantErr)
+				if _, err := zgit.ParseSparse([]string{c.entry}); err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("ParseSparse(%q) error = %v, want substring %q", c.entry, err, c.wantErr)
 				}
 			})
 		}

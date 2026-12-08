@@ -6,10 +6,12 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 )
@@ -149,6 +151,57 @@ func TestPrepareRunner_forcesSetpgidPreservingOtherFlags(t *testing.T) {
 	}
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
 		t.Fatalf("Setpgid not forced on; SysProcAttr=%#v", cmd.SysProcAttr)
+	}
+}
+
+func TestPrepareWorkspace_rejectsMalformedGitFields(t *testing.T) {
+	stateDir := t.TempDir()
+	home := t.TempDir()
+	checkout := filepath.Join(stateDir, "src", "api")
+
+	cases := map[string]struct {
+		pkg     alphasfile.Package
+		wantErr string
+	}{
+		"invalid git host": {
+			pkg:     alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Git: "example.com/acme/api"},
+			wantErr: "unsupported git host",
+		},
+		"git path traversal": {
+			pkg:     alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Git: "github.com/../etc"},
+			wantErr: "invalid git owner",
+		},
+		"leading dash ref": {
+			pkg:     alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Git: "github.com/acme/api", Branch: "--upload-pack=evil"},
+			wantErr: "cannot start with -",
+		},
+		"leading dash locked ref": {
+			pkg:     alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Git: "github.com/acme/api", Locked: "-b"},
+			wantErr: "cannot start with -",
+		},
+		"invalid sparse entry": {
+			pkg:     alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Git: "github.com/acme/api", Workspace: &alphasfile.Workspace{Sparse: []string{"--no-cone"}}},
+			wantErr: "cannot start with '-'",
+		},
+		"invalid workspace branch": {
+			pkg:     alphasfile.Package{Toolchain: alphasfile.ToolchainGo, Src: t.TempDir(), Editable: true, WorkspaceBranch: "-bad-branch"},
+			wantErr: "branch name may not start with '-'",
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := c.pkg
+			svc := &alphasfile.Service{
+				Toolchain: alphasfile.ToolchainGo,
+				Runtime:   &alphasfile.RuntimeConfig{Name: "api", Dir: checkout, Checkout: checkout},
+				Package:   &p,
+			}
+			_, err := prepareWorkspace(t.Context(), svc, "api", "feat", home, stateDir, newSafeEncoder(nil), discardLog(t))
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("prepareWorkspace(%s) error = %v, want substring %q", hint, err, c.wantErr)
+			}
+		})
 	}
 }
 

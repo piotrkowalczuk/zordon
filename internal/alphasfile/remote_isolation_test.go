@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 func TestResolve_remotePackageDisablesOsEnv(t *testing.T) {
@@ -477,21 +478,50 @@ package "web" {
 func TestLockFile_roundTripEscapesHCLTemplates(t *testing.T) {
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, LockFileName)
-	commitA := strings.Repeat("a", 40)
-	commitB := strings.Repeat("b", 40)
-	commitC := strings.Repeat("c", 40)
+	commitA, err := zgit.ParseCommit(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitB, err := zgit.ParseCommit(strings.Repeat("b", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitC, err := zgit.ParseCommit(strings.Repeat("c", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref1, err := zgit.ParseRef("feat/${test}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref2, err := zgit.ParseRef("rel/%{if}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref3, err := zgit.ParseRef(`tag/"quoted"\backslash`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref4, err := zgit.ParseRef("feat/${env}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref5, err := zgit.ParseRef("rel/%{else}")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	orig := &lockFile{
 		path: lockPath,
-		repos: map[sourceKey]string{
-			{repo: "github.com/acme/infra", ref: "feat/${test}"}:            commitA,
-			{repo: "github.com/acme/infra/pkgs/web", ref: "rel/%{if}"}:      commitB,
-			{repo: "github.com/acme/quotes", ref: `tag/"quoted"\backslash`}: commitC,
+		repos: map[sourceKey]zgit.Commit{
+			{repo: "github.com/acme/infra", ref: ref1}:          commitA,
+			{repo: "github.com/acme/infra/pkgs/web", ref: ref2}: commitB,
+			{repo: "github.com/acme/quotes", ref: ref3}:         commitC,
 		},
 		used: map[sourceKey]bool{},
-		sources: map[sourceKey]string{
-			{repo: "github.com/acme/ui", ref: "feat/${env}"}:  commitA,
-			{repo: "github.com/acme/api", ref: "rel/%{else}"}: commitB,
+		sources: map[sourceKey]zgit.Commit{
+			{repo: "github.com/acme/ui", ref: ref4}:  commitA,
+			{repo: "github.com/acme/api", ref: ref5}: commitB,
 		},
 	}
 

@@ -27,6 +27,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/probe"
 	"github.com/piotrkowalczuk/zordon/internal/zenv"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 const (
@@ -336,11 +337,11 @@ func ParseServicesWith(path string, opts LoadOptions) ([]*ServiceMeta, error) {
 			pkg.Install = install
 		}
 		if sb.Workspace != nil && len(sb.Workspace.Sparse) > 0 {
-			sparse, err := cleanSparse(sb.Workspace.Sparse)
+			sparse, err := zgit.ParseSparse(sb.Workspace.Sparse)
 			if err != nil {
 				return nil, fmt.Errorf("service %q: workspace.sparse: %w", display, err)
 			}
-			pkg.Workspace = &Workspace{Sparse: sparse}
+			pkg.Workspace = &Workspace{Sparse: sparse.Paths()}
 		}
 		out = append(out, &ServiceMeta{Name: display, Module: sb.module, Toolchain: sb.Toolchain, Package: pkg})
 	}
@@ -399,48 +400,6 @@ func resolveSrcDir(base, dir string) string {
 		return filepath.Clean(dir)
 	}
 	return filepath.Clean(filepath.Join(base, dir))
-}
-
-// cleanSparse validates and normalizes sparse-checkout entries to
-// repo-root-relative cone paths (git sparse-checkout wants paths relative to
-// the repo top, not absolute and without a leading "./").
-func cleanSparse(in []string) ([]string, error) {
-	out := make([]string, 0, len(in))
-	for _, raw := range in {
-		if strings.ContainsRune(raw, '\x00') {
-			return nil, fmt.Errorf("entry %q contains NUL byte", raw)
-		}
-		if strings.ContainsAny(raw, "\r\n") {
-			return nil, fmt.Errorf("entry %q contains newline", raw)
-		}
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			return nil, fmt.Errorf("entry %q cannot be empty", raw)
-		}
-		if strings.HasPrefix(s, "-") {
-			return nil, fmt.Errorf("entry %q cannot start with '-'", raw)
-		}
-		if filepath.IsAbs(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
-			return nil, fmt.Errorf("entry %q must be a relative path", raw)
-		}
-		for seg := range strings.SplitSeq(strings.ReplaceAll(s, `\`, "/"), "/") {
-			if seg == ".." {
-				return nil, fmt.Errorf("entry %q cannot contain '..'", raw)
-			}
-		}
-		cleaned := filepath.Clean(s)
-		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("entry %q must name a subdirectory inside the repository", raw)
-		}
-		if strings.HasPrefix(cleaned, "-") {
-			return nil, fmt.Errorf("entry %q cannot start with '-'", raw)
-		}
-		if filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, `\`) {
-			return nil, fmt.Errorf("entry %q must be a relative path", raw)
-		}
-		out = append(out, cleaned)
-	}
-	return out, nil
 }
 
 func (s *Service) Name() string {

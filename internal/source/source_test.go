@@ -10,74 +10,147 @@ import (
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
-func TestNewPrimary_rejectsLeadingDashRef(t *testing.T) {
-	dir := t.TempDir()
-	badRefs := []string{"--upload-pack=evil", "-b", "-x", "-"}
+func TestNewPrimary_git(t *testing.T) {
+	home := t.TempDir()
+	repo := mustRepo(t, "https://github.com/acme/app.git")
+	ref := mustRef(t, "v1.0.0")
+	sparse := mustSparse(t, "pkg/app")
 
-	for _, ref := range badRefs {
-		t.Run("git/"+ref, func(t *testing.T) {
-			if _, err := NewPrimary("", "github.com/acme/app", "", ref, nil); err == nil {
-				t.Fatalf("NewPrimary(git, ref=%q) succeeded, want error", ref)
-			}
-		})
-		t.Run("dir/"+ref, func(t *testing.T) {
-			if _, err := NewPrimary("", "", dir, ref, nil); err == nil {
-				t.Fatalf("NewPrimary(dir, ref=%q) succeeded, want error", ref)
-			}
-		})
-		t.Run("none/"+ref, func(t *testing.T) {
-			if _, err := NewPrimary("", "", "", ref, nil); err == nil {
-				t.Fatalf("NewPrimary(none, ref=%q) succeeded, want error", ref)
-			}
-		})
+	p, err := NewPrimary(home, repo, "", ref, sparse)
+	if err != nil {
+		t.Fatalf("NewPrimary: %v", err)
+	}
+	if p.Kind() != KindGit {
+		t.Fatalf("Kind() = %q, want %q", p.Kind(), KindGit)
+	}
+	if p.Repo() != repo {
+		t.Errorf("Repo() = %q, want %q", p.Repo().String(), repo.String())
+	}
+	if p.Ref() != ref {
+		t.Errorf("Ref() = %q, want %q", p.Ref().String(), ref.String())
+	}
+	if !slices.Equal(p.Sparse().Paths(), []string{"pkg/app"}) {
+		t.Errorf("Sparse() = %v, want [pkg/app]", p.Sparse().Paths())
+	}
+	if !p.Workspaceable() {
+		t.Error("Workspaceable() = false, want true")
+	}
+	wantBare := filepath.Join(home, "src", "github.com", "acme", "app.git")
+	if got := p.BarePath(); got != wantBare {
+		t.Errorf("BarePath() = %q, want %q", got, wantBare)
 	}
 }
 
-func TestPrimary_AddWorktree_rejectsLeadingDashRef(t *testing.T) {
-	repo := t.TempDir()
-	failRunner := func(ctx context.Context, cmd *exec.Cmd) error {
-		t.Fatalf("unexpected git invocation: %v", cmd.Args)
-		return nil
+func TestNewPrimary_dirExpansion(t *testing.T) {
+	t.Run("relative dir resolves to absolute zfs.Path", func(t *testing.T) {
+		work := t.TempDir()
+		t.Chdir(work)
+		p, err := NewPrimary("", zgit.Repo{}, "sub/repo", zgit.Ref{}, zgit.Sparse{})
+		if err != nil {
+			t.Fatalf("NewPrimary: %v", err)
+		}
+		if p.Kind() != KindDir {
+			t.Fatalf("Kind() = %q, want %q", p.Kind(), KindDir)
+		}
+		want, err := filepath.Abs("sub/repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Dir().String(); got != want {
+			t.Errorf("Dir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("tilde dir expands home", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		p, err := NewPrimary("", zgit.Repo{}, "~/repos/app", zgit.Ref{}, zgit.Sparse{})
+		if err != nil {
+			t.Fatalf("NewPrimary: %v", err)
+		}
+		want := filepath.Join(fakeHome, "repos", "app")
+		if got := p.Dir().String(); got != want {
+			t.Errorf("Dir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("whitespace-only dir rejected", func(t *testing.T) {
+		if _, err := NewPrimary("", zgit.Repo{}, "   ", zgit.Ref{}, zgit.Sparse{}); err == nil {
+			t.Fatal("NewPrimary with whitespace-only dir succeeded, want error")
+		}
+	})
+}
+
+func TestNewPrimary_none(t *testing.T) {
+	p, err := NewPrimary("", zgit.Repo{}, "", zgit.Ref{}, zgit.Sparse{})
+	if err != nil {
+		t.Fatalf("NewPrimary: %v", err)
+	}
+	if p.Kind() != KindNone || p.Workspaceable() {
+		t.Fatalf("got Kind=%q Workspaceable=%v, want KindNone/false", p.Kind(), p.Workspaceable())
+	}
+}
+
+func TestNewPrimary_rejectsBarePathSymlinkEscape(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	hostDir := filepath.Join(home, "src", "github.com")
+	if err := zfs.EnsureDir(hostDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(outside, filepath.Join(hostDir, "acme")); err != nil {
+		t.Fatal(err)
+	}
+	repo := mustRepo(t, "github.com/acme/app")
+	if p, err := NewPrimary(home, repo, "", zgit.Ref{}, zgit.Sparse{}); err == nil {
+		t.Fatalf("NewPrimary with escaping symlink succeeded (%+v), want error", p)
+	}
+}
+
+func TestPrimary_BarePath_panicsOnViolation(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	hostDir := filepath.Join(home, "src", "github.com")
+	if err := zfs.EnsureDir(hostDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(outside, filepath.Join(hostDir, "escaped")); err != nil {
+		t.Fatal(err)
 	}
 
-	cases := map[string]struct {
-		ref    string
-		branch string
-	}{
-		"ref upload-pack": {ref: "--upload-pack=evil", branch: "zordon/feat/app"},
-		"ref short flag":  {ref: "-b", branch: "zordon/feat/app"},
-		"branch flag":     {ref: "", branch: "-b"},
+	dirPrimary, err := NewPrimary(home, zgit.Repo{}, home, zgit.Ref{}, zgit.Sparse{})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	for hint, c := range cases {
+	cases := map[string]Primary{
+		"zero primary":      {},
+		"zero repo KindGit": {kind: KindGit, zordonHome: home},
+		"symlink escape":    {kind: KindGit, repo: mustRepo(t, "github.com/escaped/app"), zordonHome: home},
+		"non-git primary":   dirPrimary,
+		"KindNone primary":  {kind: KindNone, zordonHome: home},
+	}
+
+	for hint, p := range cases {
 		t.Run(hint, func(t *testing.T) {
-			p := Primary{Kind: KindDir, Repo: repo, Ref: c.ref}
-			dest := filepath.Join(t.TempDir(), "src", "app")
-			if _, err := p.AddWorktree(t.Context(), dest, c.branch, failRunner); err == nil {
-				t.Fatalf("AddWorktree(ref=%q, branch=%q) succeeded, want error", c.ref, c.branch)
-			}
+			assertPanics(t, func() { _ = p.BarePath() })
 		})
 	}
 }
 
-func TestPrimary_Clone_rejectsLeadingDashRef(t *testing.T) {
-	repo := t.TempDir()
-	p := Primary{Kind: KindDir, Repo: repo}
+func TestPrimary_AddWorktree_panicsOnZeroBranch(t *testing.T) {
+	p := mustDirPrimary(t, t.TempDir(), "")
+	dest := filepath.Join(t.TempDir(), "src", "app")
 	failRunner := func(ctx context.Context, cmd *exec.Cmd) error {
 		t.Fatalf("unexpected git invocation: %v", cmd.Args)
 		return nil
 	}
-
-	for _, ref := range []string{"--upload-pack=evil", "-b", "-"} {
-		t.Run(ref, func(t *testing.T) {
-			dest := filepath.Join(t.TempDir(), "src", "app")
-			if err := p.Clone(t.Context(), dest, ref, failRunner); err == nil {
-				t.Fatalf("Clone(ref=%q) succeeded, want error", ref)
-			}
-		})
-	}
+	assertPanics(t, func() {
+		_, _ = p.AddWorktree(t.Context(), dest, zgit.Branch{}, failRunner)
+	})
 }
 
 func TestPrimary_RemoveWorktree_cleansLockedWorktree(t *testing.T) {
@@ -105,7 +178,7 @@ func TestPrimary_RemoveWorktree_cleansLockedWorktree(t *testing.T) {
 
 	t.Run("locked worktree left by failed mid-AddWorktree", func(t *testing.T) {
 		repo := commitFileRepo(t, "pkg/app/main.go", "package app\n")
-		p, err := NewPrimary("", "", repo, "", &Workspace{Sparse: []string{"pkg/app"}})
+		p, err := NewPrimary("", zgit.Repo{}, repo, zgit.Ref{}, mustSparse(t, "pkg/app"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,7 +190,7 @@ func TestPrimary_RemoveWorktree_cleansLockedWorktree(t *testing.T) {
 			}
 			return c.Run()
 		}
-		if _, err := p.AddWorktree(t.Context(), dest, "zordon/feat/app", failSparse); err == nil {
+		if _, err := p.AddWorktree(t.Context(), dest, mustBranch(t, "zordon/feat/app"), failSparse); err == nil {
 			t.Fatal("AddWorktree succeeded, want simulated failure")
 		}
 		if !zfs.Exists(filepath.Join(adminDir(t, dest), "locked")) {
@@ -159,203 +232,12 @@ func TestPrimary_RemoveWorktree_cleansLockedWorktree(t *testing.T) {
 	})
 }
 
-func TestNewPrimary_gitNormalization(t *testing.T) {
-	home := t.TempDir()
-	cases := map[string]struct {
-		git  string
-		want string
-	}{
-		"shorthand":        {git: "github.com/acme/app", want: "github.com/acme/app"},
-		"https with .git":  {git: "https://github.com/acme/app.git", want: "github.com/acme/app"},
-		"http gitlab":      {git: "http://gitlab.com/my_org/foo.bar", want: "gitlab.com/my_org/foo.bar"},
-		"dotted with .git": {git: "https://bitbucket.org/org-1/foo.bar.git", want: "bitbucket.org/org-1/foo.bar"},
-		"dot-github repo":  {git: "github.com/acme/.github", want: "github.com/acme/.github"},
-		"trailing slash":   {git: "https://github.com/acme/app/", want: "github.com/acme/app"},
-	}
-
-	for hint, c := range cases {
-		t.Run(hint, func(t *testing.T) {
-			p, err := NewPrimary(home, c.git, "", "", nil)
-			if err != nil {
-				t.Fatalf("NewPrimary(%q): %v", c.git, err)
-			}
-			if p.Kind != KindGit || p.Repo != c.want {
-				t.Fatalf("NewPrimary(%q) = {Kind:%q Repo:%q}, want {Kind:%q Repo:%q}", c.git, p.Kind, p.Repo, KindGit, c.want)
-			}
-			wantBare := filepath.Join(home, "src", filepath.FromSlash(c.want)+".git")
-			if got := p.BarePath(); got != wantBare {
-				t.Fatalf("BarePath() = %q, want %q", got, wantBare)
-			}
-		})
-	}
-}
-
-func TestNewPrimary_rejectsInvalidGit(t *testing.T) {
-	home := t.TempDir()
-	cases := map[string]string{
-		"double dotdot":         "https://github.com/../..",
-		"repo dotdot":           "github.com/a/..",
-		"owner dot":             "github.com/./b",
-		"repo dot":              "github.com/a/.",
-		"empty owner and repo":  "github.com//",
-		"triple slash":          "github.com///",
-		"empty repo":            "github.com/a/",
-		"query string":          "github.com/a/b?x=1",
-		"fragment":              "github.com/a/b#frag",
-		"at sign":               "github.com/a/b@evil",
-		"leading dash owner":    "github.com/-a/b",
-		"leading dash repo":     "github.com/a/-b",
-		"space in repo":         "github.com/a/b c",
-		"nul byte":              "github.com/a/b\x00c",
-		"newline":               "github.com/a/b\nc",
-		"backslash owner":       `github.com/a\b/c`,
-		"backslash repo":        `github.com/a/b\c`,
-		"dotgit repo":           "github.com/a/.git",
-		"dotgit owner":          "github.com/.git/b",
-		"dot plus dotgit":       "github.com/a/..git",
-		"dotdot plus dotgit":    "github.com/a/...git",
-		"double dotgit":         "github.com/a/b.git.git",
-		"uppercase dotgit":      "github.com/a/b.GIT",
-		"extra path segment":    "github.com/a/b/extra",
-		"trailing traversal":    "github.com/a/b/../../evil",
-		"nested schemes":        "https://http://github.com/a/b",
-		"dotgit trailing slash": "https://github.com/a/b.git/",
-		"double trailing slash": "https://github.com/a/b//",
-		"percent encoded":       "github.com/a/b%2fc",
-		"unsupported host":      "example.com/a/b",
-	}
-
-	for hint, raw := range cases {
-		t.Run(hint, func(t *testing.T) {
-			if p, err := NewPrimary(home, raw, "", "", nil); err == nil {
-				t.Fatalf("NewPrimary(%q) succeeded with %+v, want error", raw, p)
-			}
-		})
-	}
-}
-
-func TestNewPrimary_rejectsBarePathSymlinkEscape(t *testing.T) {
-	home := t.TempDir()
-	outside := t.TempDir()
-	hostDir := filepath.Join(home, "src", "github.com")
-	if err := zfs.EnsureDir(hostDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := zfs.Symlink(outside, filepath.Join(hostDir, "acme")); err != nil {
-		t.Fatal(err)
-	}
-	if p, err := NewPrimary(home, "github.com/acme/app", "", "", nil); err == nil {
-		t.Fatalf("NewPrimary with escaping symlink succeeded (%+v), want error", p)
-	}
-}
-
-func TestPrimary_BarePath_panicsOnViolation(t *testing.T) {
-	home := t.TempDir()
-	outside := t.TempDir()
-	hostDir := filepath.Join(home, "src", "github.com")
-	if err := zfs.EnsureDir(hostDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := zfs.Symlink(outside, filepath.Join(hostDir, "escaped")); err != nil {
-		t.Fatal(err)
-	}
-
-	cases := map[string]Primary{
-		"double dotdot":      {Kind: KindGit, Repo: "github.com/../..", zordonHome: home},
-		"repo dotdot":        {Kind: KindGit, Repo: "github.com/a/..", zordonHome: home},
-		"relative traversal": {Kind: KindGit, Repo: "../../etc/passwd", zordonHome: home},
-		"absolute repo":      {Kind: KindGit, Repo: "/etc/passwd", zordonHome: home},
-		"empty repo":         {Kind: KindGit, Repo: "", zordonHome: home},
-		"unnormalized .git":  {Kind: KindGit, Repo: "github.com/acme/app.git", zordonHome: home},
-		"symlink escape":     {Kind: KindGit, Repo: "github.com/escaped/app", zordonHome: home},
-		"non-git primary":    {Kind: KindDir, Repo: home, zordonHome: home},
-	}
-
-	for hint, p := range cases {
-		t.Run(hint, func(t *testing.T) {
-			assertPanics(t, func() { _ = p.BarePath() })
-		})
-	}
-}
-
-func TestNewPrimary_rejectsInvalidSparse(t *testing.T) {
-	dir := t.TempDir()
-	home := t.TempDir()
-
-	for hint, bad := range invalidSparseCases() {
-		ws := &Workspace{Sparse: []string{bad}}
-		t.Run("git/"+hint, func(t *testing.T) {
-			if _, err := NewPrimary(home, "github.com/acme/app", "", "", ws); err == nil {
-				t.Fatalf("NewPrimary(git, sparse=%q) succeeded, want error", bad)
-			}
-		})
-		t.Run("dir/"+hint, func(t *testing.T) {
-			if _, err := NewPrimary(home, "", dir, "", ws); err == nil {
-				t.Fatalf("NewPrimary(dir, sparse=%q) succeeded, want error", bad)
-			}
-		})
-		t.Run("none/"+hint, func(t *testing.T) {
-			if _, err := NewPrimary(home, "", "", "", ws); err == nil {
-				t.Fatalf("NewPrimary(none, sparse=%q) succeeded, want error", bad)
-			}
-		})
-	}
-}
-
-func TestPrimary_AddWorktree_rejectsEmptyBranch(t *testing.T) {
-	p := Primary{Kind: KindDir, Repo: t.TempDir()}
-	dest := filepath.Join(t.TempDir(), "src", "app")
-	failRunner := func(ctx context.Context, cmd *exec.Cmd) error {
-		t.Fatalf("unexpected git invocation: %v", cmd.Args)
-		return nil
-	}
-	if _, err := p.AddWorktree(t.Context(), dest, "", failRunner); err == nil {
-		t.Fatal("AddWorktree with empty branch succeeded, want error")
-	}
-}
-
-func TestPrimary_AddWorktree_rejectsInvalidSparse(t *testing.T) {
-	repo := t.TempDir()
-	failRunner := func(ctx context.Context, cmd *exec.Cmd) error {
-		t.Fatalf("unexpected git invocation: %v", cmd.Args)
-		return nil
-	}
-
-	for hint, bad := range invalidSparseCases() {
-		t.Run(hint, func(t *testing.T) {
-			p := Primary{Kind: KindDir, Repo: repo, Workspace: &Workspace{Sparse: []string{bad}}}
-			dest := filepath.Join(t.TempDir(), "src", "app")
-			if _, err := p.AddWorktree(t.Context(), dest, "zordon/feat/app", failRunner); err == nil {
-				t.Fatalf("AddWorktree(sparse=%q) succeeded, want error", bad)
-			}
-		})
-	}
-}
-
-func TestPrimary_Clone_rejectsInvalidSparse(t *testing.T) {
-	repo := t.TempDir()
-	failRunner := func(ctx context.Context, cmd *exec.Cmd) error {
-		t.Fatalf("unexpected git invocation: %v", cmd.Args)
-		return nil
-	}
-
-	for hint, bad := range invalidSparseCases() {
-		t.Run(hint, func(t *testing.T) {
-			p := Primary{Kind: KindDir, Repo: repo, Workspace: &Workspace{Sparse: []string{bad}}}
-			dest := filepath.Join(t.TempDir(), "src", "app")
-			if err := p.Clone(t.Context(), dest, "", failRunner); err == nil {
-				t.Fatalf("Clone(sparse=%q) succeeded, want error", bad)
-			}
-		})
-	}
-}
-
 func TestPrimary_AddWorktree_sparseUsesDoubleDash(t *testing.T) {
 	repo := commitFilesRepo(t, map[string]string{
 		"pkg/app/main.go":  "package app\n",
 		"other/unused.txt": "ignore\n",
 	})
-	p, err := NewPrimary("", "", repo, "", &Workspace{Sparse: []string{"pkg/app"}})
+	p, err := NewPrimary("", zgit.Repo{}, repo, zgit.Ref{}, mustSparse(t, "pkg/app"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +248,7 @@ func TestPrimary_AddWorktree_sparseUsesDoubleDash(t *testing.T) {
 		calls = append(calls, slices.Clone(c.Args))
 		return c.Run()
 	}
-	if _, err := p.AddWorktree(t.Context(), dest, "zordon/feat/app", rec); err != nil {
+	if _, err := p.AddWorktree(t.Context(), dest, mustBranch(t, "zordon/feat/app"), rec); err != nil {
 		t.Fatalf("AddWorktree: %v", err)
 	}
 	if !zfs.Exists(filepath.Join(dest, "pkg", "app", "main.go")) {
@@ -391,7 +273,7 @@ func TestPrimary_Clone_sparseUsesDoubleDash(t *testing.T) {
 		"pkg/app/main.go":  "package app\n",
 		"other/unused.txt": "ignore\n",
 	})
-	p, err := NewPrimary("", "", repo, "", &Workspace{Sparse: []string{"pkg/app"}})
+	p, err := NewPrimary("", zgit.Repo{}, repo, zgit.Ref{}, mustSparse(t, "pkg/app"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +284,7 @@ func TestPrimary_Clone_sparseUsesDoubleDash(t *testing.T) {
 		calls = append(calls, slices.Clone(c.Args))
 		return c.Run()
 	}
-	if err := p.Clone(t.Context(), dest, "", rec); err != nil {
+	if err := p.Clone(t.Context(), dest, zgit.Ref{}, rec); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	if !zfs.Exists(filepath.Join(dest, "pkg", "app", "main.go")) {
@@ -415,24 +297,58 @@ func TestPrimary_Clone_sparseUsesDoubleDash(t *testing.T) {
 	assertCallArgs(t, calls, []string{"worktree", "remove", "--force", "--", dest})
 }
 
-func invalidSparseCases() map[string]string {
-	return map[string]string{
-		"empty":               "",
-		"stdin option":        "--stdin",
-		"no-cone option":      "--no-cone",
-		"skip-checks option":  "--skip-checks",
-		"bare dash":           "-",
-		"parent traversal":    "../escape",
-		"nested traversal":    "a/../b",
-		"trailing traversal":  "a/..",
-		"bare dotdot":         "..",
-		"backslash traversal": `..\escape`,
-		"absolute unix":       "/etc/passwd",
-		"leading backslash":   `\etc\passwd`,
-		"nul byte":            "pkg/\x00app",
-		"newline":             "pkg/app\n--no-cone",
-		"carriage return":     "pkg/app\rfoo",
+func mustRepo(t *testing.T, raw string) zgit.Repo {
+	t.Helper()
+	r, err := zgit.ParseRepo(raw)
+	if err != nil {
+		t.Fatalf("ParseRepo(%q): %v", raw, err)
 	}
+	return r
+}
+
+func mustRef(t *testing.T, raw string) zgit.Ref {
+	t.Helper()
+	r, err := zgit.ParseRef(raw)
+	if err != nil {
+		t.Fatalf("ParseRef(%q): %v", raw, err)
+	}
+	return r
+}
+
+func mustOptionalRef(t *testing.T, raw string) zgit.Ref {
+	t.Helper()
+	r, err := zgit.ParseOptionalRef(raw)
+	if err != nil {
+		t.Fatalf("ParseOptionalRef(%q): %v", raw, err)
+	}
+	return r
+}
+
+func mustBranch(t *testing.T, raw string) zgit.Branch {
+	t.Helper()
+	b, err := zgit.ParseBranch(raw)
+	if err != nil {
+		t.Fatalf("ParseBranch(%q): %v", raw, err)
+	}
+	return b
+}
+
+func mustCommit(t *testing.T, raw string) zgit.Commit {
+	t.Helper()
+	c, err := zgit.ParseCommit(raw)
+	if err != nil {
+		t.Fatalf("ParseCommit(%q): %v", raw, err)
+	}
+	return c
+}
+
+func mustSparse(t *testing.T, paths ...string) zgit.Sparse {
+	t.Helper()
+	s, err := zgit.ParseSparse(paths)
+	if err != nil {
+		t.Fatalf("ParseSparse(%v): %v", paths, err)
+	}
+	return s
 }
 
 func assertPanics(t *testing.T, fn func()) {

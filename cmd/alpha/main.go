@@ -45,6 +45,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/tools"
 	"github.com/piotrkowalczuk/zordon/internal/zenv"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 	"github.com/piotrkowalczuk/zordon/internal/znet"
@@ -4743,11 +4744,25 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 		if err != nil {
 			return "", err
 		}
-		var workspace *source.Workspace
-		if svc.Package.Workspace != nil {
-			workspace = &source.Workspace{Sparse: svc.Package.Workspace.Sparse}
+		var repo zgit.Repo
+		if svc.Package.Src == "" && svc.Package.Git != "" {
+			repo, err = zgit.ParseRepo(svc.Package.Git)
+			if err != nil {
+				return "", err
+			}
 		}
-		p, err := source.NewPrimary(zordonHome, svc.Package.Git, svc.Package.Src, svc.Ref(), workspace)
+		primaryRef, err := zgit.ParseOptionalRef(svc.Ref())
+		if err != nil {
+			return "", err
+		}
+		var sparse zgit.Sparse
+		if svc.Package.Workspace != nil {
+			sparse, err = zgit.ParseSparse(svc.Package.Workspace.Sparse)
+			if err != nil {
+				return "", err
+			}
+		}
+		p, err := source.NewPrimary(zordonHome, repo, svc.Package.Src, primaryRef, sparse)
 		if err != nil {
 			return "", err
 		}
@@ -4761,9 +4776,12 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 			log.Info("alpha", "prepare %s: src %s is missing; %s stands in", name, svc.Package.SrcMissing, svc.Package.Git)
 		}
 		if !svc.Package.Editable {
-			ref := cmp.Or(svc.Package.Locked, svc.Ref())
-			log.Info("alpha", "prepare %s: clone -> %s @ %s (third-party, no worktree)", name, checkout, ref)
-			if err := p.Clone(ctx, checkout, ref, runner); err != nil {
+			cloneRef, err := zgit.ParseOptionalRef(cmp.Or(svc.Package.Locked, svc.Ref()))
+			if err != nil {
+				return "", err
+			}
+			log.Info("alpha", "prepare %s: clone -> %s @ %s (third-party, no worktree)", name, checkout, cloneRef.String())
+			if err := p.Clone(ctx, checkout, cloneRef, runner); err != nil {
 				return "", fmt.Errorf("git clone: %w", err)
 			}
 			// Re-check after materialization so a symlink committed inside the
@@ -4775,10 +4793,6 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 			}
 			return dest, nil
 		}
-		log.Info("alpha", "prepare %s: ensuring primary (%s)", name, p.Kind)
-		if err := p.Ensure(ctx, runner); err != nil {
-			return "", fmt.Errorf("ensure primary: %w", err)
-		}
 		// Branch is per (workspace, service): a monorepo where several
 		// services share one primary repo would otherwise all want
 		// `zordon/<ws>` and the 2nd `git worktree add` would fail with
@@ -4786,11 +4800,19 @@ func prepareWorkspace(ctx context.Context, svc *alphasfile.Service, name, wsName
 		//
 		// Resolved at eval from the top-level `workspace { branch }` template,
 		// so alpha reads it rather than re-deriving the naming scheme.
-		branch := svc.Package.WorkspaceBranch
-		if branch == "" {
-			branch = alphasfile.DefaultBranchFor(wsName, name)
+		rawBranch := svc.Package.WorkspaceBranch
+		if rawBranch == "" {
+			rawBranch = alphasfile.DefaultBranchFor(wsName, name)
 		}
-		log.Info("alpha", "prepare %s: worktree -> %s (branch %s)", name, checkout, branch)
+		branch, err := zgit.ParseBranch(rawBranch)
+		if err != nil {
+			return "", fmt.Errorf("git worktree: %w", err)
+		}
+		log.Info("alpha", "prepare %s: ensuring primary (%s)", name, p.Kind())
+		if err := p.Ensure(ctx, runner); err != nil {
+			return "", fmt.Errorf("ensure primary: %w", err)
+		}
+		log.Info("alpha", "prepare %s: worktree -> %s (branch %s)", name, checkout, branch.String())
 		warn, err := p.AddWorktree(ctx, checkout, branch, runner)
 		if err != nil {
 			return "", fmt.Errorf("git worktree: %w", err)

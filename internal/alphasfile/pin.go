@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/piotrkowalczuk/zordon/internal/source"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 )
 
 // LockPin is a repository the lock holds at a commit for a ref.
@@ -36,37 +36,48 @@ func PinSources(af *Alphasfile, opts LoadOptions, pull bool) ([]LockChange, []Lo
 		return nil, nil, err
 	}
 	var changes []LockChange
-	pinned := map[sourceKey]string{}
+	pinned := map[sourceKey]zgit.Commit{}
 	for _, svc := range af.All() {
 		p := svc.Package
 		if p == nil || !p.FollowsBranch() || p.Editable {
 			continue
 		}
-		prim, err := source.NewPrimary(opts.Home, p.Git, "", "", nil)
+		repo, err := zgit.ParseRepo(p.Git)
 		if err != nil {
 			return nil, nil, fmt.Errorf("service %s: %w", svc.Name(), err)
 		}
-		key := sourceKey{repo: prim.Repo, ref: p.FollowedRef()}
+		if _, err := repo.BarePath(opts.Home); err != nil {
+			return nil, nil, fmt.Errorf("service %s: %w", svc.Name(), err)
+		}
+		ref, err := zgit.ParseRef(p.FollowedRef())
+		if err != nil {
+			return nil, nil, fmt.Errorf("service %s: %w", svc.Name(), err)
+		}
+		key := sourceKey{repo: repo.String(), ref: ref}
 		commit, ok := pinned[key]
 		if !ok {
 			locked, inLock := lock.sources[key]
 			commit = locked
 			if !inLock || pull {
 				if opts.Fetcher == nil {
-					return nil, nil, fmt.Errorf("service %s: %s@%s is not in %s and fetching is off", svc.Name(), key.repo, key.ref, LockFileName)
+					return nil, nil, fmt.Errorf("service %s: %s@%s is not in %s and fetching is off", svc.Name(), key.repo, ref.String(), LockFileName)
 				}
-				if commit, err = opts.Fetcher.Resolve(key.repo, key.ref); err != nil {
+				if commit, err = opts.Fetcher.Resolve(repo, ref); err != nil {
 					return nil, nil, fmt.Errorf("service %s: %w", svc.Name(), err)
 				}
 				if commit != locked {
-					changes = append(changes, LockChange{Repo: key.repo, Ref: key.ref, Old: locked, New: commit})
+					oldStr := ""
+					if !locked.IsZero() {
+						oldStr = locked.String()
+					}
+					changes = append(changes, LockChange{Repo: key.repo, Ref: ref.String(), Old: oldStr, New: commit.String()})
 					lock.sources[key] = commit
 					lock.dirty = true
 				}
 			}
 			pinned[key] = commit
 		}
-		p.Locked = commit
+		p.Locked = commit.String()
 	}
 	if lock.dirty && opts.LockPath != "" {
 		if err := lock.write(false); err != nil {
@@ -75,7 +86,7 @@ func PinSources(af *Alphasfile, opts LoadOptions, pull bool) ([]LockChange, []Lo
 	}
 	pins := make([]LockPin, 0, len(pinned))
 	for k, commit := range pinned {
-		pins = append(pins, LockPin{Repo: k.repo, Ref: k.ref, Commit: commit})
+		pins = append(pins, LockPin{Repo: k.repo, Ref: k.ref.String(), Commit: commit.String()})
 	}
 	return changes, sortPins(pins), nil
 }
@@ -99,7 +110,7 @@ func (p *Package) FollowedRef() string {
 func (l *lockFile) pins() []LockPin {
 	pins := make([]LockPin, 0, len(l.used))
 	for k := range l.used {
-		pins = append(pins, LockPin{Repo: k.repo, Ref: k.ref, Commit: l.repos[k]})
+		pins = append(pins, LockPin{Repo: k.repo, Ref: k.ref.String(), Commit: l.repos[k].String()})
 	}
 	return sortPins(pins)
 }

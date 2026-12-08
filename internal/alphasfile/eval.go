@@ -21,6 +21,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/logfilter"
 	"github.com/piotrkowalczuk/zordon/internal/zenv"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/znet"
 	"github.com/piotrkowalczuk/zordon/internal/ztypes"
@@ -1465,11 +1466,11 @@ func (r *resolver) finishService(st *svcState) error {
 		// Sparse cone paths are relative to the primary repo root (what
 		// `git sparse-checkout set` expects) — pass verbatim, not joined
 		// to an absolute Alphasfile path.
-		sparse, err := cleanSparse(sb.Workspace.Sparse)
+		sparse, err := zgit.ParseSparse(sb.Workspace.Sparse)
 		if err != nil {
 			return fmt.Errorf("service %q: workspace.sparse: %w", sb.Name, err)
 		}
-		workspace = &Workspace{Sparse: sparse}
+		workspace = &Workspace{Sparse: sparse.Paths()}
 	}
 
 	var dbg *DebuggerConfig
