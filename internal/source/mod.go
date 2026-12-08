@@ -27,9 +27,13 @@ func SplitIdentity(id string) (repo, sub, ref string, err error) {
 		return "", "", "", fmt.Errorf("%q: empty version after @", id)
 	}
 	path = strings.Trim(path, "/")
-	for seg := range strings.SplitSeq(path, "/") {
+	parts := strings.Split(path, "/")
+	for _, seg := range parts {
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\\\x00") {
 			return "", "", "", fmt.Errorf("%q: a path segment cannot be empty, . or .., so an identity always stays inside its repository", id)
+		}
+		if strings.EqualFold(seg, ".git") {
+			return "", "", "", fmt.Errorf("%q: a path segment cannot be .git", id)
 		}
 	}
 	if hasRef {
@@ -37,11 +41,17 @@ func SplitIdentity(id string) (repo, sub, ref string, err error) {
 			return "", "", "", fmt.Errorf("%q: %w", id, err)
 		}
 	}
-	repo, err = normalizeGit(path)
+	if len(parts) < 3 {
+		return "", "", "", fmt.Errorf("git path too short: %q", path)
+	}
+	if strings.HasSuffix(strings.ToLower(parts[2]), ".git") {
+		return "", "", "", fmt.Errorf("%q: repository segment %q must not end with .git", id, parts[2])
+	}
+	repo, err = normalizeGit(strings.Join(parts[:3], "/"))
 	if err != nil {
 		return "", "", "", err
 	}
-	sub = strings.TrimPrefix(strings.TrimPrefix(path, repo), "/")
+	sub = strings.Join(parts[3:], "/")
 	return repo, sub, ref, nil
 }
 

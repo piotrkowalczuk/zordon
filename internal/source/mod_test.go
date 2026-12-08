@@ -27,6 +27,7 @@ func TestSplitIdentity(t *testing.T) {
 		"unknown host":       {id: "example.com/a/b", err: "unsupported git host"},
 		"too short":          {id: "github.com/acme", err: "too short"},
 		"trailing separator": {id: "github.com/acme/infra/stacks/", repo: "github.com/acme/infra", sub: "stacks"},
+		"dotted repo":        {id: "github.com/acme/foo.bar/stacks@v1.0.0", repo: "github.com/acme/foo.bar", sub: "stacks", ref: "v1.0.0"},
 	}
 	for hint, c := range cases {
 		t.Run(hint, func(t *testing.T) {
@@ -52,6 +53,18 @@ func TestSplitIdentity_staysInsideItsRepository(t *testing.T) {
 		"github.com/acme//infra",
 		"github.com/acme/infra/a\\b",
 		"github.com/acme/infra@-x",
+		"github.com/owner/repo.git",
+		"github.com/owner/repo.git/sub",
+		"github.com/owner/repo.git@v1.0.0",
+		"github.com/owner/repo.GIT",
+		"github.com/owner/repo.GIT/sub",
+		"github.com/owner/repo/.git",
+		"github.com/owner/repo/.git/config",
+		"github.com/a/b?x=1",
+		"github.com/a/b#frag",
+		"github.com/-a/b",
+		"github.com/a/-b",
+		"https://github.com/../..",
 	}
 	for _, id := range cases {
 		if _, _, _, err := SplitIdentity(id); err == nil {

@@ -60,6 +60,9 @@ func NewPrimary(zordonHome, git, dir, ref string, workspace *Workspace) (Primary
 	if err := checkOptionalRef(ref); err != nil {
 		return Primary{}, err
 	}
+	if err := checkSparsePaths(workspace); err != nil {
+		return Primary{}, err
+	}
 	switch {
 	case dir != "":
 		abs, err := expandAbs(dir)
@@ -72,6 +75,9 @@ func NewPrimary(zordonHome, git, dir, ref string, workspace *Workspace) (Primary
 		if err != nil {
 			return Primary{}, err
 		}
+		if _, err := barePath(zordonHome, repo); err != nil {
+			return Primary{}, err
+		}
 		return Primary{Kind: KindGit, Repo: repo, Ref: ref, Workspace: workspace, zordonHome: zordonHome}, nil
 	default:
 		return Primary{Kind: KindNone, Ref: ref, Workspace: workspace, zordonHome: zordonHome}, nil
@@ -82,19 +88,37 @@ func NewPrimary(zordonHome, git, dir, ref string, workspace *Workspace) (Primary
 func (p Primary) Workspaceable() bool { return p.Kind == KindGit || p.Kind == KindDir }
 
 func normalizeGit(git string) (string, error) {
-	g := strings.TrimPrefix(git, "https://")
-	g = strings.TrimPrefix(g, "http://")
-	g = strings.TrimSuffix(g, ".git")
+	g := git
+	switch {
+	case strings.HasPrefix(g, "https://"):
+		g = strings.TrimPrefix(g, "https://")
+	case strings.HasPrefix(g, "http://"):
+		g = strings.TrimPrefix(g, "http://")
+	}
+	if !strings.HasSuffix(strings.ToLower(g), ".git/") {
+		g = strings.TrimSuffix(g, "/")
+	}
 	parts := strings.Split(g, "/")
 	if len(parts) < 3 {
 		return "", fmt.Errorf("git path too short: %q", git)
+	}
+	if len(parts) > 3 {
+		return "", fmt.Errorf("git path must be host/owner/repo: %q", git)
 	}
 	switch parts[0] {
 	case "github.com", "gitlab.com", "bitbucket.org":
 	default:
 		return "", fmt.Errorf("unsupported git host %q (github.com, gitlab.com, bitbucket.org)", parts[0])
 	}
-	return strings.Join(parts[:3], "/"), nil
+	owner := parts[1]
+	if !isValidGitSegment(owner) || strings.EqualFold(owner, ".git") {
+		return "", fmt.Errorf("invalid git owner %q in %q", owner, git)
+	}
+	repo := strings.TrimSuffix(parts[2], ".git")
+	if !isValidGitSegment(repo) || strings.HasSuffix(strings.ToLower(repo), ".git") {
+		return "", fmt.Errorf("invalid git repository %q in %q", parts[2], git)
+	}
+	return parts[0] + "/" + owner + "/" + repo, nil
 }
 
 func expandAbs(dir string) (string, error) {
@@ -127,13 +151,16 @@ func (p Primary) cloneSource() string {
 // The base dir is resolved at primary construction (see NewPrimary).
 // Falls back to ".zordon" if zordonHome wasn't supplied — keeps the
 // previous degraded-mode behavior for tests that construct a Primary
-// without a real home.
+// without a real home. Panics if p is not a valid confined KindGit primary.
 func (p Primary) BarePath() string {
-	base := p.zordonHome
-	if base == "" {
-		base = ".zordon"
+	if p.Kind != KindGit {
+		panic(fmt.Sprintf("source.BarePath: requires KindGit, got %q", p.Kind))
 	}
-	return filepath.Join(base, "src", p.Repo) + ".git"
+	path, err := barePath(p.zordonHome, p.Repo)
+	if err != nil {
+		panic(fmt.Sprintf("source.BarePath: %v", err))
+	}
+	return path
 }
 
 // primaryPath is the git dir we run `git worktree` against.
@@ -435,7 +462,10 @@ func (p Primary) AddWorktree(ctx context.Context, dest, branch string, run Runne
 	if err := checkOptionalRef(p.Ref); err != nil {
 		return "", err
 	}
-	if err := checkOptionalRef(branch); err != nil {
+	if err := CheckRef(branch); err != nil {
+		return "", err
+	}
+	if err := checkSparsePaths(p.Workspace); err != nil {
 		return "", err
 	}
 	gitDir := p.primaryPath()
@@ -477,8 +507,8 @@ func (p Primary) AddWorktree(ctx context.Context, dest, branch string, run Runne
 		// clears a stale dir-gone entry, and a surviving one is a real
 		// collision surfaced below.
 		if samePath(regPath, dest) {
-			_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "unlock", dest))
-			_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "remove", "--force", dest))
+			_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "unlock", "--", dest))
+			_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "remove", "--force", "--", dest))
 		}
 		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "prune"))
 		if other, still := branchWorktreePath(ctx, gitDir, branch); still {
@@ -504,7 +534,7 @@ func (p Primary) AddWorktree(ctx context.Context, dest, branch string, run Runne
 		if err := run(ctx, exec.CommandContext(ctx, "git", "-C", dest, "sparse-checkout", "init")); err != nil {
 			return "", fmt.Errorf("git sparse-checkout init: %w", err)
 		}
-		sparseArgs := append([]string{"-C", dest, "sparse-checkout", "set"}, p.Workspace.Sparse...)
+		sparseArgs := append([]string{"-C", dest, "sparse-checkout", "set", "--"}, p.Workspace.Sparse...)
 		if err := run(ctx, exec.CommandContext(ctx, "git", sparseArgs...)); err != nil {
 			return "", fmt.Errorf("git sparse-checkout set: %w", err)
 		}
@@ -517,7 +547,7 @@ func (p Primary) AddWorktree(ctx context.Context, dest, branch string, run Runne
 	// Checkout finished; clear the lock so the next start reuses the tree
 	// instead of rebuilding it. This unlock is the commit point — until it
 	// runs, the worktree reads as not-yet-finished.
-	if err := run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "unlock", dest)); err != nil {
+	if err := run(ctx, exec.CommandContext(ctx, "git", "-C", gitDir, "worktree", "unlock", "--", dest)); err != nil {
 		return "", fmt.Errorf("git worktree unlock: %w", err)
 	}
 	return "", nil
@@ -552,6 +582,9 @@ func (p Primary) Clone(ctx context.Context, dest, ref string, run Runner) error 
 	if err := checkOptionalRef(ref); err != nil {
 		return err
 	}
+	if err := checkSparsePaths(p.Workspace); err != nil {
+		return err
+	}
 	want := ref
 	if want == "" {
 		want = "HEAD"
@@ -583,7 +616,7 @@ func (p Primary) Clone(ctx context.Context, dest, ref string, run Runner) error 
 		if err := run(ctx, exec.CommandContext(ctx, "git", "-C", dest, "sparse-checkout", "init")); err != nil {
 			return fmt.Errorf("git sparse-checkout init: %w", err)
 		}
-		sparseArgs := append([]string{"-C", dest, "sparse-checkout", "set"}, p.Workspace.Sparse...)
+		sparseArgs := append([]string{"-C", dest, "sparse-checkout", "set", "--"}, p.Workspace.Sparse...)
 		if err := run(ctx, exec.CommandContext(ctx, "git", sparseArgs...)); err != nil {
 			return fmt.Errorf("git sparse-checkout set: %w", err)
 		}
@@ -608,7 +641,7 @@ func (p Primary) Clone(ctx context.Context, dest, ref string, run Runner) error 
 // absent.
 func (p Primary) clearStaleCheckout(ctx context.Context, dest string, run Runner) error {
 	if gd := p.primaryPath(); zfs.Exists(gd) {
-		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", dest))
+		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", "--", dest))
 		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "prune"))
 	}
 	if !zfs.Exists(dest) {
@@ -638,8 +671,8 @@ func (p Primary) RemoveWorktree(ctx context.Context, dest string, run Runner) er
 	if gd != "" {
 		// Unlock before remove/prune so an interrupted AddWorktree (created with
 		// --lock --no-checkout) does not leave an unprunable locked registration.
-		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "unlock", dest))
-		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", dest))
+		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "unlock", "--", dest))
+		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", "--", dest))
 	}
 	err := zfs.RemoveTree(dest)
 	if gd != "" {
@@ -653,4 +686,68 @@ func checkOptionalRef(ref string) error {
 		return nil
 	}
 	return CheckRef(ref)
+}
+
+func isValidGitSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, "-") {
+		return false
+	}
+	for i := range len(seg) {
+		c := seg[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func barePath(zordonHome, repo string) (string, error) {
+	normalized, err := normalizeGit(repo)
+	if err != nil || normalized != repo {
+		return "", fmt.Errorf("invalid git repository %q", repo)
+	}
+	base := strings.TrimSpace(zordonHome)
+	if base == "" {
+		base = ".zordon"
+	}
+	p, err := zfs.NewPathBuilder(filepath.Join(base, "src"), zfs.ConfinedRelative()).
+		Build(filepath.FromSlash(repo) + ".git")
+	if err != nil {
+		return "", fmt.Errorf("bare path for %q: %w", repo, err)
+	}
+	return p.String(), nil
+}
+
+func checkSparsePaths(ws *Workspace) error {
+	if ws == nil {
+		return nil
+	}
+	for _, s := range ws.Sparse {
+		if err := checkSparsePath(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSparsePath(s string) error {
+	if s == "" {
+		return errors.New("sparse path cannot be empty")
+	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("sparse path %q cannot start with -", s)
+	}
+	if filepath.IsAbs(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
+		return fmt.Errorf("sparse path %q must be relative", s)
+	}
+	if strings.IndexFunc(s, func(r rune) bool { return r == 0 || r == '\n' || r == '\r' }) >= 0 {
+		return fmt.Errorf("sparse path %q contains invalid control character", s)
+	}
+	for seg := range strings.SplitSeq(strings.ReplaceAll(s, `\`, "/"), "/") {
+		if seg == ".." {
+			return fmt.Errorf("sparse path %q cannot contain a '..' segment", s)
+		}
+	}
+	return nil
 }
