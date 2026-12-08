@@ -1,13 +1,17 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
+	"github.com/piotrkowalczuk/zordon/internal/probe"
+	"github.com/piotrkowalczuk/zordon/internal/zlog"
 )
 
 // Pinpoints TODO "ENV nie jest wstrzykiwane do procesu": does buildCmd put
@@ -216,6 +220,34 @@ func TestPhaseEnv_precedence(t *testing.T) {
 	got = phaseEnv(svc, svc.Runtime.BuildEnv, true)
 	if got["LEVEL"] != "agent" {
 		t.Fatalf("build/agent overlay wrong: %v", got)
+	}
+}
+
+func TestWaitReady_execProbeFollowsSysenvPolicy(t *testing.T) {
+	t.Setenv("ZORDON_ALPHA_PROBE_SECRET", "leaked")
+	t.Setenv("ZORDON_ALPHA_PROBE_ALLOWED", "visible")
+
+	svc := &alphasfile.Service{
+		Toolchain: alphasfile.ToolchainGo,
+		Runtime: &alphasfile.RuntimeConfig{
+			Name: "app",
+			Readiness: &probe.Probe{
+				Exec: &probe.ExecAction{
+					Command: []string{"sh", "-c", `test -z "${ZORDON_ALPHA_PROBE_SECRET:-}" && test "$ZORDON_ALPHA_PROBE_ALLOWED" = "visible" && test "$SVC_VAR" = "ok"`},
+					Env:     map[string]string{"PROBE_VAR": "1"},
+				},
+				Period:           10 * time.Millisecond,
+				Timeout:          2 * time.Second,
+				FailureThreshold: 1,
+				SuccessThreshold: 1,
+			},
+		},
+	}
+
+	baseEnv := serviceEnv([]string{"ZORDON_ALPHA_PROBE_ALLOWED"}, nil, nil, nil, nil, map[string]string{"SVC_VAR": "ok"})
+	log := zlog.New(io.Discard, false)
+	if err := waitReady(t.Context(), svc, baseEnv, 0, log); err != nil {
+		t.Fatalf("waitReady: %v", err)
 	}
 }
 

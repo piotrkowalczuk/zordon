@@ -1,10 +1,12 @@
 package registry
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -16,7 +18,7 @@ import (
 func TestRegister_thenLookup(t *testing.T) {
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
-	want := Entry{Port: 51010, FsHash: "abc", Service: "svc", PGID: 9347}
+	want := Entry{Port: 51010, FsHash: "abc", Service: "svc", PGID: safeTestPGID(1)}
 
 	if err := Register(kc, home, want); err != nil {
 		t.Fatal(err)
@@ -31,6 +33,37 @@ func TestRegister_thenLookup(t *testing.T) {
 	if got.FsHash != want.FsHash || got.Service != want.Service || got.PGID != want.PGID {
 		t.Errorf("LookupPort got %+v; want match for %+v", got, want)
 	}
+	if curBoot := currentBootID(); curBoot != "" && got.BootID != curBoot {
+		t.Errorf("LookupPort BootID = %q, want %q", got.BootID, curBoot)
+	}
+}
+
+func TestRegister_rejectsInvalidPGID(t *testing.T) {
+	cases := map[string]int{
+		"zero":        0,
+		"one":         1,
+		"minus-one":   -1,
+		"negative-42": -42,
+		"self-pgrp":   syscall.Getpgrp(),
+	}
+
+	for hint, pgid := range cases {
+		t.Run(hint, func(t *testing.T) {
+			home := t.TempDir()
+			kc := zlock.NewGlobalKeychain(home)
+			err := Register(kc, home, Entry{Port: 5000, FsHash: "abc", Service: "svc", PGID: pgid})
+			if err == nil {
+				t.Fatalf("Register(pgid=%d) succeeded, want error", pgid)
+			}
+			got, listErr := ListByFsHash(kc, home, "abc")
+			if listErr != nil {
+				t.Fatalf("ListByFsHash: %v", listErr)
+			}
+			if len(got) != 0 {
+				t.Fatalf("invalid Register persisted entry: %+v", got)
+			}
+		})
+	}
 }
 
 // REGRESSION: a service that restarts inside the same alpha (reconfigure)
@@ -39,11 +72,16 @@ func TestRegister_thenLookup(t *testing.T) {
 func TestRegister_sameServiceReplacesPriorEntry(t *testing.T) {
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
-	_ = Register(kc, home, Entry{Port: 1000, FsHash: "abc", Service: "svc", PGID: 100})
-	_ = Register(kc, home, Entry{Port: 2000, FsHash: "abc", Service: "svc", PGID: 200})
+	p1, p2 := safeTestPGID(100), safeTestPGID(200)
+	if err := Register(kc, home, Entry{Port: 1000, FsHash: "abc", Service: "svc", PGID: p1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(kc, home, Entry{Port: 2000, FsHash: "abc", Service: "svc", PGID: p2}); err != nil {
+		t.Fatal(err)
+	}
 
 	got, ok, _ := LookupPort(kc, home, 2000)
-	if !ok || got.PGID != 200 {
+	if !ok || got.PGID != p2 {
 		t.Errorf("new entry not present: ok=%v pgid=%d", ok, got.PGID)
 	}
 	if _, ok, _ := LookupPort(kc, home, 1000); ok {
@@ -54,9 +92,15 @@ func TestRegister_sameServiceReplacesPriorEntry(t *testing.T) {
 func TestListByFsHash_filtersByFsHash(t *testing.T) {
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
-	_ = Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "s1", PGID: 1})
-	_ = Register(kc, home, Entry{Port: 2, FsHash: "xyz", Service: "s2", PGID: 2})
-	_ = Register(kc, home, Entry{Port: 3, FsHash: "abc", Service: "s3", PGID: 3})
+	if err := Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "s1", PGID: safeTestPGID(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(kc, home, Entry{Port: 2, FsHash: "xyz", Service: "s2", PGID: safeTestPGID(2)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(kc, home, Entry{Port: 3, FsHash: "abc", Service: "s3", PGID: safeTestPGID(3)}); err != nil {
+		t.Fatal(err)
+	}
 
 	got, err := ListByFsHash(kc, home, "abc")
 	if err != nil {
@@ -75,8 +119,12 @@ func TestListByFsHash_filtersByFsHash(t *testing.T) {
 func TestRemove_byFsHashAndService(t *testing.T) {
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
-	_ = Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "keep", PGID: 1})
-	_ = Register(kc, home, Entry{Port: 2, FsHash: "abc", Service: "drop", PGID: 2})
+	if err := Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "keep", PGID: safeTestPGID(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(kc, home, Entry{Port: 2, FsHash: "abc", Service: "drop", PGID: safeTestPGID(2)}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := Remove(kc, home, "abc", "drop"); err != nil {
 		t.Fatal(err)
@@ -131,7 +179,7 @@ func TestRegister_concurrentWritersSerialize(t *testing.T) {
 					Port:    g*100 + i,
 					FsHash:  "fs",
 					Service: fmt.Sprintf("svc-%d-%d", g, i),
-					PGID:    g*1000 + i,
+					PGID:    safeTestPGID(g*1000 + i),
 				})
 				if err != nil {
 					t.Errorf("Register: %v", err)
@@ -157,10 +205,12 @@ func TestRegister_concurrentWritersSerialize(t *testing.T) {
 func TestReapByFsHash_dropsDeadEntriesWithoutSignal(t *testing.T) {
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
-	// PGID well past typical live PID space: kill(-pgid, 0) returns
-	// ESRCH; reaper should skip the signal but still drop the row.
-	_ = Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "ghost", PGID: 999999})
-	_ = Register(kc, home, Entry{Port: 2, FsHash: "xyz", Service: "other", PGID: 999998})
+	if err := Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "ghost", PGID: safeTestPGID(9999)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(kc, home, Entry{Port: 2, FsHash: "xyz", Service: "other", PGID: safeTestPGID(9998)}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := ReapByFsHash(kc, home, "abc", 10*time.Millisecond, nil); err != nil {
 		t.Fatal(err)
@@ -173,16 +223,60 @@ func TestReapByFsHash_dropsDeadEntriesWithoutSignal(t *testing.T) {
 	}
 }
 
-// REGRESSION: reaper sends signals only to entries matching fsHash;
-// peers from other federation levels / projects on the same host
-// must not get killed.
-func TestReapByFsHash_sparesOtherFsHashes(t *testing.T) {
+func TestReapByFsHash_skipsInvalidPGIDsAndPrunes(t *testing.T) {
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+	selfPGID := syscall.Getpgrp()
+
+	// Write corrupt entries directly to disk (bypassing Register validation) to
+	// simulate a corrupted or tampered registry.json.
+	corrupt := []Entry{
+		{Port: 1001, FsHash: "corrupt", Service: "zero", PGID: 0},
+		{Port: 1002, FsHash: "corrupt", Service: "one", PGID: 1},
+		{Port: 1003, FsHash: "corrupt", Service: "minus-one", PGID: -1},
+		{Port: 1004, FsHash: "corrupt", Service: "neg-42", PGID: -42},
+		{Port: 1005, FsHash: "corrupt", Service: "self-pgid", PGID: selfPGID},
+		{Port: 2000, FsHash: "other", Service: "keep", PGID: safeTestPGID(50)},
+	}
+	raw, err := json.MarshalIndent(corrupt, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "registry.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnings []string
+	log := warnLoggerFunc(func(_, format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+
+	if err := ReapByFsHash(kc, home, "corrupt", 10*time.Millisecond, log); err != nil {
+		t.Fatalf("ReapByFsHash: %v", err)
+	}
+	if len(warnings) != 5 {
+		t.Fatalf("expected 5 skip warnings, got %d: %v", len(warnings), warnings)
+	}
+	for _, w := range warnings {
+		if !strings.Contains(w, "skipping invalid pgid=") {
+			t.Errorf("unexpected warning %q", w)
+		}
+	}
+	if got, err := ListByFsHash(kc, home, "corrupt"); err != nil || len(got) != 0 {
+		t.Fatalf("corrupt entries not pruned: got=%+v err=%v", got, err)
+	}
+	if got, err := ListByFsHash(kc, home, "other"); err != nil || len(got) != 1 {
+		t.Fatalf("other fs_hash entry damaged: got=%+v err=%v", got, err)
+	}
+}
+
+func TestReapByFsHash_skipsStaleBootID(t *testing.T) {
+	if currentBootID() == "" {
+		t.Fatal("expected non-empty currentBootID on this platform")
+	}
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
 
-	// Spawn a sleeping child with its own pgid (Setpgid: true). The
-	// reap below targets fs_hash "abc"; our sleeper is registered as
-	// "alive" and MUST survive.
 	cmdSleep := exec.Command("sleep", "60")
 	cmdSleep.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmdSleep.Start(); err != nil {
@@ -192,10 +286,63 @@ func TestReapByFsHash_sparesOtherFsHashes(t *testing.T) {
 		_ = syscall.Kill(-cmdSleep.Process.Pid, syscall.SIGKILL)
 		_, _ = cmdSleep.Process.Wait()
 	})
-	pgid := cmdSleep.Process.Pid // Setpgid = true ⇒ pid == pgid
+	pgid := cmdSleep.Process.Pid
 
-	_ = Register(kc, home, Entry{Port: 1, FsHash: "alive", Service: "sleeper", PGID: pgid})
-	_ = Register(kc, home, Entry{Port: 2, FsHash: "abc", Service: "ghost", PGID: 999999})
+	if err := Register(kc, home, Entry{
+		Port:    4321,
+		FsHash:  "stale-boot",
+		Service: "sleeper",
+		PGID:    pgid,
+		BootID:  "00000000-0000-0000-0000-000000000000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var warned bool
+	log := warnLoggerFunc(func(_, format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "previous boot") {
+			warned = true
+		}
+	})
+
+	if err := ReapByFsHash(kc, home, "stale-boot", 10*time.Millisecond, log); err != nil {
+		t.Fatalf("ReapByFsHash: %v", err)
+	}
+	if !warned {
+		t.Fatal("expected warning for stale boot entry")
+	}
+	if err := syscall.Kill(-pgid, 0); err != nil {
+		t.Fatalf("stale-boot reap killed live process group %d: %v", pgid, err)
+	}
+	if got, _ := ListByFsHash(kc, home, "stale-boot"); len(got) != 0 {
+		t.Fatalf("stale-boot entry not pruned: %+v", got)
+	}
+}
+
+// REGRESSION: reaper sends signals only to entries matching fsHash;
+// peers from other federation levels / projects on the same host
+// must not get killed.
+func TestReapByFsHash_sparesOtherFsHashes(t *testing.T) {
+	home := t.TempDir()
+	kc := zlock.NewGlobalKeychain(home)
+
+	cmdSleep := exec.Command("sleep", "60")
+	cmdSleep.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmdSleep.Start(); err != nil {
+		t.Fatalf("spawn sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmdSleep.Process.Pid, syscall.SIGKILL)
+		_, _ = cmdSleep.Process.Wait()
+	})
+	pgid := cmdSleep.Process.Pid
+
+	if err := Register(kc, home, Entry{Port: 1, FsHash: "alive", Service: "sleeper", PGID: pgid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(kc, home, Entry{Port: 2, FsHash: "abc", Service: "ghost", PGID: safeTestPGID(9999)}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := ReapByFsHash(kc, home, "abc", 10*time.Millisecond, nil); err != nil {
 		t.Fatal(err)
@@ -210,7 +357,9 @@ func TestReapByFsHash_sparesOtherFsHashes(t *testing.T) {
 func TestWriteEntries_producesParseableJSON(t *testing.T) {
 	home := t.TempDir()
 	kc := zlock.NewGlobalKeychain(home)
-	_ = Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "svc", PGID: 1})
+	if err := Register(kc, home, Entry{Port: 1, FsHash: "abc", Service: "svc", PGID: safeTestPGID(1)}); err != nil {
+		t.Fatal(err)
+	}
 
 	data, err := os.ReadFile(filepath.Join(home, "registry.json"))
 	if err != nil {
@@ -238,7 +387,7 @@ func TestReapByFsHash_doesNotHoldLockDuringSignalPhase(t *testing.T) {
 	if err := Register(kc, home, Entry{Port: 1, FsHash: "reap-me", Service: "stuck", PGID: cmd.Process.Pid}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Register(kc, home, Entry{Port: 2, FsHash: "other", Service: "peer", PGID: 999991}); err != nil {
+	if err := Register(kc, home, Entry{Port: 2, FsHash: "other", Service: "peer", PGID: safeTestPGID(9991)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -268,6 +417,46 @@ func TestReapByFsHash_doesNotHoldLockDuringSignalPhase(t *testing.T) {
 	if !checked {
 		t.Fatal("expected ReapByFsHash to invoke logger during signal phase")
 	}
+}
+
+func TestParseLinuxProcStart(t *testing.T) {
+	cases := map[string]struct {
+		stat string
+		want string
+	}{
+		"normal comm": {
+			stat: "1234 (sleep) S 1 1234 1234 0 -1 4194304 10 0 0 0 1 0 0 0 20 0 1 0 987654 100 200",
+			want: "987654",
+		},
+		"comm with spaces and parens": {
+			stat: "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 10 0 0 0 1 0 0 0 20 0 1 0 424242 100",
+			want: "424242",
+		},
+		"truncated line": {
+			stat: "1234 (sleep) S 1 1234",
+			want: "",
+		},
+		"malformed line": {
+			stat: "not a stat line",
+			want: "",
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := parseLinuxProcStart(c.stat); got != c.want {
+				t.Fatalf("parseLinuxProcStart(%q) = %q, want %q", c.stat, got, c.want)
+			}
+		})
+	}
+}
+
+func safeTestPGID(offset int) int {
+	pgid := 900000 + offset
+	if pgid == syscall.Getpgrp() {
+		pgid += 50000
+	}
+	return pgid
 }
 
 type warnLoggerFunc func(src, format string, args ...any)

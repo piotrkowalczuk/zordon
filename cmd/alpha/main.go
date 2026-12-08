@@ -3373,6 +3373,8 @@ func bringupAndSuperviseStart(prepCtx context.Context, b *bringup, svc *alphasfi
 		sc.lifecycle.Reach("failed")
 		return
 	}
+	// Snapshot the curated service env before tommy wrapping appends TOMMY_PARENT_FD.
+	probeEnv := append([]string(nil), cmd.Env...)
 	exe := ""
 	if svc.Package != nil {
 		exe = svc.Package.Exe
@@ -3514,7 +3516,7 @@ func bringupAndSuperviseStart(prepCtx context.Context, b *bringup, svc *alphasfi
 	probeCtx, cancelProbe := context.WithCancel(prepCtx)
 	defer cancelProbe()
 	readyCh := make(chan error, 1)
-	go func() { readyCh <- waitReady(probeCtx, svc, cfg.stabilization, log) }()
+	go func() { readyCh <- waitReady(probeCtx, svc, probeEnv, cfg.stabilization, log) }()
 
 	// Race probe vs self-exit.
 	select {
@@ -3619,7 +3621,7 @@ func bringupAndSuperviseStart(prepCtx context.Context, b *bringup, svc *alphasfi
 // returns nil on ready, or an error describing why probing failed.
 // Composable: callers run this in a goroutine and select its result
 // channel against other lifecycle signals.
-func waitReady(ctx context.Context, svc *alphasfile.Service, stabilization time.Duration, log *zlog.Logger) error {
+func waitReady(ctx context.Context, svc *alphasfile.Service, baseEnv []string, stabilization time.Duration, log *zlog.Logger) error {
 	p := readinessOf(svc)
 	if p == nil {
 		select {
@@ -3630,7 +3632,7 @@ func waitReady(ctx context.Context, svc *alphasfile.Service, stabilization time.
 		}
 	}
 	log.Info("alpha", "probing %s readiness", svc.Name())
-	return p.Wait(ctx, func(ok bool, reason string) {
+	return p.Wait(ctx, probe.Options{BaseEnv: baseEnv}, func(ok bool, reason string) {
 		if ok {
 			log.Info("alpha", "probe ok %s (%s)", svc.Name(), reason)
 		} else {
