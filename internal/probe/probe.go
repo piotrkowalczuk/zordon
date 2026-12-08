@@ -10,21 +10,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/piotrkowalczuk/zordon/internal/daemon"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zhttp"
 )
 
 type Probe struct {
@@ -193,14 +189,14 @@ func (p *Probe) try(ctx context.Context, opts Options, timeout time.Duration) (b
 }
 
 func (p *Probe) tryTCP(ctx context.Context, timeout time.Duration) (bool, string) {
-	host, err := validateHost(p.TCP.Host)
+	host, err := zhttp.ParseHostOrDefault(p.TCP.Host, zhttp.LoopbackHost())
 	if err != nil {
 		return false, "build: " + err.Error()
 	}
-	if p.TCP.Port <= 0 || p.TCP.Port > 65535 {
-		return false, fmt.Sprintf("build: invalid port %d", p.TCP.Port)
+	addr, err := host.JoinPort(p.TCP.Port)
+	if err != nil {
+		return false, "build: " + err.Error()
 	}
-	addr := net.JoinHostPort(host, strconv.Itoa(p.TCP.Port))
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -214,30 +210,37 @@ func (p *Probe) tryTCP(ctx context.Context, timeout time.Duration) (bool, string
 }
 
 func (p *Probe) tryHTTP(ctx context.Context, timeout time.Duration) (bool, string) {
-	targetURL, err := buildHTTPURL(p.HTTP)
+	host, err := zhttp.ParseHostOrDefault(p.HTTP.Host, zhttp.LoopbackHost())
+	if err != nil {
+		return false, "build: " + err.Error()
+	}
+	targetURL, err := zhttp.BuildEndpointURL(p.HTTP.Scheme, host, p.HTTP.Port, p.HTTP.Path)
 	if err != nil {
 		return false, "build: " + err.Error()
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return false, "build: " + err.Error()
-	}
 
-	client, transport := newProbeHTTPClient(timeout)
-	defer transport.CloseIdleConnections()
-	resp, err := client.Do(req)
+	client := zhttp.NewClient(zhttp.Options{
+		Timeout:               timeout,
+		DialTimeout:           timeout,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		DisableRedirects:      true,
+		DisableProxy:          true,
+		DisableKeepAlives:     true,
+	})
+	defer client.CloseIdleConnections()
+
+	statusCode, err := client.Probe(cctx, targetURL, maxHTTPDrainBytes)
 	if err != nil {
 		return false, err.Error()
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainBytes))
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		return true, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	if statusCode >= 200 && statusCode < 400 {
+		return true, fmt.Sprintf("HTTP %d", statusCode)
 	}
-	return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	return false, fmt.Sprintf("HTTP %d", statusCode)
 }
 
 func (p *Probe) tryExec(ctx context.Context, opts Options, timeout time.Duration) (bool, string) {
@@ -272,111 +275,6 @@ func (p *Probe) tryExec(ctx context.Context, opts Options, timeout time.Duration
 		return false, err.Error()
 	}
 	return true, "exit 0"
-}
-
-func buildHTTPURL(h *HTTPAction) (string, error) {
-	scheme := strings.ToLower(h.Scheme)
-	if scheme == "" {
-		scheme = "http"
-	}
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("invalid scheme %q", h.Scheme)
-	}
-	if h.Port <= 0 || h.Port > 65535 {
-		return "", fmt.Errorf("invalid port %d", h.Port)
-	}
-	host, err := validateHost(h.Host)
-	if err != nil {
-		return "", err
-	}
-
-	rawPath := h.Path
-	if rawPath == "" {
-		rawPath = "/"
-	} else if !strings.HasPrefix(rawPath, "/") {
-		rawPath = "/" + rawPath
-	}
-	if strings.HasPrefix(rawPath, "//") {
-		return "", fmt.Errorf("invalid path %q: must not start with //", h.Path)
-	}
-	if strings.ContainsRune(rawPath, '#') {
-		return "", fmt.Errorf("invalid path %q: must not contain fragment", h.Path)
-	}
-	for _, r := range rawPath {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("invalid path %q: control character", h.Path)
-		}
-	}
-	parsed, err := url.ParseRequestURI(rawPath)
-	if err != nil {
-		return "", fmt.Errorf("invalid path %q: %w", h.Path, err)
-	}
-	if parsed.Scheme != "" || parsed.Host != "" || parsed.Opaque != "" {
-		return "", fmt.Errorf("invalid path %q: must not specify scheme or host", h.Path)
-	}
-
-	u := &url.URL{
-		Scheme:   scheme,
-		Host:     net.JoinHostPort(host, strconv.Itoa(h.Port)),
-		Path:     parsed.Path,
-		RawPath:  parsed.RawPath,
-		RawQuery: parsed.RawQuery,
-	}
-	return u.String(), nil
-}
-
-func validateHost(raw string) (string, error) {
-	if raw == "" {
-		return "127.0.0.1", nil
-	}
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
-			return "", fmt.Errorf("invalid host %q", raw)
-		}
-	}
-	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
-		inner := raw[1 : len(raw)-1]
-		if ip := net.ParseIP(inner); ip != nil && ip.To4() == nil {
-			return inner, nil
-		}
-		return "", fmt.Errorf("invalid host %q", raw)
-	}
-	if ip := net.ParseIP(raw); ip != nil {
-		return raw, nil
-	}
-	if len(raw) > 253 || strings.Contains(raw, "..") || raw[0] == '-' || raw[len(raw)-1] == '-' {
-		return "", fmt.Errorf("invalid host %q", raw)
-	}
-	for i := range len(raw) {
-		c := raw[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if !isAlpha && !isDigit && c != '-' && c != '.' && c != '_' {
-			return "", fmt.Errorf("invalid host %q", raw)
-		}
-	}
-	return raw, nil
-}
-
-// newProbeHTTPClient returns an isolated, redirect-disabled HTTP client with
-// strict timeouts and no environment proxy inheritance.
-func newProbeHTTPClient(timeout time.Duration) (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{Timeout: timeout}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   timeout,
-		ResponseHeaderTimeout: timeout,
-		ExpectContinueTimeout: min(timeout, time.Second),
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	return client, transport
 }
 
 // mergeEnv overlays overlay onto base and always returns a non-nil slice so

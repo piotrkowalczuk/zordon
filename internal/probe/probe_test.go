@@ -190,104 +190,45 @@ func TestProbe_Check_httpDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-func TestBuildHTTPURL(t *testing.T) {
+func TestProbe_Check_httpValidInputs(t *testing.T) {
+	var gotRequestURI atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequestURI.Store(r.RequestURI)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("strconv.Atoi: %v", err)
+	}
+
 	cases := map[string]struct {
 		action  HTTPAction
-		wantURL string
-		wantErr bool
+		wantURI string
 	}{
-		"defaults": {
-			action:  HTTPAction{Port: 8080},
-			wantURL: "http://127.0.0.1:8080/",
+		"defaults host and path": {
+			action:  HTTPAction{Port: port},
+			wantURI: "/",
 		},
-		"https and query preserved": {
-			action:  HTTPAction{Scheme: "HTTPS", Host: "localhost", Port: 8443, Path: "/healthz?ready=1&v=2"},
-			wantURL: "https://localhost:8443/healthz?ready=1&v=2",
-		},
-		"relative path gets leading slash": {
-			action:  HTTPAction{Port: 8080, Path: "healthz"},
-			wantURL: "http://127.0.0.1:8080/healthz",
-		},
-		"ipv6 unbracketed": {
-			action:  HTTPAction{Host: "::1", Port: 8080, Path: "/ready"},
-			wantURL: "http://[::1]:8080/ready",
-		},
-		"ipv6 bracketed": {
-			action:  HTTPAction{Host: "[::1]", Port: 8080, Path: "/ready"},
-			wantURL: "http://[::1]:8080/ready",
-		},
-		"rejects host path and fragment injection": {
-			action:  HTTPAction{Host: "169.254.169.254/latest/meta-data#", Port: 80},
-			wantErr: true,
-		},
-		"rejects userinfo host injection": {
-			action:  HTTPAction{Host: "evil@127.0.0.1", Port: 8080},
-			wantErr: true,
-		},
-		"rejects host query injection": {
-			action:  HTTPAction{Host: "127.0.0.1?foo=bar", Port: 8080},
-			wantErr: true,
-		},
-		"rejects host port smuggling": {
-			action:  HTTPAction{Host: "127.0.0.1:9999", Port: 8080},
-			wantErr: true,
-		},
-		"rejects host whitespace": {
-			action:  HTTPAction{Host: "evil host", Port: 8080},
-			wantErr: true,
-		},
-		"rejects host control chars": {
-			action:  HTTPAction{Host: "127.0.0.1\r\nX-Injected: 1", Port: 8080},
-			wantErr: true,
-		},
-		"rejects non-ipv6 brackets": {
-			action:  HTTPAction{Host: "[localhost]", Port: 8080},
-			wantErr: true,
-		},
-		"rejects file scheme": {
-			action:  HTTPAction{Scheme: "file", Host: "127.0.0.1", Port: 8080},
-			wantErr: true,
-		},
-		"rejects gopher scheme": {
-			action:  HTTPAction{Scheme: "gopher", Host: "127.0.0.1", Port: 8080},
-			wantErr: true,
-		},
-		"rejects zero port": {
-			action:  HTTPAction{Host: "127.0.0.1", Port: 0},
-			wantErr: true,
-		},
-		"rejects out-of-range port": {
-			action:  HTTPAction{Host: "127.0.0.1", Port: 70000},
-			wantErr: true,
-		},
-		"rejects scheme-relative path": {
-			action:  HTTPAction{Host: "127.0.0.1", Port: 8080, Path: "//evil.example/leak"},
-			wantErr: true,
-		},
-		"rejects path control chars": {
-			action:  HTTPAction{Host: "127.0.0.1", Port: 8080, Path: "/ok\r\nX: 1"},
-			wantErr: true,
-		},
-		"rejects path fragment": {
-			action:  HTTPAction{Host: "127.0.0.1", Port: 8080, Path: "/ok#frag"},
-			wantErr: true,
+		"explicit host and query preserved": {
+			action:  HTTPAction{Scheme: "http", Host: u.Hostname(), Port: port, Path: "/healthz?ready=1&v=2"},
+			wantURI: "/healthz?ready=1&v=2",
 		},
 	}
 
 	for hint, c := range cases {
 		t.Run(hint, func(t *testing.T) {
-			got, err := buildHTTPURL(&c.action)
-			if c.wantErr {
-				if err == nil {
-					t.Fatalf("buildHTTPURL(%+v) = %q, want error", c.action, got)
-				}
-				return
+			p := &Probe{HTTP: &c.action, Timeout: time.Second}
+			if err := p.Check(t.Context()); err != nil {
+				t.Fatalf("Check(%+v): %v", c.action, err)
 			}
-			if err != nil {
-				t.Fatalf("buildHTTPURL(%+v) unexpected error: %v", c.action, err)
-			}
-			if got != c.wantURL {
-				t.Fatalf("buildHTTPURL(%+v) = %q, want %q", c.action, got, c.wantURL)
+			if got, _ := gotRequestURI.Load().(string); got != c.wantURI {
+				t.Errorf("server saw RequestURI %q, want %q", got, c.wantURI)
 			}
 		})
 	}
@@ -297,7 +238,20 @@ func TestProbe_Check_httpRejectsMaliciousInputs(t *testing.T) {
 	cases := map[string]HTTPAction{
 		"metadata host injection": {Host: "169.254.169.254/latest/meta-data#", Port: 80},
 		"userinfo host injection": {Host: "evil@127.0.0.1", Port: 8080},
+		"query host injection":    {Host: "127.0.0.1?foo=bar", Port: 8080},
+		"port smuggling in host":  {Host: "127.0.0.1:9999", Port: 8080},
+		"whitespace in host":      {Host: "evil host", Port: 8080},
+		"control chars in host":   {Host: "127.0.0.1\r\nX-Injected: 1", Port: 8080},
+		"non-ipv6 brackets":       {Host: "[localhost]", Port: 8080},
 		"file scheme":             {Scheme: "file", Host: "127.0.0.1", Port: 8080},
+		"gopher scheme":           {Scheme: "gopher", Host: "127.0.0.1", Port: 8080},
+		"uppercase scheme":        {Scheme: "HTTPS", Host: "127.0.0.1", Port: 8443},
+		"zero port":               {Host: "127.0.0.1", Port: 0},
+		"out-of-range port":       {Host: "127.0.0.1", Port: 70000},
+		"relative path":           {Host: "127.0.0.1", Port: 8080, Path: "healthz"},
+		"scheme-relative path":    {Host: "127.0.0.1", Port: 8080, Path: "//evil.example/leak"},
+		"control chars in path":   {Host: "127.0.0.1", Port: 8080, Path: "/ok\r\nX: 1"},
+		"fragment in path":        {Host: "127.0.0.1", Port: 8080, Path: "/ok#frag"},
 	}
 
 	for hint, action := range cases {
@@ -309,6 +263,28 @@ func TestProbe_Check_httpRejectsMaliciousInputs(t *testing.T) {
 			}
 			if !strings.HasPrefix(err.Error(), "build: ") {
 				t.Fatalf("expected URL validation failure (build: ...), got %v", err)
+			}
+		})
+	}
+}
+
+func TestProbe_Check_tcpRejectsMaliciousInputs(t *testing.T) {
+	cases := map[string]TCPAction{
+		"host injection":    {Host: "127.0.0.1/bad", Port: 5432},
+		"port smuggling":    {Host: "127.0.0.1:9999", Port: 5432},
+		"zero port":         {Host: "127.0.0.1", Port: 0},
+		"out-of-range port": {Host: "127.0.0.1", Port: 70000},
+	}
+
+	for hint, action := range cases {
+		t.Run(hint, func(t *testing.T) {
+			p := &Probe{TCP: &action, Timeout: 100 * time.Millisecond}
+			err := p.Check(t.Context())
+			if err == nil {
+				t.Fatalf("expected error for %+v, got nil", action)
+			}
+			if !strings.HasPrefix(err.Error(), "build: ") {
+				t.Fatalf("expected TCP build failure (build: ...), got %v", err)
 			}
 		})
 	}
@@ -534,22 +510,32 @@ func TestProbe_Wait_execFailure(t *testing.T) {
 	}
 }
 
-func TestNewProbeHTTPClient(t *testing.T) {
-	timeout := 250 * time.Millisecond
-	client, transport := newProbeHTTPClient(timeout)
-	defer transport.CloseIdleConnections()
+func TestProbe_Check_httpIgnoresProxyEnv(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 
-	if client.Timeout != timeout {
-		t.Fatalf("client.Timeout = %v, want %v", client.Timeout, timeout)
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
 	}
-	if !transport.DisableKeepAlives {
-		t.Fatal("transport.DisableKeepAlives = false, want true")
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("strconv.Atoi: %v", err)
 	}
-	if transport.Proxy != nil {
-		t.Fatal("transport.Proxy should be nil to avoid env proxy routing")
+
+	p := &Probe{
+		HTTP:    &HTTPAction{Host: u.Hostname(), Port: port, Path: "/"},
+		Timeout: time.Second,
 	}
-	if err := client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
-		t.Fatalf("CheckRedirect err = %v, want http.ErrUseLastResponse", err)
+	if err := p.Check(t.Context()); err != nil {
+		t.Fatalf("HTTP probe should ignore proxy env, got %v", err)
 	}
 }
 
