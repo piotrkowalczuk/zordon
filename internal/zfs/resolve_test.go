@@ -270,6 +270,9 @@ func TestEvalExisting_relativeRootAndTrailingSlash(t *testing.T) {
 	if _, err := EvalExisting(filepath.Join(work, "plain", "child")); !errors.Is(err, syscall.ENOTDIR) {
 		t.Errorf("EvalExisting(plain/child) = %v, want ENOTDIR", err)
 	}
+	if _, err := EvalExisting(filepath.Join(work, "plain") + string(filepath.Separator)); !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("EvalExisting(plain/) = %v, want ENOTDIR", err)
+	}
 
 	locked := filepath.Join(work, "locked")
 	if err := EnsureDir(locked); err != nil {
@@ -284,6 +287,31 @@ func TestEvalExisting_relativeRootAndTrailingSlash(t *testing.T) {
 		if _, err := EvalExisting(filepath.Join(locked, "missing")); !errors.Is(err, os.ErrPermission) {
 			t.Errorf("EvalExisting(locked/missing) = %v, want os.ErrPermission", err)
 		}
+	}
+}
+
+func TestEvalExisting_emptySymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	if err := AtomicWrite(filepath.Join(dir, "existing"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "empty-link")
+	if err := os.Symlink("", link); err != nil {
+		// Linux kernels reject empty symlink targets at creation time.
+		return
+	}
+
+	cases := map[string]string{
+		"direct":        link,
+		"missing child": filepath.Join(link, "missing"),
+		"existing file": filepath.Join(link, "existing"),
+	}
+	for hint, target := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got, err := EvalExisting(target); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("EvalExisting(%q) = (%q, %v), want os.ErrNotExist", target, got, err)
+			}
+		})
 	}
 }
 

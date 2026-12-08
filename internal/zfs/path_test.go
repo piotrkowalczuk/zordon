@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -1053,11 +1054,338 @@ func TestAlignAnchors(t *testing.T) {
 	}
 }
 
+func TestPathBuilder_Check_preservesUncleanedSymlinkDotDot(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	realBase, err := EvalExisting(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(outside, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicWrite(filepath.Join(outside, "existing-pwn"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(filepath.Join(base, "src", "app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(outside, "sub"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(base, "sub"), filepath.Join(base, "inbase-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(base, "src", "app"), filepath.Join(base, "into-src")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(base, Confine(), DenySubtree(filepath.Join(base, "src"), "service checkouts"))
+	sep := string(filepath.Separator)
+
+	for hint, raw := range map[string]string{
+		"abs missing escape":  base + sep + filepath.FromSlash("link/../pwn"),
+		"abs existing escape": base + sep + filepath.FromSlash("link/../existing-pwn"),
+	} {
+		t.Run(hint, func(t *testing.T) {
+			if got, err := b.Check(raw); !errors.Is(err, ErrPathEscape) {
+				t.Fatalf("Check(%q) = (%v, %v), want ErrPathEscape", raw, got, err)
+			}
+		})
+	}
+
+	absDenied := base + sep + filepath.FromSlash("into-src/../leaked")
+	if got, err := b.Check(absDenied); !errors.Is(err, ErrDeniedPath) {
+		t.Fatalf("Check(%q) = (%v, %v), want ErrDeniedPath", absDenied, got, err)
+	}
+
+	absInBase := base + sep + filepath.FromSlash("inbase-link/../ok")
+	got, err := b.Check(absInBase)
+	if err != nil {
+		t.Fatalf("Check(%q): %v", absInBase, err)
+	}
+	if want := filepath.Join(base, "ok"); got.String() != want {
+		t.Errorf("Check(%q).String() = %q, want %q", absInBase, got.String(), want)
+	}
+	if want := filepath.Join(realBase, "ok"); got.Real() != want {
+		t.Errorf("Check(%q).Real() = %q, want %q", absInBase, got.Real(), want)
+	}
+
+	t.Chdir(base)
+	for hint, raw := range map[string]string{
+		"rel missing escape":  filepath.FromSlash("link/../pwn"),
+		"rel existing escape": filepath.FromSlash("link/../existing-pwn"),
+	} {
+		t.Run(hint, func(t *testing.T) {
+			if got, err := b.Check(raw); !errors.Is(err, ErrPathEscape) {
+				t.Fatalf("Check(%q) = (%v, %v), want ErrPathEscape", raw, got, err)
+			}
+		})
+	}
+
+	relDenied := filepath.FromSlash("into-src/../leaked")
+	if got, err := b.Check(relDenied); !errors.Is(err, ErrDeniedPath) {
+		t.Fatalf("Check(%q) = (%v, %v), want ErrDeniedPath", relDenied, got, err)
+	}
+
+	relInBase := filepath.FromSlash("inbase-link/../ok")
+	gotRel, err := b.Check(relInBase)
+	if err != nil {
+		t.Fatalf("Check(%q): %v", relInBase, err)
+	}
+	if want := filepath.Join(base, "ok"); gotRel.String() != want {
+		t.Errorf("Check(%q).String() = %q, want %q", relInBase, gotRel.String(), want)
+	}
+	if want := filepath.Join(realBase, "ok"); gotRel.Real() != want {
+		t.Errorf("Check(%q).Real() = %q, want %q", relInBase, gotRel.Real(), want)
+	}
+}
+
+func TestPathBuilder_Check_sanitizersAndAbsErrors(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	if err := EnsureDir(filepath.Join(outside, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(filepath.Join(outside, "sub"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("trim space and expand home inside base", func(t *testing.T) {
+		t.Setenv("HOME", base)
+		b := NewPathBuilder(base, TrimSpace(), ExpandHome(), Confine())
+
+		gotTrim, err := b.Check("  " + filepath.Join(base, "ok") + "  ")
+		if err != nil {
+			t.Fatalf("Check(padded abs): %v", err)
+		}
+		if want := filepath.Join(base, "ok"); gotTrim.String() != want {
+			t.Errorf("Check(padded abs) = %q, want %q", gotTrim.String(), want)
+		}
+
+		gotHome, err := b.Check("  ~/sub/ok  ")
+		if err != nil {
+			t.Fatalf("Check(~/sub/ok): %v", err)
+		}
+		if want := filepath.Join(base, "sub", "ok"); gotHome.String() != want {
+			t.Errorf("Check(~/sub/ok) = %q, want %q", gotHome.String(), want)
+		}
+
+		if _, err := b.Check("  ~/link/../pwn  "); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Check(~/link/../pwn) = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("expand home outside base rejected", func(t *testing.T) {
+		t.Setenv("HOME", outside)
+		b := NewPathBuilder(base, ExpandHome(), Confine())
+		if _, err := b.Check("~/secret"); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Check(~/secret) = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("absErr propagates and clears after sanitizer", func(t *testing.T) {
+		t.Setenv("HOME", base)
+		gone := filepath.Join(t.TempDir(), "gone")
+		if err := EnsureDir(gone); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(gone)
+		if err := os.Remove(gone); err != nil {
+			t.Fatal(err)
+		}
+		// Only assert deleted-cwd Getwd failure if the OS actually fails Getwd here.
+		if _, wdErr := os.Getwd(); wdErr != nil {
+			if _, err := NewPathBuilder(base).Check("rel/path"); err == nil {
+				t.Errorf("Check(rel/path) with deleted cwd succeeded, want error")
+			}
+			b := NewPathBuilder(base, TrimSpace(), ExpandHome(), Confine())
+			got, err := b.Check("  ~/ok  ")
+			if err != nil {
+				t.Fatalf("Check(~/ok) after deleted cwd: %v", err)
+			}
+			if want := filepath.Join(base, "ok"); got.String() != want {
+				t.Errorf("Check(~/ok) = %q, want %q", got.String(), want)
+			}
+		}
+
+		// Also verify EnsureReal returns absErr directly even when no strategy clears it.
+		sentinel := errors.New("getwd failed")
+		d := &PathDraft{base: base, raw: "rel", path: "rel", unclean: "rel", absErr: sentinel}
+		if err := d.EnsureReal(); !errors.Is(err, sentinel) {
+			t.Errorf("EnsureReal() = %v, want %v", err, sentinel)
+		}
+	})
+}
+
+func TestDenyFile_rejectsChildPaths(t *testing.T) {
+	base := t.TempDir()
+	existingFile := filepath.Join(base, "existing.lock")
+	if err := AtomicWrite(existingFile, []byte("1\n")); err != nil {
+		t.Fatal(err)
+	}
+	existingDir := filepath.Join(base, "occupied.lock")
+	if err := EnsureDir(existingDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink("alpha.lock", filepath.Join(base, "sym-missing-lock")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink("occupied.lock", filepath.Join(base, "sym-occupied-lock")); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewPathBuilder(
+		base,
+		ConfinedRelative(),
+		DenyFile(filepath.Join(base, "alpha.lock"), "alpha lock"),
+		DenyFile(filepath.Join(base, ".workspace"), "workspace marker"),
+		DenyFile(filepath.Join(base, "Alphasfile"), "manifest"),
+		DenyFile(existingFile, "existing lock"),
+		DenyFile(existingDir, "occupied reserved file"),
+	)
+
+	cases := map[string]struct {
+		raw     string
+		wantErr error
+	}{
+		"missing file direct child":      {raw: "alpha.lock/pwn.txt", wantErr: ErrDeniedPath},
+		"missing file uppercase child":   {raw: ".WORKSPACE/pwn.txt", wantErr: ErrDeniedPath},
+		"missing file nested child":      {raw: "Alphasfile/nested/x", wantErr: ErrDeniedPath},
+		"missing file uppercase nested":  {raw: "ALPHASFILE/nested/x", wantErr: ErrDeniedPath},
+		"dangling symlink child":         {raw: "sym-missing-lock/pwn.txt", wantErr: ErrDeniedPath},
+		"existing dir reserved child":    {raw: "occupied.lock/pwn.txt", wantErr: ErrDeniedPath},
+		"existing dir uppercase nested":  {raw: "OCCUPIED.LOCK/nested/x", wantErr: ErrDeniedPath},
+		"symlink to existing dir child":  {raw: "sym-occupied-lock/pwn.txt", wantErr: ErrDeniedPath},
+		"existing regular file exact":    {raw: "existing.lock", wantErr: ErrDeniedPath},
+		"existing regular file upper":    {raw: "EXISTING.LOCK", wantErr: ErrDeniedPath},
+		"prefix impostor dot tmp":        {raw: "alpha.lock.tmp"},
+		"prefix impostor underscore":     {raw: ".workspace_extra"},
+		"prefix impostor underscore sub": {raw: ".workspace_extra/ok.txt"},
+		"prefix impostor alphasfile sub": {raw: "Alphasfile.bak/ok.txt"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := b.Build(c.raw)
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("Build(%q) = %v, want %v", c.raw, err, c.wantErr)
+				}
+				if !strings.Contains(err.Error(), "targets ") {
+					t.Errorf("Build(%q) error = %q, want \"targets \" message", c.raw, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Build(%q): %v", c.raw, err)
+			}
+		})
+	}
+
+	// Traversing an existing regular file fails closed with ENOTDIR (or ErrDeniedPath
+	// for a case variant on case-sensitive filesystems).
+	if _, err := b.Build("existing.lock/pwn.txt"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("Build(existing.lock/pwn.txt) = %v, want ENOTDIR", err)
+	}
+	if _, err := b.Build("EXISTING.LOCK/pwn.txt"); !errors.Is(err, ErrDeniedPath) && !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("Build(EXISTING.LOCK/pwn.txt) = %v, want ErrDeniedPath or ENOTDIR", err)
+	}
+
+	// Unlike DenySubtree, DenyFile never base-skips.
+	baseDeny := NewPathBuilder(base, Confine(), DenyFile(base, "reserved"))
+	if _, err := baseDeny.Check(base); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("DenyFile(base).Check(base) = %v, want ErrDeniedPath", err)
+	}
+	if _, err := baseDeny.Build("child.txt"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("DenyFile(base).Build(child.txt) = %v, want ErrDeniedPath", err)
+	}
+}
+
+func TestPathStrategyFunc_nilPanicsEagerly(t *testing.T) {
+	base := t.TempDir()
+	var nilFn PathStrategyFunc
+
+	assertPanicsWithPrefix(t, "NewPathBuilder(base, PathStrategyFunc(nil))", "zfs: ", func() {
+		_ = NewPathBuilder(base, nilFn)
+	})
+	assertPanicsWithPrefix(t, "NewPathBuilder nested PathStrategyFunc(nil)", "zfs: ", func() {
+		_ = NewPathBuilder(base, PathStrategies{TrimSpace(), nilFn})
+	})
+	assertPanicsWithPrefix(t, "With(PathStrategyFunc(nil))", "zfs: ", func() {
+		_ = NewPathBuilder(base, TrimSpace()).With(nilFn)
+	})
+	assertPanicsWithPrefix(t, "With nested PathStrategyFunc(nil)", "zfs: ", func() {
+		_ = NewPathBuilder(base, TrimSpace()).With(PathStrategies{Confine(), nilFn})
+	})
+	assertPanicsWithPrefix(t, "PathStrategies{PathStrategyFunc(nil)}.Apply", "zfs: ", func() {
+		_ = (PathStrategies{nilFn}).Apply(&PathDraft{})
+	})
+	assertPanicsWithPrefix(t, "PathStrategyFunc(nil).Apply", "zfs: ", func() {
+		_ = nilFn.Apply(&PathDraft{})
+	})
+}
+
+func TestDenySubtree_selfSymlinkDoesNotDisableRule(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	if err := EnsureDir(ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(ws, filepath.Join(ws, "src")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Symlink(parent, filepath.Join(ws, "parent-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	bSelf := NewPathBuilder(ws, ConfinedRelative(), DenySubtree(filepath.Join(ws, "src"), "service checkouts"))
+	for _, rel := range []string{"src/leaked.md", "CLAUDE.md"} {
+		if _, err := bSelf.Build(rel); !errors.Is(err, ErrDeniedPath) {
+			t.Errorf("self-symlink DenySubtree Build(%q) = %v, want ErrDeniedPath", rel, err)
+		}
+	}
+
+	bAncestor := NewPathBuilder(ws, ConfinedRelative(), DenySubtree(filepath.Join(ws, "parent-link"), "corrupted dir"))
+	if _, err := bAncestor.Build("CLAUDE.md"); !errors.Is(err, ErrDeniedPath) {
+		t.Errorf("ancestor-symlink DenySubtree Build(CLAUDE.md) = %v, want ErrDeniedPath", err)
+	}
+
+	// Enclosing monorepo and dir == base still skip cleanly.
+	bSkip := NewPathBuilder(
+		ws,
+		ConfinedRelative(),
+		DenySubtree(parent, "enclosing monorepo"),
+		DenySubtree(ws, "base itself"),
+	)
+	if _, err := bSkip.Build("CLAUDE.md"); err != nil {
+		t.Errorf("enclosing/base DenySubtree Build(CLAUDE.md): %v", err)
+	}
+}
+
 func assertPanics(t *testing.T, desc string, fn func()) {
 	t.Helper()
 	defer func() {
 		if r := recover(); r == nil {
 			t.Fatalf("%s did not panic", desc)
+		}
+	}()
+	fn()
+}
+
+func assertPanicsWithPrefix(t *testing.T, desc, prefix string, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("%s did not panic", desc)
+		}
+		msg, ok := r.(string)
+		if !ok || !strings.HasPrefix(msg, prefix) {
+			t.Fatalf("%s panicked with %T(%v), want string with prefix %q", desc, r, r, prefix)
 		}
 	}()
 	fn()

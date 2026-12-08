@@ -122,6 +122,43 @@ func TestZordonHome_expandsTildeAndTrimsWhitespace(t *testing.T) {
 	}
 }
 
+func TestZordonHome_relativeEnvHomeResolvesToAbs(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+	t.Setenv("HOME", "relhome")
+
+	wantSuffix := string(filepath.Separator) + filepath.Join("relhome", ".zordon")
+	wantReal, err := EvalExisting(filepath.Join(work, "relhome", ".zordon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for hint, override := range map[string]string{
+		"empty":           "",
+		"whitespace only": "   ",
+	} {
+		t.Run(hint, func(t *testing.T) {
+			got, err := ZordonHome(override)
+			if err != nil {
+				t.Fatalf("ZordonHome(%q): %v", override, err)
+			}
+			if !filepath.IsAbs(got) {
+				t.Fatalf("ZordonHome(%q) = %q, want absolute path", override, got)
+			}
+			if !strings.HasSuffix(got, wantSuffix) {
+				t.Errorf("ZordonHome(%q) = %q, want suffix %q", override, got, wantSuffix)
+			}
+			gotReal, err := EvalExisting(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotReal != wantReal {
+				t.Errorf("ZordonHome(%q) resolved = %q, want %q", override, gotReal, wantReal)
+			}
+		})
+	}
+}
+
 func TestZordonHome_unsetHomeReturnsError(t *testing.T) {
 	t.Setenv("HOME", "")
 

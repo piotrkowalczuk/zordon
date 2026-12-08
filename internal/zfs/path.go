@@ -100,6 +100,8 @@ type PathDraft struct {
 	base      string
 	raw       string
 	path      string
+	unclean   string
+	absErr    error
 	real      string
 	realBase  string
 	joinBase  bool
@@ -133,6 +135,9 @@ func (d *PathDraft) SetRaw(raw string) {
 // normalizing relative paths to absolute first so symlink comparisons never mix
 // relative and absolute anchors.
 func (d *PathDraft) EnsureReal() error {
+	if d.absErr != nil {
+		return d.absErr
+	}
 	if d.base != "" && d.realBase == "" {
 		rb, err := evalExistingAbs(d.base)
 		if err != nil {
@@ -141,7 +146,11 @@ func (d *PathDraft) EnsureReal() error {
 		d.realBase = rb
 	}
 	if d.path != "" && d.real == "" {
-		rp, err := evalExistingAbs(d.path)
+		target := d.path
+		if !d.joinBase && d.unclean != "" {
+			target = d.unclean
+		}
+		rp, err := evalExistingAbs(target)
 		if err != nil {
 			return err
 		}
@@ -158,7 +167,12 @@ type PathStrategy interface {
 // PathStrategyFunc adapts a function to PathStrategy.
 type PathStrategyFunc func(d *PathDraft) error
 
-func (f PathStrategyFunc) Apply(d *PathDraft) error { return f(d) }
+func (f PathStrategyFunc) Apply(d *PathDraft) error {
+	if f == nil {
+		panic("zfs: nil PathStrategyFunc")
+	}
+	return f(d)
+}
 
 // PathStrategies combines multiple strategies into one reusable PathStrategy
 // executed in order.
@@ -166,7 +180,7 @@ type PathStrategies []PathStrategy
 
 func (ss PathStrategies) Apply(d *PathDraft) error {
 	for _, s := range ss {
-		if s == nil {
+		if isNilStrategy(s) {
 			panic("zfs: PathStrategies contains nil PathStrategy")
 		}
 		if err := s.Apply(d); err != nil {
@@ -271,24 +285,13 @@ func (b PathBuilder) Check(path string) (Path, error) {
 	if b.baseErr != nil {
 		return Path{}, b.baseErr
 	}
-	target := ""
-	if path != "" {
-		target = filepath.Clean(path)
-		if !filepath.IsAbs(target) {
-			absTarget, err := filepath.Abs(target)
-			if err != nil {
-				return Path{}, fmt.Errorf("zfs: resolve %q: %w", path, err)
-			}
-			target = absTarget
-		}
-	}
-	d := &PathDraft{
-		base: b.base,
-		raw:  path,
-		path: target,
-	}
+	d := &PathDraft{base: b.base, joinBase: false}
+	d.SetRaw(path)
 	if err := b.strategies.Apply(d); err != nil {
 		return Path{}, err
+	}
+	if d.absErr != nil {
+		return Path{}, d.absErr
 	}
 	if d.path == "" {
 		return Path{}, fmt.Errorf("zfs: %w", ErrEmptyPath)
@@ -343,11 +346,11 @@ func ExpandHome() PathStrategy {
 			if err != nil {
 				return fmt.Errorf("zfs: expand home in %q: %w", d.raw, err)
 			}
-			if d.raw == "~" {
+			if d.raw == "~" || d.raw[2:] == "" {
 				d.SetRaw(home)
 				return nil
 			}
-			d.SetRaw(filepath.Join(home, d.raw[2:]))
+			d.SetRaw(joinUnclean(home, d.raw[2:]))
 			return nil
 		},
 	}
@@ -547,7 +550,10 @@ func DenySubtree(dir, reason string) PathStrategy {
 			if err != nil {
 				return err
 			}
-			if d.realBase != "" && matchDeniedPath(realDir, d.realBase, true) {
+			// A symlink strictly inside base pointing back to base (or an ancestor)
+			// must fail closed rather than disabling the deny rule.
+			strictlyInsideBase := d.base != "" && withinFold(d.base, absDir) && !equalPathFold(d.base, absDir)
+			if d.realBase != "" && !strictlyInsideBase && matchDeniedPath(realDir, d.realBase, true) {
 				return nil
 			}
 			if d.real != "" && matchDeniedPath(realDir, d.real, true) {
@@ -561,8 +567,9 @@ func DenySubtree(dir, reason string) PathStrategy {
 	}
 }
 
-// DenyFile rejects paths resolving to exact file path (evaluated through
-// symlinks, case-insensitive segment matching, and filesystem identity). Panics
+// DenyFile rejects paths resolving to path or any child beneath it (evaluated
+// through symlinks, case-insensitive segment matching, and filesystem identity)
+// so a reserved file cannot be overwritten or turned into a directory. Panics
 // if path is empty or whitespace-only.
 func DenyFile(path, reason string) PathStrategy {
 	trimmed := strings.TrimSpace(path)
@@ -584,7 +591,7 @@ func DenyFile(path, reason string) PathStrategy {
 			if err != nil {
 				return err
 			}
-			if d.real != "" && matchDeniedPath(realFile, d.real, false) {
+			if d.real != "" && matchDeniedPath(realFile, d.real, true) {
 				if reason != "" {
 					return fmt.Errorf("zfs: %q targets %s (%s): %w", d.raw, realFile, reason, ErrDeniedPath)
 				}
@@ -644,12 +651,20 @@ func describeStrategy(s PathStrategy) string {
 	return fmt.Sprintf("%T", s)
 }
 
+func isNilStrategy(s PathStrategy) bool {
+	if s == nil {
+		return true
+	}
+	fn, ok := s.(PathStrategyFunc)
+	return ok && fn == nil
+}
+
 func validateStrategies(base string, strategies []PathStrategy, caller string) {
 	seenValidator := false
 	var walk func(ss []PathStrategy)
 	walk = func(ss []PathStrategy) {
 		for _, s := range ss {
-			if s == nil {
+			if isNilStrategy(s) {
 				panic("zfs: " + caller + " received nil PathStrategy")
 			}
 			if nested, ok := s.(PathStrategies); ok {
@@ -711,24 +726,46 @@ func (p Path) revealLexical() string {
 func (d *PathDraft) recompute() {
 	switch {
 	case d.raw == "":
+		d.unclean = ""
+		d.absErr = nil
 		if d.joinBase {
 			d.path = d.base
 		} else {
 			d.path = ""
 		}
 	case !d.joinBase:
-		p := filepath.Clean(d.raw)
-		if !filepath.IsAbs(p) {
-			if abs, err := filepath.Abs(p); err == nil {
-				p = abs
-			}
+		if filepath.IsAbs(d.raw) {
+			d.unclean = d.raw
+			d.path = filepath.Clean(d.raw)
+			d.absErr = nil
+			return
 		}
-		d.path = p
+		wd, err := os.Getwd()
+		if err != nil {
+			d.absErr = fmt.Errorf("zfs: resolve %q: %w", d.raw, err)
+			d.unclean = d.raw
+			d.path = filepath.Clean(d.raw)
+			return
+		}
+		d.unclean = joinUnclean(wd, d.raw)
+		d.path = filepath.Clean(d.unclean)
+		d.absErr = nil
 	case d.base == "" || filepath.IsAbs(d.raw):
+		d.unclean = ""
+		d.absErr = nil
 		d.path = filepath.Clean(d.raw)
 	default:
+		d.unclean = ""
+		d.absErr = nil
 		d.path = filepath.Clean(filepath.Join(d.base, d.raw))
 	}
+}
+
+func joinUnclean(prefix, suffix string) string {
+	if strings.HasSuffix(prefix, string(filepath.Separator)) {
+		return prefix + suffix
+	}
+	return prefix + string(filepath.Separator) + suffix
 }
 
 func joinRawParts(parts []string) (string, error) {

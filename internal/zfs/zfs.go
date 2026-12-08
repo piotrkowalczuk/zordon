@@ -454,9 +454,9 @@ func SystemTempDir() string { return os.TempDir() }
 // mirrors). A non-empty override (after trimming whitespace) wins: a
 // leading "~" or "~/" is expanded against the user's home directory and
 // the result is resolved to an absolute path. An empty override defaults
-// to <UserHomeDir>/.zordon. Returns an error when the home directory
-// cannot be determined or the override cannot be resolved to an absolute
-// path.
+// to <UserHomeDir>/.zordon (resolved to an absolute path). Returns an
+// error when the home directory cannot be determined or the path cannot
+// be resolved to an absolute path.
 //
 // This is the ONLY function that resolves the home path. Per-binary
 // `main()` calls it once at startup with the flag value; everything
@@ -480,7 +480,12 @@ func ZordonHome(override string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("zfs: resolve user home dir: %w", err)
 	}
-	return filepath.Join(h, ".zordon"), nil
+	defaultHome := filepath.Join(h, ".zordon")
+	abs, err := filepath.Abs(defaultHome)
+	if err != nil {
+		return "", fmt.Errorf("zfs: resolve zordon home %q: %w", defaultHome, err)
+	}
+	return abs, nil
 }
 
 // AtomicWriteKeepingMode is AtomicWrite that leaves an existing file's
@@ -536,11 +541,6 @@ func Resolve(base, rel string) (path string, ok bool) {
 func EvalExisting(path string) (string, error) {
 	if path == "" {
 		return ".", nil
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved, nil
-	} else if !IsMissingErr(err) {
-		return "", err
 	}
 	return evalExistingWalk(path)
 }
@@ -837,6 +837,7 @@ func evalExistingWalk(path string) (string, error) {
 	const maxSymlinkHops = 40
 
 	cur, queue := splitPathSegments(path)
+	trailingSlash := len(path) > 0 && os.IsPathSeparator(path[len(path)-1])
 	hops := 0
 	missing := false
 
@@ -885,6 +886,12 @@ func evalExistingWalk(path string) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			if target == "" {
+				return "", &os.PathError{Op: "readlink", Path: next, Err: os.ErrNotExist}
+			}
+			if len(queue) == 0 && os.IsPathSeparator(target[len(target)-1]) {
+				trailingSlash = true
+			}
 			tAnchor, tSegs := splitPathSegments(target)
 			if tAnchor != "" {
 				cur = tAnchor
@@ -892,7 +899,7 @@ func evalExistingWalk(path string) (string, error) {
 			queue = append(tSegs, queue...)
 			continue
 		}
-		if len(queue) > 0 && !fi.IsDir() {
+		if (len(queue) > 0 || trailingSlash) && !fi.IsDir() {
 			return "", &os.PathError{Op: "lstat", Path: next, Err: syscall.ENOTDIR}
 		}
 		cur = next
