@@ -396,6 +396,145 @@ func TestResolveInvocation_precedenceAndFalsePositives(t *testing.T) {
 	}
 }
 
+func TestResolveInvocation_caseVariantWorkspacesDir(t *testing.T) {
+	root := t.TempDir()
+	setupCaseVariantProject(t, root)
+
+	if sameCaseInsensitiveFS(t, root) {
+		assertCaseVariantWorkspacesDir(t, root, "WORKSPACES")
+		assertCaseVariantWorkspacesDir(t, root, "Workspaces")
+
+		linkedRoot := t.TempDir()
+		writeAlphasfile(t, linkedRoot)
+		fastDisk := t.TempDir()
+		mustSymlink(t, fastDisk, filepath.Join(linkedRoot, WorkspacesDirName))
+		mkMarkedWorkspace(t, filepath.Join(linkedRoot, WorkspacesDirName, "feat"))
+
+		wantState, err := NewInvocationState(filepath.Join(linkedRoot, WorkspacesDirName, "feat"))
+		if err != nil {
+			t.Fatalf("NewInvocationState(canonical linked): %v", err)
+		}
+		gotState, err := NewInvocationState(filepath.Join(linkedRoot, "WORKSPACES", "feat"))
+		if err != nil {
+			t.Fatalf("NewInvocationState(WORKSPACES linked): %v", err)
+		}
+		if gotState.Dir != wantState.Dir || gotState.Workspace != wantState.Workspace || gotState.FsHash != wantState.FsHash {
+			t.Fatalf("linked WORKSPACES state = (Dir=%q, Workspace=%q, FsHash=%q); want (%q, %q, %q)",
+				gotState.Dir, gotState.Workspace, gotState.FsHash, wantState.Dir, wantState.Workspace, wantState.FsHash)
+		}
+		return
+	}
+
+	unrelated := filepath.Join(root, "WORKSPACES", "unrelated")
+	mustEnsureDir(t, unrelated)
+	gotRoot, gotWS, gotInv, err := ResolveInvocation(unrelated)
+	if err != nil {
+		t.Fatalf("ResolveInvocation(unrelated WORKSPACES): %v", err)
+	}
+	if gotRoot != root || gotWS != MainWorkspace || gotInv != root {
+		t.Fatalf("ResolveInvocation(unrelated WORKSPACES) = (root=%q, ws=%q, inv=%q); want (root=%q, ws=%q, inv=%q)",
+			gotRoot, gotWS, gotInv, root, MainWorkspace, root)
+	}
+
+	aliasRoot := t.TempDir()
+	setupCaseVariantProject(t, aliasRoot)
+	mustSymlink(t, WorkspacesDirName, filepath.Join(aliasRoot, "WORKSPACES"))
+	assertCaseVariantWorkspacesDir(t, aliasRoot, "WORKSPACES")
+}
+
+func TestResolveInvocation_outerWorkspaceShadowsInnerWorkspacesDir(t *testing.T) {
+	outer := t.TempDir()
+	writeAlphasfile(t, outer)
+	outerWS := filepath.Join(outer, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, outerWS)
+
+	subproj := filepath.Join(outerWS, "src", "subproj")
+	writeAlphasfile(t, subproj)
+	innerWS := filepath.Join(subproj, WorkspacesDirName, "inner")
+	mkMarkedWorkspace(t, innerWS)
+	innerSubdir := filepath.Join(innerWS, "cmd", "server")
+	mustEnsureDir(t, innerSubdir)
+	innerMain := filepath.Join(subproj, WorkspacesDirName, MainWorkspace)
+	mustEnsureDir(t, innerMain)
+
+	outerMainSub := filepath.Join(outer, WorkspacesDirName, MainWorkspace, "src", "subproj")
+	writeAlphasfile(t, outerMainSub)
+	outerMainInnerWS := filepath.Join(outerMainSub, WorkspacesDirName, "inner")
+	mkMarkedWorkspace(t, outerMainInnerWS)
+
+	fedParent := t.TempDir()
+	writeAlphasfile(t, fedParent)
+	fedChild := filepath.Join(fedParent, "child")
+	writeAlphasfile(t, fedChild)
+	fedChildWS := filepath.Join(fedChild, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, fedChildWS)
+	fedChildWSSub := filepath.Join(fedChildWS, "src", "app")
+	mustEnsureDir(t, fedChildWSSub)
+
+	cases := map[string]struct {
+		cwd            string
+		wantRoot       string
+		wantWS         string
+		wantInvocation string
+	}{
+		"inner workspaces/inner inside outer workspace": {
+			cwd:            innerWS,
+			wantRoot:       outer,
+			wantWS:         "feat",
+			wantInvocation: outerWS,
+		},
+		"subdir of inner workspaces/inner inside outer workspace": {
+			cwd:            innerSubdir,
+			wantRoot:       outer,
+			wantWS:         "feat",
+			wantInvocation: outerWS,
+		},
+		"inner workspaces/main inside outer workspace": {
+			cwd:            innerMain,
+			wantRoot:       outer,
+			wantWS:         "feat",
+			wantInvocation: outerWS,
+		},
+		"federated child workspace": {
+			cwd:            fedChildWS,
+			wantRoot:       fedChild,
+			wantWS:         "feat",
+			wantInvocation: fedChildWS,
+		},
+		"subdir of federated child workspace": {
+			cwd:            fedChildWSSub,
+			wantRoot:       fedChild,
+			wantWS:         "feat",
+			wantInvocation: fedChildWS,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			gotRoot, gotWS, gotInv, err := ResolveInvocation(c.cwd)
+			if err != nil {
+				t.Fatalf("ResolveInvocation(%q): %v", c.cwd, err)
+			}
+			if gotRoot != c.wantRoot || gotWS != c.wantWS || gotInv != c.wantInvocation {
+				t.Fatalf("ResolveInvocation(%q) = (root=%q, ws=%q, inv=%q); want (root=%q, ws=%q, inv=%q)",
+					c.cwd, gotRoot, gotWS, gotInv, c.wantRoot, c.wantWS, c.wantInvocation)
+			}
+			state, err := NewInvocationState(c.cwd)
+			if err != nil {
+				t.Fatalf("NewInvocationState(%q): %v", c.cwd, err)
+			}
+			if state.Workspace != c.wantWS || state.Dir != c.wantInvocation || state.ProjectRoot() != c.wantRoot {
+				t.Fatalf("NewInvocationState(%q) = (root=%q, ws=%q, dir=%q); want (root=%q, ws=%q, dir=%q)",
+					c.cwd, state.ProjectRoot(), state.Workspace, state.Dir, c.wantRoot, c.wantWS, c.wantInvocation)
+			}
+		})
+	}
+
+	if _, _, _, err := ResolveInvocation(outerMainInnerWS); !errors.Is(err, ErrMainWorkspace) {
+		t.Fatalf("ResolveInvocation(outer workspaces/main/.../workspaces/inner) = %v, want ErrMainWorkspace", err)
+	}
+}
+
 func TestInvocationState_OwnsService(t *testing.T) {
 	cases := map[string]struct {
 		inv  *InvocationState
@@ -703,6 +842,132 @@ func TestInvocationState_ConfinedCheckoutPath(t *testing.T) {
 	if _, err := srcEscInv.ConfinedCheckoutPath("app"); !errors.Is(err, zfs.ErrPathEscape) {
 		t.Fatalf("ConfinedCheckoutPath(src -> outside) = %v, want ErrPathEscape", err)
 	}
+}
+
+func TestInvocationState_ProjectRoot(t *testing.T) {
+	cases := map[string]struct {
+		inv  *InvocationState
+		want string
+	}{
+		"nil receiver": {
+			inv:  nil,
+			want: "",
+		},
+		"empty StateDir": {
+			inv:  &InvocationState{},
+			want: "",
+		},
+		"whitespace StateDir": {
+			inv:  &InvocationState{StateDir: "   "},
+			want: "",
+		},
+		"normal StateDir": {
+			inv:  &InvocationState{StateDir: filepath.FromSlash("/proj/workspaces/feat")},
+			want: filepath.FromSlash("/proj"),
+		},
+		"trailing slash": {
+			inv:  &InvocationState{StateDir: filepath.FromSlash("/proj/workspaces/feat/")},
+			want: filepath.FromSlash("/proj"),
+		},
+		"multiple trailing slashes": {
+			inv:  &InvocationState{StateDir: filepath.FromSlash("/proj/workspaces/feat///")},
+			want: filepath.FromSlash("/proj"),
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := c.inv.ProjectRoot(); got != c.want {
+				t.Errorf("ProjectRoot() = %q, want %q", got, c.want)
+			}
+		})
+	}
+
+	assertProjectPanics(t, "empty StateDir", &InvocationState{})
+	assertProjectPanics(t, "whitespace StateDir", &InvocationState{StateDir: "   "})
+	assertProjectPanics(t, "nil receiver", nil)
+}
+
+func assertProjectPanics(t *testing.T, label string, inv *InvocationState) {
+	t.Helper()
+	t.Run(label+" Project panics", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("(%s).Project() did not panic", label)
+			}
+		}()
+		_ = inv.Project()
+	})
+}
+
+func setupCaseVariantProject(t *testing.T, root string) {
+	t.Helper()
+	writeAlphasfile(t, root)
+	feat := filepath.Join(root, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, feat)
+	nestedSvc := filepath.Join(feat, "src", "svc")
+	mkMarkedWorkspace(t, nestedSvc)
+	writeAlphasfile(t, nestedSvc)
+	mainSvc := filepath.Join(root, WorkspacesDirName, MainWorkspace, "src", "svc")
+	writeAlphasfile(t, mainSvc)
+}
+
+func sameCaseInsensitiveFS(t *testing.T, root string) bool {
+	t.Helper()
+	fiLower, errLower := zfs.Stat(filepath.Join(root, WorkspacesDirName))
+	if errLower != nil {
+		t.Fatalf("stat canonical workspaces dir: %v", errLower)
+	}
+	fiUpper, errUpper := zfs.Stat(filepath.Join(root, strings.ToUpper(WorkspacesDirName)))
+	if errUpper != nil {
+		return false
+	}
+	return zfs.SameFile(fiLower, fiUpper)
+}
+
+func assertCaseVariantWorkspacesDir(t *testing.T, root, variant string) {
+	t.Helper()
+	canonicalFeat := filepath.Join(root, WorkspacesDirName, "feat")
+	variantFeat := filepath.Join(root, variant, "feat")
+
+	wantState, err := NewInvocationState(canonicalFeat)
+	if err != nil {
+		t.Fatalf("NewInvocationState(%q): %v", canonicalFeat, err)
+	}
+	gotState, err := NewInvocationState(variantFeat)
+	if err != nil {
+		t.Fatalf("NewInvocationState(%q): %v", variantFeat, err)
+	}
+	if gotState.Dir != wantState.Dir || gotState.Workspace != wantState.Workspace ||
+		gotState.StateDir != wantState.StateDir || gotState.FsHash != wantState.FsHash {
+		t.Fatalf("NewInvocationState(%q) = (Dir=%q, Workspace=%q, StateDir=%q, FsHash=%q); want (%q, %q, %q, %q)",
+			variantFeat, gotState.Dir, gotState.Workspace, gotState.StateDir, gotState.FsHash,
+			wantState.Dir, wantState.Workspace, wantState.StateDir, wantState.FsHash)
+	}
+
+	nestedSvc := filepath.Join(root, variant, "feat", "src", "svc")
+	gotRoot, gotWS, gotInv, err := ResolveInvocation(nestedSvc)
+	if err != nil {
+		t.Fatalf("ResolveInvocation(%q): %v", nestedSvc, err)
+	}
+	if gotRoot != root || gotWS != "feat" || gotInv != canonicalFeat {
+		t.Fatalf("ResolveInvocation(%q) = (root=%q, ws=%q, inv=%q); want (root=%q, ws=feat, inv=%q)",
+			nestedSvc, gotRoot, gotWS, gotInv, root, canonicalFeat)
+	}
+
+	for _, mainPath := range []string{
+		filepath.Join(root, variant, MainWorkspace),
+		filepath.Join(root, variant, MainWorkspace, "src", "svc"),
+	} {
+		_, _, _, err := ResolveInvocation(mainPath)
+		assertResolveErr(t, "ResolveInvocation", mainPath, err, ErrMainWorkspace, "")
+		_, err = NewInvocationState(mainPath)
+		assertResolveErr(t, "NewInvocationState", mainPath, err, ErrMainWorkspace, "")
+	}
+
+	upperMain := filepath.Join(root, variant, "MAIN")
+	_, _, _, err = ResolveInvocation(upperMain)
+	assertResolveErr(t, "ResolveInvocation", upperMain, err, nil, "reserved")
 }
 
 func assertResolveErr(t *testing.T, fn, arg string, err, wantErr error, wantText string) {

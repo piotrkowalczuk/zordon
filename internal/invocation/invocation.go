@@ -125,8 +125,11 @@ func (i *InvocationState) BinDir() string {
 // ProjectRoot is the directory the leaf Alphasfile lives in (the workspace's
 // <X>). Relative `dir` primaries resolve against this.
 func (i *InvocationState) ProjectRoot() string {
+	if i == nil || strings.TrimSpace(i.StateDir) == "" {
+		return ""
+	}
 	// StateDir == <root>/workspaces/<ws>
-	return filepath.Dir(filepath.Dir(i.StateDir))
+	return filepath.Dir(filepath.Dir(filepath.Clean(i.StateDir)))
 }
 
 // Project returns the Project this invocation belongs to.
@@ -157,7 +160,7 @@ func (i *InvocationState) AlphaLogPath() string { return filepath.Join(i.StateDi
 // ResolveInvocation walks up from cwd to determine the run's identity, the way
 // git resolves a repo from any subdir:
 //
-//   - workspace: the nearest ancestor workspace boundary (workspaceBoundary);
+//   - workspace: the enclosing workspace boundary (workspaceBoundary);
 //     "main" if none.
 //   - root: the nearest Alphasfile strictly above that boundary (or at/above
 //     cwd when there is no boundary). Searching strictly above the boundary
@@ -242,20 +245,24 @@ func ConfigHash(afBytes, parentCtx []byte) string {
 	return shortSum(afBytes, parentCtx)
 }
 
-// workspaceBoundary walks up from abs to the nearest workspace boundary.
-// A conventional <root>/workspaces/<name> boundary (grandparent carries
-// Alphasfile) takes precedence over any .workspace marker nested deeper inside
-// it, such as a marker committed in a checked-out service repo. Otherwise, the
-// nearest ancestor carrying .workspace without an Alphasfile of its own and
-// with an enclosing Alphasfile strictly above it is returned.
+// workspaceBoundary walks up from abs to the enclosing workspace boundary.
+// The outermost conventional <root>/workspaces/<name> boundary (grandparent
+// carries Alphasfile) takes precedence over any nested workspaces/ dir or
+// .workspace marker inside a checked-out service repo. Case-variant
+// workspaces/ directory spellings on case-insensitive filesystems are
+// canonicalized to <root>/workspaces/<name>. Otherwise, the nearest ancestor
+// carrying .workspace without an Alphasfile of its own and with an enclosing
+// Alphasfile strictly above it is returned.
 func workspaceBoundary(abs string) (wsDir, root string, ok bool) {
+	var convDir, convRoot string
 	var markerDir, markerRoot string
 	for d := filepath.Clean(abs); ; {
 		parent := filepath.Dir(d)
-		if parent != d && filepath.Base(parent) == WorkspacesDirName {
+		if parent != d {
 			grandparent := filepath.Dir(parent)
-			if grandparent != parent && zfs.Exists(filepath.Join(grandparent, AlphasfileName)) {
-				return d, grandparent, true
+			if grandparent != parent && isWorkspacesDir(parent, grandparent) && zfs.Exists(filepath.Join(grandparent, AlphasfileName)) {
+				convDir = filepath.Join(grandparent, WorkspacesDirName, filepath.Base(d))
+				convRoot = grandparent
 			}
 		}
 		if markerDir != "" && markerRoot == "" && zfs.Exists(filepath.Join(d, AlphasfileName)) {
@@ -269,10 +276,32 @@ func workspaceBoundary(abs string) (wsDir, root string, ok bool) {
 		}
 		d = parent
 	}
+	if convDir != "" {
+		return convDir, convRoot, true
+	}
 	if markerDir != "" && markerRoot != "" {
 		return markerDir, markerRoot, true
 	}
 	return "", "", false
+}
+
+func isWorkspacesDir(parent, grandparent string) bool {
+	base := filepath.Base(parent)
+	if base == WorkspacesDirName {
+		return true
+	}
+	if !strings.EqualFold(base, WorkspacesDirName) {
+		return false
+	}
+	fiParent, err := zfs.Stat(parent)
+	if err != nil {
+		return false
+	}
+	fiCanonical, err := zfs.Stat(filepath.Join(grandparent, WorkspacesDirName))
+	if err != nil {
+		return false
+	}
+	return zfs.SameFile(fiParent, fiCanonical)
 }
 
 // shortSum returns the first 16 hex chars of sha256(parts joined by 0-byte).

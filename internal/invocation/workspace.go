@@ -267,6 +267,8 @@ func (p Project) revealRoot() string {
 	return p.root
 }
 
+// workspacePathBuilder trusts WorkspacesDir itself as the confinement anchor so
+// a user-created <root>/workspaces symlink onto a separate disk remains valid.
 func (p Project) workspacePathBuilder() zfs.PathBuilder {
 	return zfs.NewPathBuilder(p.WorkspacesDir(), zfs.ConfinedChild(), zfs.DenyNames(MainWorkspace))
 }
