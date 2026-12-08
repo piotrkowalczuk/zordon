@@ -47,6 +47,10 @@ func TestExample(t *testing.T) {
 
 ## Workflow
 - each new feature needs to have it's own isolated example
+- **Upgrade Path & Migration:**
+  - Every change that alters on-disk state, permissions, directory layouts, lockfiles, control sockets, CLI flags, or manifest behavior MUST provide a clear upgrade path for users migrating from an earlier release (prefer safe automatic migration/adoption when possible; otherwise surface an explicit, actionable error explaining how to migrate).
+  - Never strand running stacks or existing workspaces created by an earlier version—`start`, `status`, and `stop` must remain able to reach or cleanly migrate prior-release state.
+  - Open question: the exact backwards-compatibility window (how many releases back must be migrated automatically) is TBD; until finalized, ensure at least the immediately preceding release migrates cleanly without manual steps.
 
 ## Security & "Golden Path" Abstractions
 
