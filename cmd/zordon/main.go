@@ -118,9 +118,12 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	testCfg := func() alphasfile.TestConfig {
 		return alphasfile.TestConfig{Harness: *testHarness, LogPath: testLog.Path()}
 	}
-	homeAndKeychain := func() (string, zlock.GlobalKeychain) {
-		h := zfs.ZordonHome(home.Path())
-		return h, zlock.NewGlobalKeychain(h)
+	homeAndKeychain := func() (string, zlock.GlobalKeychain, error) {
+		h, err := zfs.ZordonHome(home.Path())
+		if err != nil {
+			return "", zlock.GlobalKeychain{}, err
+		}
+		return h, zlock.NewGlobalKeychain(h), nil
 	}
 
 	// start
@@ -144,7 +147,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "ensure alpha is running and push the Alphasfile config (--services/ZORDON_SERVICES or positional args bring up just that subset)",
 		Flags:     startFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runStart(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, *startAlphaBin, *startAlphaLog, *startTimeout, *startFailfast, *verbose, *agent, *startSummary,
 				startPull, parsePicks(append(strings.Fields(*startServices), args...)),
 				zordonHome, kc, miseVersion, buildMaxCPU,
@@ -164,7 +170,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 			if err != nil {
 				return err
 			}
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			if f == FormatText {
 				return runStatus(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, zordonHome, kc, testCfg())
 			}
@@ -185,7 +194,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		Flags:     stopFlags,
 		Exec: func(ctx context.Context, args []string) error {
 			log := zlog.New(stdio.Stderr, *agent)
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			if err := runStop(ctx, log, zordonHome, kc, testCfg()); err != nil {
 				return err
 			}
@@ -204,7 +216,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "run the idempotent privileged hooks for the whole federation chain",
 		Flags:     sudoFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runSudo(ctx, zlog.New(stdio.Stderr, *agent), zordonHome, kc, testCfg())
 		},
 	}
@@ -227,7 +242,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "create a workspace and check out its workspaceable services",
 		Flags:     wsCreateFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runWorkspaceCreate(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, args, zordonHome, kc)
 		},
 	}
@@ -265,30 +283,46 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	}
 	wsServiceAddFlags := ff.NewFlagSet("add").SetParent(wsServiceFlags)
 	var wsAddWorkspace invocation.WorkspaceName
-	wsServiceAddFlags.Value(0, "workspace", &wsAddWorkspace, "target workspace (created with zordon workspace create)")
+	mustAddFlag(wsServiceAddFlags, ff.FlagConfig{
+		LongName:  "workspace",
+		Value:     &wsAddWorkspace,
+		Usage:     "target workspace (created with zordon workspace create)",
+		NoDefault: true,
+	})
 	wsAddServices := wsServiceAddFlags.StringLong("services", "", "services to check out, comma/space-separated; items may be service[@rev]; merged with positional args")
 	wsServiceAddCmd := &ff.Command{
 		Name:      "add",
 		Usage:     "zordon workspace service add --workspace <name> --services <svc[@rev],...>",
 		ShortHelp: "check out additional services into an existing workspace",
-		Flags:     wsServiceAddFlags,
+		Flags:     withoutEnvFlags(wsServiceAddFlags, "workspace"),
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runWorkspaceServiceAdd(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsAddWorkspace,
 				parsePicks(append(strings.Fields(*wsAddServices), args...)), zordonHome, kc)
 		},
 	}
 	wsServiceRmFlags := ff.NewFlagSet("rm").SetParent(wsServiceFlags)
 	var wsRmWorkspace invocation.WorkspaceName
-	wsServiceRmFlags.Value(0, "workspace", &wsRmWorkspace, "target workspace")
+	mustAddFlag(wsServiceRmFlags, ff.FlagConfig{
+		LongName:  "workspace",
+		Value:     &wsRmWorkspace,
+		Usage:     "target workspace",
+		NoDefault: true,
+	})
 	wsRmServices := wsServiceRmFlags.StringLong("services", "", "services to detach, comma/space-separated; merged with positional args")
 	wsServiceRmCmd := &ff.Command{
 		Name:      "rm",
 		Usage:     "zordon workspace service rm --workspace <name> --services <svc,...>",
 		ShortHelp: "detach service checkouts from an existing workspace",
-		Flags:     wsServiceRmFlags,
+		Flags:     withoutEnvFlags(wsServiceRmFlags, "workspace"),
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runWorkspaceServiceRm(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsRmWorkspace,
 				parsePicks(append(strings.Fields(*wsRmServices), args...)), zordonHome, kc)
 		},
@@ -302,14 +336,22 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	// (see applyTarget). Pre-seeding it with main would make a plain `apply`
 	// from inside a workspace rewrite the project root instead.
 	var wsApplyWorkspace invocation.WorkspaceName
-	wsApplyFlags.Value(0, "workspace", &wsApplyWorkspace, "target workspace (default: the one the current directory is in)")
+	mustAddFlag(wsApplyFlags, ff.FlagConfig{
+		LongName:  "workspace",
+		Value:     &wsApplyWorkspace,
+		Usage:     "target workspace (default: the one the current directory is in)",
+		NoDefault: true,
+	})
 	wsApplyCmd := &ff.Command{
 		Name:      "apply",
 		Usage:     "zordon workspace apply [--workspace <name>]",
 		ShortHelp: "write the declared workspace files into an existing workspace",
-		Flags:     wsApplyFlags,
+		Flags:     withoutEnvFlags(wsApplyFlags, "workspace"),
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runWorkspaceApply(zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsApplyWorkspace, zordonHome, kc)
 		},
 	}
@@ -325,7 +367,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "render the resolved Alphasfile chain with every interpolation baked to a concrete value (--services/ZORDON_SERVICES or positional args render just that subset of the invocation level); errors on the first unresolvable expression",
 		Flags:     planFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runPlan(ctx, stdio.Stdout, zordonHome, kc, parsePicks(append(strings.Fields(*planServices), args...)), testCfg())
 		},
 	}
@@ -338,7 +383,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "print a resolved value (dotted path or Go template) e.g. service.go.prometheus.vars.address",
 		Flags:     getFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runGet(ctx, args, stdio.Stdout, zordonHome, kc, testCfg())
 		},
 	}
@@ -371,7 +419,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 					return fmt.Errorf("mcp --dir: %w", err)
 				}
 			}
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runMCP(ctx, stdio, mcpConfig{
 				Transport:   *mcpTransport,
 				Listen:      listen,
@@ -397,7 +448,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "run each provision's clean teardown snippet for the invocation level; the stack must be stopped first (or use zordon stop --clean)",
 		Flags:     cleanFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runClean(ctx, zlog.New(stdio.Stderr, *agent), *cleanAlphaBin, *cleanAlphaLog, *cleanTimeout, *verbose, *agent, false, zordonHome, kc, miseVersion, buildMaxCPU, testCfg())
 		},
 	}
@@ -417,7 +471,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "require a repository at a branch, tag or commit (in the zordon.mod above the Alphasfile, or in the Alphasfile when there is none) and lock it",
 		Flags:     pkgGetFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runPkgGet(stdio.Stdout, zordonHome, kc, args)
 		},
 	}
@@ -428,7 +485,10 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		ShortHelp: "re-resolve the required repositories (all, or the named ones) to their newest commits and rewrite zordon.lock",
 		Flags:     pkgUpdateFlags,
 		Exec: func(ctx context.Context, args []string) error {
-			zordonHome, kc := homeAndKeychain()
+			zordonHome, kc, err := homeAndKeychain()
+			if err != nil {
+				return err
+			}
 			return runUpdate(stdio.Stdout, zordonHome, kc, args)
 		},
 	}
@@ -761,7 +821,7 @@ var pinnedFiles []*os.File
 
 func keepAlive(f *os.File) { pinnedFiles = append(pinnedFiles, f) }
 
-func spawnAlpha(alphaBin, alphaLog, sock string, timeout time.Duration, verbose bool, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, log *zlog.Logger, extraEnv map[string]string) error {
+func spawnAlpha(alphaBin, alphaLog, sock, zordonHome string, timeout time.Duration, verbose bool, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, log *zlog.Logger, extraEnv map[string]string) error {
 	logf := func(format string, a ...any) { log.Info("zordon", format, a...) }
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
@@ -781,7 +841,7 @@ func spawnAlpha(alphaBin, alphaLog, sock string, timeout time.Duration, verbose 
 		return fmt.Errorf("parent pipe: %w", err)
 	}
 
-	cmd := exec.Command(alphaBin, "run", "--socket", sock, "--log-file", alphaLog, "--mise.version", miseVersion.Version(), "--build.maxcpu", buildMaxCPU.String())
+	cmd := exec.Command(alphaBin, alphaRunArgs(sock, alphaLog, zordonHome, miseVersion, buildMaxCPU)...)
 	cmd.ExtraFiles = []*os.File{readyW}
 	cmd.Env = append(os.Environ(), "ZORDON_READY_FD="+strconv.Itoa(2+len(cmd.ExtraFiles)))
 	parentwatch.Attach(cmd, parentR, "ZORDON_PARENT_FD")
@@ -1062,3 +1122,53 @@ func runStop(ctx context.Context, log *zlog.Logger, zordonHome string, kc zlock.
 	log.Info("alpha", "shutdown requested (workspace=%s)", leaf.inv.Workspace)
 	return nil
 }
+
+func alphaRunArgs(sock, alphaLog, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU) []string {
+	args := []string{
+		"run",
+		"--socket", sock,
+		"--log-file", alphaLog,
+		"--mise.version", miseVersion.Version(),
+		"--build.maxcpu", buildMaxCPU.String(),
+	}
+	if zordonHome != "" {
+		args = append(args, "--home", zordonHome)
+	}
+	return args
+}
+
+func mustAddFlag(fs *ff.FlagSet, cfg ff.FlagConfig) {
+	if _, err := fs.AddFlag(cfg); err != nil {
+		panic(err)
+	}
+}
+
+// noEnvFlagSet prevents ff's env-var pass from populating named flags while
+// keeping explicit CLI flags and ffhelp rendering intact.
+type noEnvFlagSet struct {
+	*ff.FlagSet
+	noEnv map[string]bool
+}
+
+func withoutEnvFlags(fs *ff.FlagSet, names ...string) *noEnvFlagSet {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return &noEnvFlagSet{FlagSet: fs, noEnv: m}
+}
+
+func (s *noEnvFlagSet) WalkFlags(fn func(ff.Flag) error) error {
+	return s.FlagSet.WalkFlags(func(f ff.Flag) error {
+		if name, ok := f.GetLongName(); ok && s.noEnv[name] {
+			return fn(noEnvFlag{Flag: f})
+		}
+		return fn(f)
+	})
+}
+
+type noEnvFlag struct {
+	ff.Flag
+}
+
+func (noEnvFlag) SetValue(string) error { return nil }

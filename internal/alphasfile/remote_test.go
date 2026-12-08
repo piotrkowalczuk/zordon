@@ -2,6 +2,7 @@ package alphasfile
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -724,6 +725,78 @@ func TestReadMod_rejectsAnInvalidModule(t *testing.T) {
 	writeTree(t, dir, map[string]string{ModFileName: `module = "example.com/x/y"`})
 	if _, err := readMod(dir); err == nil || !strings.Contains(err.Error(), "unsupported git host") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestConfined_relativeRoot(t *testing.T) {
+	work := t.TempDir()
+	outside := t.TempDir()
+	t.Chdir(work)
+
+	root := filepath.Join(".zordon", "mod", "github.com", "acme", "y@c2")
+	sibling := filepath.Join(".zordon", "mod", "github.com", "acme", "other@c1")
+	if err := zfs.EnsureDir(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.EnsureDir(sibling); err != nil {
+		t.Fatal(err)
+	}
+	if err := zfs.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		path string
+		want bool
+	}{
+		"checkout root":    {path: root, want: true},
+		"inside checkout":  {path: filepath.Join(root, "pkgs", "web", "Alphasfile"), want: true},
+		"sibling checkout": {path: filepath.Join(sibling, "secret"), want: false},
+		"etc passwd":       {path: filepath.Join("etc", "passwd"), want: false},
+		"symlink escape":   {path: filepath.Join(root, "link", "secret"), want: false},
+		"mod above root":   {path: filepath.Join(".zordon", "mod", "github.com", "acme", ModFileName), want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := confined(root, c.path); got != c.want {
+				t.Errorf("confined(%q, %q) = %v, want %v", root, c.path, got, c.want)
+			}
+		})
+	}
+}
+
+func TestNewIdentitySource_normalizesHome(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal("UserHomeDir unavailable on this platform")
+	}
+
+	srcTilde, err := newIdentitySource(LoadOptions{Home: "  ~/custom-zordon  "})
+	if err != nil {
+		t.Fatalf("newIdentitySource(tilde): %v", err)
+	}
+	if want := filepath.Join(home, "custom-zordon"); srcTilde.opts.Home != want {
+		t.Errorf("Home = %q, want %q", srcTilde.opts.Home, want)
+	}
+
+	srcBlank, err := newIdentitySource(LoadOptions{Home: "   "})
+	if err != nil {
+		t.Fatalf("newIdentitySource(blank): %v", err)
+	}
+	if srcBlank.opts.Home != "" {
+		t.Errorf("Home = %q, want empty", srcBlank.opts.Home)
+	}
+
+	srcRel, err := newIdentitySource(LoadOptions{Home: ".zordon"})
+	if err != nil {
+		t.Fatalf("newIdentitySource(rel): %v", err)
+	}
+	if !filepath.IsAbs(srcRel.opts.Home) {
+		t.Errorf("Home = %q, want absolute", srcRel.opts.Home)
 	}
 }
 

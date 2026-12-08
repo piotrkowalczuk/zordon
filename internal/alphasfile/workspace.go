@@ -258,11 +258,15 @@ func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, inv *invocat
 		return "", err
 	}
 	root := inv.ProjectRoot()
-	abs, ok := zfs.Resolve(root, rel)
-	if !ok {
-		return "", fmt.Errorf("%s.source %q: must be a relative path inside the project root %s", op, rel, root)
+	tplPath, err := zfs.NewPathBuilder(root, zfs.ConfinedRelative()).Build(rel)
+	if err != nil {
+		if errors.Is(err, zfs.ErrAbsolutePath) || errors.Is(err, zfs.ErrPathEscape) || errors.Is(err, zfs.ErrEmptyPath) {
+			return "", fmt.Errorf("%s.source %q: must be a relative path inside the project root %s", op, rel, root)
+		}
+		return "", fmt.Errorf("%s.source %q: %w", op, rel, err)
 	}
-	b, err := zfs.Read(abs)
+	abs := tplPath.Real()
+	b, err := tplPath.Read()
 	if err != nil {
 		return "", fmt.Errorf("%s.source %q: %w", op, rel, err)
 	}
@@ -347,7 +351,7 @@ func workspaceCtx(inv *invocation.InvocationState) *hcl.EvalContext {
 		"os::env":   osEnvFunc(),
 		"fs::tmp":   staticStrFunc(inv.TmpDir),
 		"fs::state": staticStrFunc(inv.StateDir),
-		"fs::bin":   staticStrFunc(inv.BinDir()),
+		"fs::bin":   confinedWorkspaceBinFunc(inv),
 		"fs::hash":  staticStrFunc(inv.FsHash),
 	}
 	maps.Copy(fns, encodeFuncs())
@@ -424,6 +428,22 @@ func staticStrFunc(v string) function.Function {
 	return function.New(&function.Spec{
 		Type: function.StaticReturnType(cty.String),
 		Impl: func([]cty.Value, cty.Type) (cty.Value, error) { return cty.StringVal(v), nil },
+	})
+}
+
+func confinedWorkspaceBinFunc(inv *invocation.InvocationState) function.Function {
+	return function.New(&function.Spec{
+		Type: function.StaticReturnType(cty.String),
+		Impl: func([]cty.Value, cty.Type) (cty.Value, error) {
+			if inv != nil && inv.StateDir != "" {
+				p, err := inv.ConfinedStatePath("bin")
+				if err != nil {
+					return cty.NilVal, err
+				}
+				return cty.StringVal(p.String()), nil
+			}
+			return cty.StringVal(inv.BinDir()), nil
+		},
 	})
 }
 

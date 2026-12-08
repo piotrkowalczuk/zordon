@@ -1,9 +1,14 @@
 package main
 
 import (
+	"errors"
+	"path/filepath"
 	"testing"
 
+	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/protocol"
+	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zlock"
 )
 
 // canReuse encodes the multi-agent invariant: a `zordon start` in a leaf dir
@@ -36,4 +41,71 @@ func TestCanReuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewFederationState_rejectsInvalidWorkspace(t *testing.T) {
+	t.Run("valid named workspace succeeds", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feature"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		t.Chdir(ws.Dir())
+
+		fed, err := NewFederationState(home, zlock.NewGlobalKeychain(home))
+		if err != nil {
+			t.Fatalf("NewFederationState(valid): %v", err)
+		}
+		if len(fed.Levels()) != 1 || fed.Levels()[0].Invocation().Workspace != "feature" {
+			t.Fatalf("levels = %+v, want single feature level", fed.Levels())
+		}
+	})
+
+	dirCases := map[string]struct {
+		dirName string
+		wantIs  error
+	}{
+		"workspaces/main":    {dirName: "main", wantIs: invocation.ErrMainWorkspace},
+		"workspaces/MAIN":    {dirName: "MAIN"},
+		"workspaces/.hidden": {dirName: ".hidden"},
+	}
+	for hint, c := range dirCases {
+		t.Run(hint, func(t *testing.T) {
+			root := t.TempDir()
+			home := t.TempDir()
+			mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+			dir := filepath.Join(root, invocation.WorkspacesDirName, c.dirName)
+			mustDir(t, dir)
+			t.Chdir(dir)
+
+			_, err := NewFederationState(home, zlock.NewGlobalKeychain(home))
+			if err == nil {
+				t.Fatalf("NewFederationState in %s succeeded, want error", dir)
+			}
+			if c.wantIs != nil && !errors.Is(err, c.wantIs) {
+				t.Errorf("NewFederationState error = %v, want %v", err, c.wantIs)
+			}
+		})
+	}
+
+	t.Run("escaping symlink workspace", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		wsRoot := filepath.Join(root, invocation.WorkspacesDirName)
+		mustDir(t, wsRoot)
+		link := filepath.Join(wsRoot, "evil")
+		if err := zfs.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(link)
+
+		_, err := NewFederationState(home, zlock.NewGlobalKeychain(home))
+		if !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("NewFederationState(symlink escape) = %v, want %v", err, zfs.ErrPathEscape)
+		}
+	})
 }

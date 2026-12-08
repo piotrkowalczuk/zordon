@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
@@ -27,30 +29,55 @@ import (
 var reservedStateDirs = []string{"src", "bin", "etc", "var"}
 
 // reservedStateFiles are zordon's own bookkeeping inside a workspace dir.
-var reservedStateFiles = []string{invocation.WorkspaceMarker, "zordon.lock", "alpha.lock", "alpha.log"}
+var reservedStateFiles = []string{
+	invocation.WorkspaceMarker,
+	alphasfile.LockFileName,
+	"alpha.lock",
+	"alpha.log",
+	upstreamFileName,
+}
 
 // applyWorkspaceFiles materializes every declared file for one workspace.
 //
 // Paths are validated up front, before a single byte is written: a manifest
 // with one bad path leaves the workspace untouched rather than half-written.
 func applyWorkspaceFiles(spec *alphasfile.WorkspaceSpec, inv *invocation.InvocationState, protected []string, log *zlog.Logger, out io.Writer) error {
+	targets, err := planWorkspaceFiles(spec, inv, protected)
+	if err != nil {
+		return err
+	}
+	return writeWorkspaceFiles(spec, targets, log, out)
+}
+
+func planWorkspaceFiles(spec *alphasfile.WorkspaceSpec, inv *invocation.InvocationState, protected []string) ([]zfs.Path, error) {
+	if spec == nil || len(spec.Files) == 0 {
+		return nil, nil
+	}
+	builder := workspaceFileBuilder(inv, protected)
+	targets := make([]zfs.Path, len(spec.Files))
+	seen := make(map[string]string, len(spec.Files))
+	for i, f := range spec.Files {
+		target, err := resolveWorkspaceFilePath(builder, inv.Dir, f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("workspace.file %q: %w", f.Name, err)
+		}
+		abs := target.Real()
+		if prev, dup := seen[abs]; dup {
+			return nil, fmt.Errorf("workspace.file %q and %q both target %s; declaration order would decide the result", prev, f.Name, abs)
+		}
+		seen[abs] = f.Name
+		targets[i] = target
+	}
+	return targets, nil
+}
+
+func writeWorkspaceFiles(spec *alphasfile.WorkspaceSpec, targets []zfs.Path, log *zlog.Logger, out io.Writer) error {
 	if spec == nil || len(spec.Files) == 0 {
 		return nil
 	}
-	targets := make([]string, len(spec.Files))
-	seen := make(map[string]string, len(spec.Files))
-	for i, f := range spec.Files {
-		abs, err := workspaceFilePath(inv, protected, f.Path)
-		if err != nil {
-			return fmt.Errorf("workspace.file %q: %w", f.Name, err)
-		}
-		if prev, dup := seen[abs]; dup {
-			return fmt.Errorf("workspace.file %q and %q both target %s; declaration order would decide the result", prev, f.Name, abs)
-		}
-		seen[abs] = f.Name
-		targets[i] = abs
+	if len(targets) != len(spec.Files) {
+		panic(fmt.Sprintf("zordon: writeWorkspaceFiles target count %d does not match file count %d", len(targets), len(spec.Files)))
 	}
-
 	changed := 0
 	for i, f := range spec.Files {
 		did, err := writeWorkspaceFile(f, targets[i], log, out)
@@ -70,7 +97,8 @@ func applyWorkspaceFiles(spec *alphasfile.WorkspaceSpec, inv *invocation.Invocat
 // writeWorkspaceFile applies one file and reports whether anything changed.
 // An unchanged result is never rewritten, so a repeated apply is silent and
 // leaves mtimes alone.
-func writeWorkspaceFile(f *alphasfile.WorkspaceFile, abs string, log *zlog.Logger, out io.Writer) (bool, error) {
+func writeWorkspaceFile(f *alphasfile.WorkspaceFile, target zfs.Path, log *zlog.Logger, out io.Writer) (bool, error) {
+	abs := target.Real()
 	old, existed, err := readIfPresent(abs)
 	if err != nil {
 		return false, err
@@ -100,11 +128,12 @@ func writeWorkspaceFile(f *alphasfile.WorkspaceFile, abs string, log *zlog.Logge
 	}
 	// merge and region edit a file somebody else created, so its mode is not
 	// zordon's to change; create owns the whole file either way.
-	write := zfs.AtomicWrite
-	if f.Op != alphasfile.OpCreate {
-		write = zfs.AtomicWriteKeepingMode
+	if f.Op == alphasfile.OpCreate {
+		err = target.WriteAtomic(next)
+	} else {
+		err = target.WriteAtomicKeepingMode(next)
 	}
-	if err := write(abs, next); err != nil {
+	if err != nil {
 		return false, err
 	}
 	fmt.Fprintf(out, "  %s %s\n", changeVerb(f.Op, existed), abs)
@@ -128,92 +157,64 @@ func changeVerb(op alphasfile.WorkspaceFileOp, existed bool) string {
 	}
 }
 
+func workspaceFileBuilder(inv *invocation.InvocationState, protected []string) zfs.PathBuilder {
+	proj := inv.Project()
+	rules := zfs.PathStrategies{zfs.ConfinedRelative()}
+	for _, src := range protected {
+		rules = append(rules, zfs.DenySubtree(src, "a service's source tree; declare a file{} block inside that service instead"))
+	}
+	// In main the workspace dir is the project root, so the whole workspaces/
+	// tree sits underneath it — and none of it is main's to write to.
+	if strings.EqualFold(inv.Workspace, invocation.MainWorkspace) {
+		rules = append(rules, zfs.DenySubtree(proj.WorkspacesDir(), "belongs to the workspaces themselves"))
+	}
+	rules = append(rules,
+		zfs.DenyFile(proj.Alphasfile(), "zordon's own "+invocation.AlphasfileName),
+		zfs.DenyFile(filepath.Join(proj.Root(), alphasfile.LockFileName), "zordon's own "+alphasfile.LockFileName),
+		zfs.DenySubtree(filepath.Join(proj.Root(), ".git"), "git metadata"),
+	)
+	if filepath.Clean(inv.Dir) != proj.Root() {
+		rules = append(rules,
+			zfs.DenyFile(filepath.Join(inv.Dir, invocation.AlphasfileName), "zordon's own "+invocation.AlphasfileName),
+			zfs.DenySubtree(filepath.Join(inv.Dir, ".git"), "git metadata"),
+		)
+	}
+	for _, sub := range reservedStateDirs {
+		rules = append(rules, zfs.DenySubtree(filepath.Join(inv.StateDir, sub), sub+"/, which zordon and its services own; declare a file{} block inside the service instead"))
+	}
+	for _, name := range reservedStateFiles {
+		rules = append(rules, zfs.DenyFile(filepath.Join(inv.StateDir, name), "zordon's own "+name))
+	}
+	return zfs.NewPathBuilder(inv.Dir, rules)
+}
+
+func resolveWorkspaceFilePath(builder zfs.PathBuilder, wsDir, rel string) (zfs.Path, error) {
+	p, err := builder.Build(rel)
+	if err != nil {
+		switch {
+		case errors.Is(err, zfs.ErrAbsolutePath):
+			return zfs.Path{}, fmt.Errorf("path %q must be relative to the workspace directory", rel)
+		case errors.Is(err, zfs.ErrPathEscape):
+			return zfs.Path{}, fmt.Errorf("path %q escapes the workspace directory %s (%w)", rel, wsDir, err)
+		default:
+			return zfs.Path{}, fmt.Errorf("path %q: %w", rel, err)
+		}
+	}
+	return p, nil
+}
+
 // workspaceFilePath resolves a manifest path against the directory the user
 // actually works in, and refuses everything that belongs to zordon or to a
 // service's source tree.
-//
-// protected carries the services' resolved source directories. They cannot be
-// derived from the layout: in a named workspace every checkout sits under
-// <StateDir>/src, but in main there are no checkouts at all — services build
-// in place from the developer's own tree, wherever the manifest says that is.
 func workspaceFilePath(inv *invocation.InvocationState, protected []string, rel string) (string, error) {
-	if filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path %q must be relative to the workspace directory", rel)
-	}
-	abs, ok := zfs.Resolve(inv.Dir, rel)
-	if !ok {
-		return "", fmt.Errorf("path %q escapes the workspace directory %s", rel, inv.Dir)
-	}
-
-	// From here on every comparison is made against where the path REALLY
-	// lands, not how it is spelled — on BOTH sides, since the workspace's own
-	// directory routinely sits behind a link too (/var → /private/var on
-	// macOS). Two things depend on that.
-	//
-	// A symlink inside the workspace would otherwise walk the guard straight
-	// past every rule below: the spelled path stays put while the write goes
-	// wherever the link points.
-	//
-	// And returning the resolved path is what keeps a symlinked target intact.
-	// AtomicWrite renames over its target, so writing to the link replaces the
-	// link with a regular file and leaves the real file — a dotfiles repo,
-	// usually — holding the old content. Writing through it is what the user
-	// meant by pointing it there.
-	abs, err := zfs.EvalExisting(abs)
+	p, err := resolveWorkspaceFilePath(workspaceFileBuilder(inv, protected), inv.Dir, rel)
 	if err != nil {
-		return "", fmt.Errorf("path %q: %w", rel, err)
+		return "", err
 	}
-	dir := realPath(inv.Dir)
-	if !zfs.Within(dir, abs) {
-		return "", fmt.Errorf("path %q resolves to %s, outside the workspace directory %s", rel, abs, dir)
-	}
-
-	for _, src := range protected {
-		// Only source trees that sit strictly INSIDE the workspace count. One
-		// that contains it — a monorepo primary at ../.., or a service rooted
-		// at the project itself — is not somewhere the workspace writes
-		// "into": the workspace lives within it by design, and the checkouts
-		// it does own are guarded by the state-dir rules below.
-		src = realPath(src)
-		if !zfs.Within(dir, src) || src == dir {
-			continue
-		}
-		if zfs.Within(src, abs) {
-			return "", fmt.Errorf("path %q writes into %s, a service's source tree; declare a file{} block inside that service instead", rel, src)
-		}
-	}
-
-	// In main the workspace dir is the project root, so the whole workspaces/
-	// tree sits underneath it — and none of it is main's to write to.
-	if inv.Workspace == invocation.MainWorkspace {
-		if wsRoot := realPath(filepath.Join(inv.ProjectRoot(), "workspaces")); zfs.Within(wsRoot, abs) {
-			return "", fmt.Errorf("path %q writes into %s, which belongs to the workspaces themselves", rel, wsRoot)
-		}
-	}
-	for _, sub := range reservedStateDirs {
-		if zfs.Within(realPath(filepath.Join(inv.StateDir, sub)), abs) {
-			return "", fmt.Errorf("path %q writes into %s/, which zordon and its services own; declare a file{} block inside the service instead", rel, sub)
-		}
-	}
-	for _, name := range reservedStateFiles {
-		if abs == realPath(filepath.Join(inv.StateDir, name)) {
-			return "", fmt.Errorf("path %q is zordon's own %s", rel, name)
-		}
-	}
-	return abs, nil
+	return p.Real(), nil
 }
 
-// realPath is EvalExisting with the error folded away: a path zordon derived
-// itself either resolves or is simply not there yet, and in both cases the
-// lexical form is the right thing to compare against.
-func realPath(p string) string {
-	if r, err := zfs.EvalExisting(p); err == nil {
-		return r
-	}
-	return filepath.Clean(p)
-}
-
-func readIfPresent(path string) (body []byte, existed bool, err error) {
+func readIfPresent(path string) ([]byte, bool, error) {
 	b, err := zfs.Read(path)
 	if err != nil {
 		if zfs.IsMissingErr(err) {

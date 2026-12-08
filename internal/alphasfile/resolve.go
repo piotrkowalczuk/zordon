@@ -119,6 +119,19 @@ type reqScope struct {
 }
 
 func newIdentitySource(opts LoadOptions) (*identitySource, error) {
+	if trimmed := strings.TrimSpace(opts.Home); trimmed != "" {
+		p, err := zfs.NewPathBuilder("", zfs.UserPath()).Build(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("alphasfile: resolve home %q: %w", opts.Home, err)
+		}
+		absHome, err := filepath.Abs(p.String())
+		if err != nil {
+			return nil, fmt.Errorf("alphasfile: resolve home %q: %w", opts.Home, err)
+		}
+		opts.Home = absHome
+	} else {
+		opts.Home = ""
+	}
 	lock, err := readLock(opts.LockPath)
 	if err != nil {
 		return nil, err
@@ -306,15 +319,11 @@ func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (res
 // symlinks really lead, so a link committed to a fetched repository cannot
 // reach the machine.
 func confined(root, p string) bool {
-	if !zfs.Within(root, p) {
+	if root == "" {
 		return false
 	}
-	realRoot, err := zfs.EvalExisting(root)
-	if err != nil {
-		return false
-	}
-	realP, err := zfs.EvalExisting(p)
-	return err == nil && zfs.Within(realRoot, realP)
+	_, err := zfs.NewPathBuilder(root, zfs.Confine()).Check(p)
+	return err == nil
 }
 
 // search finds id in the zordon.work search directories: a directory whose

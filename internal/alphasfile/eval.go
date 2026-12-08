@@ -541,18 +541,50 @@ func pinnedDeeper(key, module string, modules []*moduleBlock) bool {
 	return false
 }
 
-// binDir is fs::bin() for a scope: the invocation's bin dir, one level
-// deeper for a module. Artifacts keep their bare names inside it because
+// confinedBinDir resolves fs::bin() for a scope: the invocation's bin dir, one
+// level deeper for a module. Artifacts keep their bare names inside it because
 // `go install` and `cargo install` name binaries themselves, so the module
 // has to live in the directory, not in the file name.
-func (r *resolver) binDir(module string) string {
+func (r *resolver) confinedBinDir(module string) (string, error) {
 	if r.inv == nil {
-		return ""
+		return "", nil
+	}
+	if r.inv.StateDir == "" {
+		if module == DefaultModule {
+			return r.inv.BinDir(), nil
+		}
+		return filepath.Join(r.inv.BinDir(), module), nil
+	}
+	base, err := r.inv.ConfinedStatePath("bin")
+	if err != nil {
+		return "", err
 	}
 	if module == DefaultModule {
-		return r.inv.BinDir()
+		return base.String(), nil
 	}
-	return filepath.Join(r.inv.BinDir(), module)
+	p, err := zfs.NewPathBuilder(base.String(), zfs.ConfinedRelative()).Build(filepath.FromSlash(module))
+	if err != nil {
+		return "", err
+	}
+	return p.String(), nil
+}
+
+func (r *resolver) confinedAnchorDir(sub, display string) (string, error) {
+	if r.inv == nil {
+		return "", nil
+	}
+	if r.inv.StateDir == "" {
+		return filepath.Join(r.inv.StateDir, sub, display), nil
+	}
+	base, err := r.inv.ConfinedStatePath(sub)
+	if err != nil {
+		return "", err
+	}
+	p, err := zfs.NewPathBuilder(base.String(), zfs.ConfinedRelative()).Build(filepath.FromSlash(display))
+	if err != nil {
+		return "", err
+	}
+	return p.String(), nil
 }
 
 // toolchainKeyFor picks the pin a service runs under: its module's own,
@@ -593,6 +625,7 @@ type svcState struct {
 type srcDirs struct {
 	root   string // checkout root        → fs::src()
 	exe    string // <checkout>/<exe>      → fs::exe()
+	bin    string // <StateDir>/bin[/mod]  → fs::bin()
 	etc    string // <StateDir>/etc/<svc>  → fs::etc()
 	vardir string // <StateDir>/var/<svc>  → fs::var()
 	module string // scope of bare `service.*` / `toolchain.*` traversals and of module visibility
@@ -639,6 +672,7 @@ func (r *resolver) prepareServices(services []*serviceBlock) (map[string]*svcSta
 		// Pure within this function — the FS scan happens once at
 		// invocation construction.
 		checkout := ""
+		confinedCheckout := false
 		var gitURL, srcPath, srcExeFromSB string
 		if sb.Git != nil {
 			gitURL = strings.TrimSpace(sb.Git.URL)
@@ -666,13 +700,27 @@ func (r *resolver) prepareServices(services []*serviceBlock) (map[string]*svcSta
 		case srcPath != "" && !r.inv.OwnsService(display):
 			checkout = r.resolveDir(sb, srcPath)
 		case gitURL != "" || srcPath != "":
-			checkout = r.inv.CheckoutPath(display)
+			if r.inv != nil && r.inv.StateDir != "" {
+				p, err := r.inv.ConfinedCheckoutPath(display)
+				if err != nil {
+					return nil, fmt.Errorf("service %q: checkout path: %w", display, err)
+				}
+				checkout = p.String()
+				confinedCheckout = true
+			} else if r.inv != nil {
+				checkout = r.inv.CheckoutPath(display)
+			}
 		}
 		// Exe-anchor: the canonical "service working directory" is
 		// `<checkout>/<exe>`, computed once via zfs.ServiceCwd and used
 		// uniformly for build cwd, runtime cwd, provision cwd, and
 		// `fs::src()`. checkout == "" (use-only install) keeps dir == "".
 		dir := zfs.ServiceCwd(checkout, srcExeFromSB)
+		if confinedCheckout && dir != "" && dir != checkout {
+			if _, err := zfs.NewPathBuilder(checkout, zfs.Confine()).Check(dir); err != nil {
+				return nil, fmt.Errorf("service %q: exe path: %w", display, err)
+			}
+		}
 
 		// self_base — known from labels + primary, before any eval.
 		//
@@ -713,10 +761,17 @@ func (r *resolver) prepareServices(services []*serviceBlock) (map[string]*svcSta
 		self["env"] = cty.EmptyObjectVal
 		self["file"] = cty.EmptyObjectVal
 
-		var etcDir, varDir string
-		if r.inv != nil {
-			etcDir = filepath.Join(r.inv.StateDir, "etc", display)
-			varDir = filepath.Join(r.inv.StateDir, "var", display)
+		binDir, err := r.confinedBinDir(sb.module)
+		if err != nil {
+			return nil, fmt.Errorf("service %q: bin path: %w", display, err)
+		}
+		etcDir, err := r.confinedAnchorDir("etc", display)
+		if err != nil {
+			return nil, fmt.Errorf("service %q: etc path: %w", display, err)
+		}
+		varDir, err := r.confinedAnchorDir("var", display)
+		if err != nil {
+			return nil, fmt.Errorf("service %q: var path: %w", display, err)
 		}
 		st := &svcState{
 			sb:         sb,
@@ -724,7 +779,7 @@ func (r *resolver) prepareServices(services []*serviceBlock) (map[string]*svcSta
 			dir:        dir,
 			self:       self,
 			fileVals:   map[string]cty.Value{},
-			dirs:       srcDirs{root: checkout, exe: dir, etc: etcDir, vardir: varDir, module: sb.module},
+			dirs:       srcDirs{root: checkout, exe: dir, bin: binDir, etc: etcDir, vardir: varDir, module: sb.module},
 			srcPath:    srcPath,
 			srcMissing: srcMissing,
 		}
@@ -1158,7 +1213,7 @@ func (r *resolver) finishService(st *svcState) error {
 		Files:     st.files,
 		Dir:       st.dir,
 		Checkout:  st.dirs.root,
-		BinDir:    r.binDir(sb.module),
+		BinDir:    st.dirs.bin,
 		EtcDir:    st.dirs.etc,
 		VarDir:    st.dirs.vardir,
 		Print:     printLine,
@@ -2159,14 +2214,14 @@ func (r *resolver) functions(dirs srcDirs) map[string]function.Function {
 	}
 	fns := map[string]function.Function{
 		// fs:: namespace — per-invocation filesystem coordinates and identity.
-		"fs::tmp":   str(func() string { return r.inv.TmpDir }),          // generated files
-		"fs::src":   str(func() string { return dirs.root }),             // src.path: checkout root (service scope only)
-		"fs::exe":   str(func() string { return dirs.exe }),              // src.path + src.exe: exe-anchored work dir (= self.dir)
-		"fs::bin":   str(func() string { return r.binDir(dirs.module) }), // build outputs (outside src); <bin>/<module> inside a module
-		"fs::state": str(func() string { return r.inv.StateDir }),        // per-workspace state root (workspaces/<wt>)
-		"fs::etc":   str(func() string { return dirs.etc }),              // <StateDir>/etc/<svc>: generated config that must persist (service scope only)
-		"fs::var":   str(func() string { return dirs.vardir }),           // <StateDir>/var/<svc>: variable runtime state — db/logs (service scope only)
-		"fs::hash":  r.fsHashFunc(),                                      // instance identity (location)
+		"fs::tmp":   str(func() string { return r.inv.TmpDir }),   // generated files
+		"fs::src":   str(func() string { return dirs.root }),      // src.path: checkout root (service scope only)
+		"fs::exe":   str(func() string { return dirs.exe }),       // src.path + src.exe: exe-anchored work dir (= self.dir)
+		"fs::bin":   r.binFunc(dirs.module),                       // build outputs (outside src); <bin>/<module> inside a module
+		"fs::state": str(func() string { return r.inv.StateDir }), // per-workspace state root (workspaces/<wt>)
+		"fs::etc":   str(func() string { return dirs.etc }),       // <StateDir>/etc/<svc>: generated config that must persist (service scope only)
+		"fs::var":   str(func() string { return dirs.vardir }),    // <StateDir>/var/<svc>: variable runtime state — db/logs (service scope only)
+		"fs::hash":  r.fsHashFunc(),                               // instance identity (location)
 		// cfg:: namespace — manifest identity (Alphasfile bytes + parent ctx).
 		"cfg::hash": r.cfgHashFunc(),
 		// src:: namespace — current service's source code identity.
@@ -2247,6 +2302,22 @@ func svcBinFunc() function.Function {
 	})
 }
 
+func (r *resolver) binFunc(module string) function.Function {
+	return function.New(&function.Spec{
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(_ []cty.Value, _ cty.Type) (cty.Value, error) {
+			v, err := r.confinedBinDir(module)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			if v == "" {
+				return cty.NilVal, errors.New("fs:: function called but no invocation/service context")
+			}
+			return cty.StringVal(v), nil
+		},
+	})
+}
+
 // svcPathFunc implements fs::service::etc / fs::service::var — the per-service
 // persistent dir (<StateDir>/<sub>/<svc>) of a same-invocation service named by
 // a `self` or `service.<tc>.<name>` reference. Unlike fs::service::bin these are
@@ -2266,7 +2337,11 @@ func (r *resolver) svcPathFunc(sub string) function.Function {
 			if err != nil {
 				return cty.NilVal, err
 			}
-			return cty.StringVal(filepath.Join(r.inv.StateDir, sub, DisplayName(module, name))), nil
+			p, err := r.confinedAnchorDir(sub, DisplayName(module, name))
+			if err != nil {
+				return cty.NilVal, err
+			}
+			return cty.StringVal(p), nil
 		},
 	})
 }
