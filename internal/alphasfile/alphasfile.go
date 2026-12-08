@@ -11,9 +11,6 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
-	"net"
-	"net/netip"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -28,6 +25,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/zenv"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zgit"
+	"github.com/piotrkowalczuk/zordon/internal/zhttp"
 )
 
 const (
@@ -1601,13 +1599,27 @@ func compileProbe(ps *probeSpec, port int, execCmd []string, execEnv map[string]
 		default:
 			return nil, fmt.Errorf("http.scheme %q must be \"http\" or \"https\"", ps.HTTP.Scheme)
 		}
-		if err := validateProbeHost(ps.HTTP.Host); err != nil {
-			return nil, fmt.Errorf("http.%w", err)
+		var (
+			hostStr   string
+			checkHost = zhttp.LoopbackHost()
+		)
+		if ps.HTTP.Host != "" {
+			parsed, err := zhttp.ParseHost(ps.HTTP.Host)
+			if err != nil {
+				return nil, fmt.Errorf("http.host: %w", err)
+			}
+			hostStr = parsed.String()
+			checkHost = parsed
+		}
+		if port != 0 {
+			if _, err := zhttp.BuildEndpointURL(ps.HTTP.Scheme, checkHost, port, ps.HTTP.Path); err != nil {
+				return nil, fmt.Errorf("http: %w", err)
+			}
 		}
 		p.HTTP = &probe.HTTPAction{
 			Path:   ps.HTTP.Path,
 			Port:   port,
-			Host:   ps.HTTP.Host,
+			Host:   hostStr,
 			Scheme: ps.HTTP.Scheme,
 		}
 	}
@@ -1621,12 +1633,17 @@ func compileProbe(ps *probeSpec, port int, execCmd []string, execEnv map[string]
 		}
 	}
 	if ps.TCP != nil {
-		if err := validateProbeHost(ps.TCP.Host); err != nil {
-			return nil, fmt.Errorf("tcp.%w", err)
+		var hostStr string
+		if ps.TCP.Host != "" {
+			parsed, err := zhttp.ParseHost(ps.TCP.Host)
+			if err != nil {
+				return nil, fmt.Errorf("tcp.host: %w", err)
+			}
+			hostStr = parsed.String()
 		}
 		p.TCP = &probe.TCPAction{
 			Port: port,
-			Host: ps.TCP.Host,
+			Host: hostStr,
 		}
 	}
 	parse := func(field, raw string) (time.Duration, error) {
@@ -1650,37 +1667,6 @@ func compileProbe(ps *probeSpec, port int, execCmd []string, execEnv map[string]
 		return nil, err
 	}
 	return p, nil
-}
-
-func validateProbeHost(host string) error {
-	if host == "" {
-		return nil
-	}
-	for _, r := range host {
-		if r <= ' ' || r == 0x7f {
-			return fmt.Errorf("host %q contains whitespace or control characters", host)
-		}
-	}
-	if strings.ContainsAny(host, "/?#@\\[]%") {
-		return fmt.Errorf("host %q contains disallowed characters", host)
-	}
-	if strings.ContainsRune(host, ':') {
-		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is6() || addr.Zone() != "" {
-			return fmt.Errorf("host %q is not a valid IPv6 address", host)
-		}
-		return nil
-	}
-	for _, r := range host {
-		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '-' && r != '_' {
-			return fmt.Errorf("host %q contains invalid hostname character %q", host, r)
-		}
-	}
-	u, err := url.Parse("http://" + net.JoinHostPort(host, "80"))
-	if err != nil || u.Hostname() != host || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("host %q is not a valid hostname or IP address", host)
-	}
-	return nil
 }
 
 func isRemoteConfined(f *treeFile) bool {

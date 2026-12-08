@@ -14,13 +14,14 @@ import (
 func TestCompile_readinessProbeValidation(t *testing.T) {
 	t.Run("valid http and tcp probes", func(t *testing.T) {
 		cases := map[string]string{
-			"default http":   "http {\n      port = 8080\n    }",
-			"http ipv4":      "http {\n      scheme = \"http\"\n      host   = \"127.0.0.1\"\n      port   = 8080\n      path   = \"/health\"\n    }",
-			"https hostname": "http {\n      scheme = \"https\"\n      host   = \"api.internal.local\"\n      port   = 8443\n    }",
-			"http ipv6":      "http {\n      host = \"::1\"\n      port = 8080\n    }",
-			"http ipv6 full": "http {\n      host = \"2001:db8::1\"\n      port = 8080\n    }",
-			"tcp ipv6":       "tcp {\n      host = \"::1\"\n      port = 5432\n    }",
-			"tcp localhost":  "tcp {\n      host = \"localhost\"\n      port = 5432\n    }",
+			"default http":        "http {\n      port = 8080\n    }",
+			"http ipv4":           "http {\n      scheme = \"http\"\n      host   = \"127.0.0.1\"\n      port   = 8080\n      path   = \"/health\"\n    }",
+			"https hostname":      "http {\n      scheme = \"https\"\n      host   = \"api.internal.local\"\n      port   = 8443\n    }",
+			"http ipv6":           "http {\n      host = \"::1\"\n      port = 8080\n    }",
+			"http ipv6 bracketed": "http {\n      host = \"[::1]\"\n      port = 8080\n    }",
+			"http ipv6 full":      "http {\n      host = \"2001:db8::1\"\n      port = 8080\n    }",
+			"tcp ipv6":            "tcp {\n      host = \"::1\"\n      port = 5432\n    }",
+			"tcp localhost":       "tcp {\n      host = \"localhost\"\n      port = 5432\n    }",
 		}
 		for hint, block := range cases {
 			t.Run(hint, func(t *testing.T) {
@@ -77,9 +78,17 @@ service "go" "api" {
 				block:   "http {\n      host = \"127.0.0.1\\r\\n\"\n      port = 8080\n    }",
 				wantErr: "http.host",
 			},
-			"bracketed ipv6": {
-				block:   "http {\n      host = \"[::1]\"\n      port = 8080\n    }",
+			"malformed bracketed ipv6": {
+				block:   "http {\n      host = \"[::1\"\n      port = 8080\n    }",
 				wantErr: "http.host",
+			},
+			"ipv6 zone in host": {
+				block:   "http {\n      host = \"[::1%eth0]\"\n      port = 8080\n    }",
+				wantErr: "http.host",
+			},
+			"scheme relative path": {
+				block:   "http {\n      path = \"//evil.test/x\"\n      port = 8080\n    }",
+				wantErr: "http:",
 			},
 			"invalid ipv6": {
 				block:   "http {\n      host = \"not:an:ip\"\n      port = 8080\n    }",
