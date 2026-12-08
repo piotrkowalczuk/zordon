@@ -348,7 +348,7 @@ func mergeFormat(declared, path string) (zdoc.Format, error) {
 // one alpha later draws) produces a file that looks right and is wrong.
 func workspaceCtx(inv *invocation.InvocationState) *hcl.EvalContext {
 	fns := map[string]function.Function{
-		"os::env":   osEnvFunc(),
+		"os::env":   osEnvFunc(false),
 		"fs::tmp":   staticStrFunc(inv.TmpDir),
 		"fs::state": staticStrFunc(inv.StateDir),
 		"fs::bin":   confinedWorkspaceBinFunc(inv),
@@ -580,12 +580,16 @@ func validateBranchName(b string) error {
 	switch {
 	case b == "":
 		return errors.New("branch name is empty")
+	case strings.HasPrefix(b, "-"):
+		return errors.New("branch name may not start with '-'")
 	case strings.HasPrefix(b, "/"), strings.HasSuffix(b, "/"):
 		return errors.New("branch name may not start or end with '/'")
 	case strings.Contains(b, "//"):
 		return errors.New("branch name may not contain '//'")
 	case strings.Contains(b, ".."):
 		return errors.New("branch name may not contain '..'")
+	case strings.Contains(b, "@{"):
+		return errors.New("branch name may not contain '@{'")
 	case strings.HasSuffix(b, "."), strings.HasSuffix(b, ".lock"):
 		return errors.New("branch name may not end with '.' or '.lock'")
 	case b == "@":

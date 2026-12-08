@@ -51,6 +51,9 @@ func testLogFunc(cfg TestConfig) function.Function {
 			if err := requireHarness(cfg, "test::log"); err != nil {
 				return cty.NilVal, err
 			}
+			if args[0].IsNull() {
+				return cty.NilVal, fmt.Errorf("test::log: tag must not be null")
+			}
 			tag := args[0].AsString()
 			if cfg.LogPath == "" {
 				return cty.StringVal("true"), nil
@@ -74,6 +77,9 @@ func testFailFunc(cfg TestConfig) function.Function {
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 			if err := requireHarness(cfg, "test::fail"); err != nil {
 				return cty.NilVal, err
+			}
+			if args[0].IsNull() {
+				return cty.NilVal, fmt.Errorf("test::fail: reason must not be null")
 			}
 			snippet := fmt.Sprintf("printf '%%s\\n' %s >&2; exit 1",
 				shellQuote(args[0].AsString()))

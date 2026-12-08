@@ -464,6 +464,8 @@ func TestWorkspaceSpec_BranchFor_invalidName(t *testing.T) {
 	cases := map[string]string{
 		"space":          `branch = "my branch/${service.name}"`,
 		"double dot":     `branch = "a..b/${service.name}"`,
+		"leading dash":   `branch = "-bad"`,
+		"reflog syntax":  `branch = "feat/@{1}"`,
 		"leading slash":  `branch = "/${service.name}"`,
 		"trailing slash": `branch = "${service.name}/"`,
 		"dot segment":    `branch = "a/.${service.name}"`,
