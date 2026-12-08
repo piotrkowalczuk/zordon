@@ -324,7 +324,7 @@ func runCommandTool(ctx context.Context, zordonHome string, miseVersion tools.Mi
 	argv := commandArgv(zordonHome, miseVersion, buildMaxCPU, agent, testCfg, name, args)
 	err := root.Parse(argv, ff.WithEnvVarPrefix("ZORDON"))
 	if err == nil {
-		if checkErr := verifyMCPRootFlagsUnchanged(root, zordonHome, miseVersion, buildMaxCPU, agent, testCfg); checkErr != nil {
+		if checkErr := verifyMCPFlagsUnchanged(root, zordonHome, miseVersion, buildMaxCPU, agent, testCfg); checkErr != nil {
 			err = checkErr
 		} else {
 			err = root.Run(ctx)
@@ -388,60 +388,160 @@ func validateMCPToolArgs(root, sub *ff.Command, args []string) error {
 			continue
 		}
 		if strings.HasPrefix(arg, "--") {
-			flagName, _, _ := strings.Cut(arg[2:], "=")
+			flagName, val, hasEq := strings.Cut(arg[2:], "=")
 			if mcpDisallowedSubcommandFlags[flagName] {
 				return fmt.Errorf("flag --%s is not allowed in MCP tool arguments", flagName)
 			}
 			if rootLong[flagName] && !ownLong[flagName] {
 				return fmt.Errorf("root flag --%s cannot be set in MCP tool arguments", flagName)
 			}
+			// Match ff's parseLongFlag consumption so a "--" passed as a flag
+			// value never terminates scanning early.
+			if (!hasEq || val == "") && flagConsumesNextArg(cur, flagName, args, i) {
+				i++
+			}
 			continue
 		}
-		shortSpec, _, _ := strings.Cut(arg[1:], "=")
-		for _, r := range shortSpec {
+		shortSpec, _, hasEq := strings.Cut(arg[1:], "=")
+		runes := []rune(shortSpec)
+		for idx, r := range runes {
 			if rootShort[r] && !ownShort[r] {
 				return fmt.Errorf("root flag -%c cannot be set in MCP tool arguments", r)
+			}
+			if f, ok := lookupCommandFlag(cur, string(r)); ok {
+				if long, hasLong := f.GetLongName(); hasLong && mcpDisallowedSubcommandFlags[long] {
+					return fmt.Errorf("flag -%c is not allowed in MCP tool arguments", r)
+				}
+				if f.GetPlaceholder() != "" {
+					if !hasEq && idx == len(runes)-1 && i+1 < len(args) {
+						i++
+					}
+					break
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func verifyMCPRootFlagsUnchanged(root *ff.Command, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig) error {
-	if root.Flags == nil {
-		return nil
+func verifyMCPFlagsUnchanged(root *ff.Command, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU, agent bool, testCfg alphasfile.TestConfig) error {
+	sel := root.GetSelected()
+	if sel == nil || sel == root || strings.EqualFold(sel.Name, "mcp") || strings.EqualFold(sel.Name, "sudo") {
+		return errors.New("selected subcommand is not allowed via MCP")
 	}
+	cmdPath := selectedCommandPath(root, sel)
+	if len(cmdPath) == 0 {
+		return errors.New("cannot determine selected MCP subcommand")
+	}
+
 	baseline, _ := buildRootCommand(commandIO{})
-	prefix := commandRootArgv(zordonHome, miseVersion, buildMaxCPU, agent, testCfg)
-	if err := ff.Parse(baseline.Flags, prefix, ff.WithEnvVarPrefix("ZORDON")); err != nil {
-		return fmt.Errorf("verify MCP root flags: %w", err)
+	baseArgv := append(commandRootArgv(zordonHome, miseVersion, buildMaxCPU, agent, testCfg), cmdPath...)
+	if err := baseline.Parse(baseArgv, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+		return fmt.Errorf("verify MCP flags: %w", err)
 	}
-	var changedErr error
-	_ = root.Flags.WalkFlags(func(f ff.Flag) error {
-		long, hasLong := f.GetLongName()
-		short, hasShort := f.GetShortName()
-		key := long
-		if !hasLong && hasShort {
-			key = string(short)
-		}
-		if key == "" || key == "help" || key == "h" {
-			return nil
-		}
-		bf, ok := baseline.Flags.GetFlag(key)
-		if !ok {
-			return nil
-		}
-		if f.GetValue() != bf.GetValue() || f.IsSet() != bf.IsSet() {
-			if hasLong {
-				changedErr = fmt.Errorf("root flag --%s cannot be overridden in MCP tool arguments", long)
-			} else {
-				changedErr = fmt.Errorf("root flag -%c cannot be overridden in MCP tool arguments", short)
+	baseSel := baseline.GetSelected()
+
+	if root.Flags != nil {
+		var changedErr error
+		_ = root.Flags.WalkFlags(func(f ff.Flag) error {
+			long, hasLong := f.GetLongName()
+			short, hasShort := f.GetShortName()
+			key := long
+			if !hasLong && hasShort {
+				key = string(short)
 			}
+			if key == "" || key == "help" || key == "h" {
+				return nil
+			}
+			bf, ok := baseline.Flags.GetFlag(key)
+			if !ok {
+				return nil
+			}
+			if f.GetValue() != bf.GetValue() || f.IsSet() != bf.IsSet() {
+				if hasLong {
+					changedErr = fmt.Errorf("root flag --%s cannot be overridden in MCP tool arguments", long)
+				} else {
+					changedErr = fmt.Errorf("root flag -%c cannot be overridden in MCP tool arguments", short)
+				}
+				return changedErr
+			}
+			return nil
+		})
+		if changedErr != nil {
 			return changedErr
 		}
+	}
+
+	if sel.Flags != nil {
+		var disallowedErr error
+		_ = sel.Flags.WalkFlags(func(f ff.Flag) error {
+			long, hasLong := f.GetLongName()
+			if !hasLong || !mcpDisallowedSubcommandFlags[long] {
+				return nil
+			}
+			if baseSel == nil || baseSel.Flags == nil {
+				if f.IsSet() {
+					disallowedErr = fmt.Errorf("flag --%s is not allowed in MCP tool arguments", long)
+					return disallowedErr
+				}
+				return nil
+			}
+			bf, ok := baseSel.Flags.GetFlag(long)
+			if !ok {
+				if f.IsSet() {
+					disallowedErr = fmt.Errorf("flag --%s is not allowed in MCP tool arguments", long)
+					return disallowedErr
+				}
+				return nil
+			}
+			if f.GetValue() != bf.GetValue() || f.IsSet() != bf.IsSet() {
+				disallowedErr = fmt.Errorf("flag --%s is not allowed in MCP tool arguments", long)
+				return disallowedErr
+			}
+			return nil
+		})
+		if disallowedErr != nil {
+			return disallowedErr
+		}
+	}
+	return nil
+}
+
+func lookupCommandFlag(cmd *ff.Command, name string) (ff.Flag, bool) {
+	if cmd == nil || cmd.Flags == nil || name == "" {
+		return nil, false
+	}
+	return cmd.Flags.GetFlag(name)
+}
+
+func flagConsumesNextArg(cmd *ff.Command, flagName string, args []string, idx int) bool {
+	if idx+1 >= len(args) {
+		return false
+	}
+	f, ok := lookupCommandFlag(cmd, flagName)
+	if !ok {
+		return false
+	}
+	if f.GetPlaceholder() != "" {
+		return true
+	}
+	_, err := strconv.ParseBool(args[idx+1])
+	return err == nil
+}
+
+func selectedCommandPath(root, target *ff.Command) []string {
+	if root == nil || target == nil || root == target {
 		return nil
-	})
-	return changedErr
+	}
+	for _, sub := range root.Subcommands {
+		if sub == target {
+			return []string{sub.Name}
+		}
+		if rest := selectedCommandPath(sub, target); len(rest) > 0 {
+			return append([]string{sub.Name}, rest...)
+		}
+	}
+	return nil
 }
 
 func collectRootFlags(root *ff.Command) (map[string]bool, map[rune]bool) {

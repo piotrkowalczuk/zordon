@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"path/filepath"
 	"strings"
@@ -49,7 +48,12 @@ func Listen(path string) (net.Listener, error) {
 
 // Dial tries to connect with a short timeout. Returns ErrNotExist or
 // connection-refused-class errors verbatim so the caller can decide to spawn.
+// Refuses to dial sockets inside unsafe parent directories or non-owned/symlink
+// socket paths.
 func Dial(path string, timeout time.Duration) (net.Conn, error) {
+	if err := verifyClientSocket(path); err != nil {
+		return nil, err
+	}
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
@@ -80,6 +84,12 @@ func IsNotRunning(err error) bool {
 // Roundtrip opens one connection, sends req, reads one Response, and honors
 // ctx cancellation / deadlines across dial, write, and read.
 func Roundtrip(ctx context.Context, path string, req *protocol.Request) (*protocol.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := verifyClientSocket(path); err != nil {
+		return nil, err
+	}
 	conn, err := (&net.Dialer{Timeout: 1 * time.Second}).DialContext(ctx, "unix", path)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -120,14 +130,25 @@ func Roundtrip(ctx context.Context, path string, req *protocol.Request) (*protoc
 }
 
 // WaitListening polls until path accepts a connection or ctx is done.
+// Security violations on the parent directory or socket path abort immediately
+// without dialing.
 func WaitListening(ctx context.Context, path string) error {
 	delay := 10 * time.Millisecond
 	d := net.Dialer{Timeout: 100 * time.Millisecond}
 	for {
-		c, err := d.DialContext(ctx, "unix", path)
-		if err == nil {
-			_ = c.Close()
-			return nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := verifyClientSocket(path); err != nil {
+			if !zfs.IsMissingErr(err) {
+				return err
+			}
+		} else {
+			c, err := d.DialContext(ctx, "unix", path)
+			if err == nil {
+				_ = c.Close()
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -140,17 +161,26 @@ func WaitListening(ctx context.Context, path string) error {
 	}
 }
 
+func verifyClientSocket(path string) error {
+	if strings.TrimSpace(path) == "" || strings.HasSuffix(path, string(filepath.Separator)) {
+		return fmt.Errorf("control: invalid socket path %q", path)
+	}
+	if err := zfs.VerifyPrivateDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("control dir %s: %w", filepath.Dir(path), err)
+	}
+	if err := zfs.VerifyOwnedSocket(path); err != nil {
+		return fmt.Errorf("control socket %s: %w", path, err)
+	}
+	return nil
+}
+
 // unlinkStale removes a socket file if and only if no one is listening on it.
 func unlinkStale(path string) error {
-	fi, err := zfs.Lstat(path)
-	if err != nil {
+	if err := zfs.VerifyOwnedSocket(path); err != nil {
 		if zfs.IsMissingErr(err) {
 			return nil
 		}
-		return fmt.Errorf("lstat %s: %w", path, err)
-	}
-	if fi.Mode()&fs.ModeSocket == 0 {
-		return fmt.Errorf("%s exists and is not a unix socket", path)
+		return err
 	}
 	c, err := net.DialTimeout("unix", path, 200*time.Millisecond)
 	if err == nil {

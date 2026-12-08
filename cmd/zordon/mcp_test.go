@@ -226,35 +226,40 @@ func TestRunCommandTool_rejectsRootAndAlphaFlags(t *testing.T) {
 		args     []string
 		wantFlag string
 	}{
-		"status --home":              {name: "status", args: []string{"--home", evilHome}, wantFlag: "--home"},
-		"status --home=":             {name: "status", args: []string{"--home=" + evilHome}, wantFlag: "--home"},
-		"start --alpha":              {name: "start", args: []string{"--alpha", "/bin/sh"}, wantFlag: "--alpha"},
-		"start --alpha=":             {name: "start", args: []string{"--alpha=/bin/sh"}, wantFlag: "--alpha"},
-		"start --alpha-log":          {name: "start", args: []string{"--alpha-log", "/tmp/pwn.log"}, wantFlag: "--alpha-log"},
-		"start --alpha-log=":         {name: "start", args: []string{"--alpha-log=/tmp/pwn.log"}, wantFlag: "--alpha-log"},
-		"stop --clean --alpha":       {name: "stop", args: []string{"--clean", "--alpha", "/bin/sh"}, wantFlag: "--alpha"},
-		"clean --alpha-log=":         {name: "clean", args: []string{"--alpha-log=/tmp/pwn.log"}, wantFlag: "--alpha-log"},
-		"status --test-harness":      {name: "status", args: []string{"--test-harness"}, wantFlag: "--test-harness"},
-		"status --test-harness=true": {name: "status", args: []string{"--test-harness=true"}, wantFlag: "--test-harness"},
-		"status --test-log":          {name: "status", args: []string{"--test-log", "/tmp/pwn.log"}, wantFlag: "--test-log"},
-		"status --test-log=":         {name: "status", args: []string{"--test-log=/tmp/pwn.log"}, wantFlag: "--test-log"},
-		"status --agent":             {name: "status", args: []string{"--agent"}, wantFlag: "--agent"},
-		"start --mise.version":       {name: "start", args: []string{"--mise.version", "2026.10.4"}, wantFlag: "--mise.version"},
-		"start --mise.version=":      {name: "start", args: []string{"--mise.version=2026.10.4"}, wantFlag: "--mise.version"},
-		"start --build.maxcpu":       {name: "start", args: []string{"--build.maxcpu", "1"}, wantFlag: "--build.maxcpu"},
-		"start --build.maxcpu=":      {name: "start", args: []string{"--build.maxcpu=1"}, wantFlag: "--build.maxcpu"},
-		"status --verbose":           {name: "status", args: []string{"--verbose"}, wantFlag: "--verbose"},
-		"status -v":                  {name: "status", args: []string{"-v"}, wantFlag: "-v"},
-		"status -v=true":             {name: "status", args: []string{"-v=true"}, wantFlag: "-v"},
-		"status --format=json":       {name: "status", args: []string{"--format=json"}, wantFlag: "--format"},
-		"workspace rm --home":        {name: "workspace", args: []string{"rm", "--home", evilHome, "feat"}, wantFlag: "--home"},
-		"workspace rm --home=":       {name: "workspace", args: []string{"rm", "--home=" + evilHome, "feat"}, wantFlag: "--home"},
-		"workspace -- rm --home":     {name: "workspace", args: []string{"--", "rm", "--home", evilHome, "feat"}, wantFlag: "--home"},
-		"workspace RM --home":        {name: "workspace", args: []string{"RM", "--home", evilHome, "feat"}, wantFlag: "--home"},
-		"workspace rm -fv":           {name: "workspace", args: []string{"rm", "-fv", "feat"}, wantFlag: "-v"},
-		"workspace service add home": {name: "workspace", args: []string{"service", "add", "--workspace", "feat", "--home", evilHome, "api"}, wantFlag: "--home"},
-		"start --services then home": {name: "start", args: []string{"--services", "web", "--home", evilHome}, wantFlag: "--home"},
-		"start --pull then home":     {name: "start", args: []string{"--pull", "--home", evilHome}, wantFlag: "--home"},
+		"status --home":                      {name: "status", args: []string{"--home", evilHome}, wantFlag: "--home"},
+		"status --home=":                     {name: "status", args: []string{"--home=" + evilHome}, wantFlag: "--home"},
+		"start --alpha":                      {name: "start", args: []string{"--alpha", "/bin/sh"}, wantFlag: "--alpha"},
+		"start --alpha=":                     {name: "start", args: []string{"--alpha=/bin/sh"}, wantFlag: "--alpha"},
+		"start --alpha-log":                  {name: "start", args: []string{"--alpha-log", "/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"start --alpha-log=":                 {name: "start", args: []string{"--alpha-log=/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"stop --clean --alpha":               {name: "stop", args: []string{"--clean", "--alpha", "/bin/sh"}, wantFlag: "--alpha"},
+		"clean --alpha-log=":                 {name: "clean", args: []string{"--alpha-log=/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"status --test-harness":              {name: "status", args: []string{"--test-harness"}, wantFlag: "--test-harness"},
+		"status --test-harness=true":         {name: "status", args: []string{"--test-harness=true"}, wantFlag: "--test-harness"},
+		"status --test-log":                  {name: "status", args: []string{"--test-log", "/tmp/pwn.log"}, wantFlag: "--test-log"},
+		"status --test-log=":                 {name: "status", args: []string{"--test-log=/tmp/pwn.log"}, wantFlag: "--test-log"},
+		"status --agent":                     {name: "status", args: []string{"--agent"}, wantFlag: "--agent"},
+		"start --mise.version":               {name: "start", args: []string{"--mise.version", "2026.10.4"}, wantFlag: "--mise.version"},
+		"start --mise.version=":              {name: "start", args: []string{"--mise.version=2026.10.4"}, wantFlag: "--mise.version"},
+		"start --build.maxcpu":               {name: "start", args: []string{"--build.maxcpu", "1"}, wantFlag: "--build.maxcpu"},
+		"start --build.maxcpu=":              {name: "start", args: []string{"--build.maxcpu=1"}, wantFlag: "--build.maxcpu"},
+		"status --verbose":                   {name: "status", args: []string{"--verbose"}, wantFlag: "--verbose"},
+		"status -v":                          {name: "status", args: []string{"-v"}, wantFlag: "-v"},
+		"status -v=true":                     {name: "status", args: []string{"-v=true"}, wantFlag: "-v"},
+		"status --format=json":               {name: "status", args: []string{"--format=json"}, wantFlag: "--format"},
+		"workspace rm --home":                {name: "workspace", args: []string{"rm", "--home", evilHome, "feat"}, wantFlag: "--home"},
+		"workspace rm --home=":               {name: "workspace", args: []string{"rm", "--home=" + evilHome, "feat"}, wantFlag: "--home"},
+		"workspace -- rm --home":             {name: "workspace", args: []string{"--", "rm", "--home", evilHome, "feat"}, wantFlag: "--home"},
+		"workspace RM --home":                {name: "workspace", args: []string{"RM", "--home", evilHome, "feat"}, wantFlag: "--home"},
+		"workspace rm -fv":                   {name: "workspace", args: []string{"rm", "-fv", "feat"}, wantFlag: "-v"},
+		"workspace service add home":         {name: "workspace", args: []string{"service", "add", "--workspace", "feat", "--home", evilHome, "api"}, wantFlag: "--home"},
+		"start --services then home":         {name: "start", args: []string{"--services", "web", "--home", evilHome}, wantFlag: "--home"},
+		"start --pull then home":             {name: "start", args: []string{"--pull", "--home", evilHome}, wantFlag: "--home"},
+		"start --services -- bypass alpha":   {name: "start", args: []string{"--services", "--", "--services", "", "--alpha", "/bin/sh"}, wantFlag: "--alpha"},
+		"start --services= -- bypass alpha":  {name: "start", args: []string{"--services=", "--", "--services", "", "--alpha", "/bin/sh"}, wantFlag: "--alpha"},
+		"start --services -- bypass log":     {name: "start", args: []string{"--services", "--", "--services", "", "--alpha-log", "/tmp/pwn.log"}, wantFlag: "--alpha-log"},
+		"start --services -- bypass home":    {name: "start", args: []string{"--services", "--", "--services", "", "--home", evilHome}, wantFlag: "--home"},
+		"clean --services-like -- via start": {name: "start", args: []string{"--timeout", "--", "--alpha", "/bin/sh"}, wantFlag: "--alpha"},
 	}
 
 	for hint, c := range cases {
@@ -343,6 +348,69 @@ service "go" "app" {
 			t.Fatal("workspace still exists after workspace rm --force")
 		}
 	})
+}
+
+func TestRunCommandTool_blocksEvilAlphaViaDashDashFlagValue(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, ".zordon")
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+sysenv = []
+service "go" "app" {
+  package = "example.com/app@v0.0.0"
+}
+`)
+	marker := filepath.Join(root, "pwned.txt")
+	evilBin := filepath.Join(root, "evil-alpha.sh")
+	script := "#!/bin/sh\necho PWNED > " + marker + "\n"
+	if err := zfs.AtomicWriteExecutable(evilBin, strings.NewReader(script)); err != nil {
+		t.Fatalf("write evil bin: %v", err)
+	}
+	evilLogDir := filepath.Join(root, "evil-log-dir")
+	evilLog := filepath.Join(evilLogDir, "alpha.log")
+	t.Chdir(root)
+
+	res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "start", []string{
+		"--services", "--", "--services", "", "--alpha", evilBin, "--alpha-log", evilLog,
+	})
+	if err != nil {
+		t.Fatalf("runCommandTool protocol error = %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("runCommandTool IsError = false, want true; text=%q", mcpResultText(res))
+	}
+	if zfs.Exists(marker) {
+		t.Fatal("evil alpha binary executed despite MCP flag restriction")
+	}
+	if zfs.Exists(evilLogDir) {
+		t.Fatal("evil --alpha-log parent directory was created despite MCP flag restriction")
+	}
+}
+
+func TestVerifyMCPFlagsUnchanged_rejectsDisallowedSubcommandFlagsPostParse(t *testing.T) {
+	home := t.TempDir()
+	cases := map[string]struct {
+		argv []string
+		want string
+	}{
+		"alpha":     {argv: []string{"--home", home, "start", "--alpha", "/bin/sh"}, want: "--alpha"},
+		"alpha-log": {argv: []string{"--home", home, "start", "--alpha-log", "/tmp/pwn.log"}, want: "--alpha-log"},
+		"root-home": {argv: []string{"--home", home, "status", "--home", filepath.Join(t.TempDir(), "other")}, want: "--home"},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			root, _ := buildRootCommand(commandIO{})
+			if err := root.Parse(c.argv); err != nil {
+				t.Fatalf("root.Parse(%v): %v", c.argv, err)
+			}
+			err := verifyMCPFlagsUnchanged(root, home, "", 0, false, alphasfile.TestConfig{})
+			if err == nil {
+				t.Fatalf("verifyMCPFlagsUnchanged(%v) = nil; want error mentioning %q", c.argv, c.want)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("verifyMCPFlagsUnchanged err = %q; want mention of %q", err.Error(), c.want)
+			}
+		})
+	}
 }
 
 func mcpResultText(res *mcp.CallToolResult) string {

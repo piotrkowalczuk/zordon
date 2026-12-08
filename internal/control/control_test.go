@@ -286,6 +286,166 @@ func TestListen_replacesStaleSocketAndRejectsLiveSocket(t *testing.T) {
 	assertPerm(t, sock, 0o600)
 }
 
+func TestClient_rejectsUnsafeSocketAndDir(t *testing.T) {
+	t.Run("permissive and shared parent dirs rejected fail-closed", func(t *testing.T) {
+		modes := map[string]os.FileMode{
+			"0755":         0o755,
+			"0750":         0o750,
+			"0777":         0o777,
+			"sticky-01755": os.ModeSticky | 0o755,
+		}
+		for hint, mode := range modes {
+			t.Run(hint, func(t *testing.T) {
+				dir := shortTempDir(t)
+				sock := filepath.Join(dir, "a.sock")
+				ln, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatalf("net.Listen: %v", err)
+				}
+				defer ln.Close()
+				if err := os.Chmod(dir, mode); err != nil {
+					t.Fatalf("chmod %o: %v", mode, err)
+				}
+
+				if conn, err := Dial(sock, 200*time.Millisecond); err == nil {
+					_ = conn.Close()
+					t.Fatalf("Dial in %s dir succeeded; want error", hint)
+				} else if IsNotRunning(err) {
+					t.Errorf("IsNotRunning(Dial err) = true for %s dir; want false (%v)", hint, err)
+				}
+
+				if _, err := Roundtrip(t.Context(), sock, &protocol.Request{Op: protocol.OpState}); err == nil {
+					t.Fatalf("Roundtrip in %s dir succeeded; want error", hint)
+				} else if IsNotRunning(err) {
+					t.Errorf("IsNotRunning(Roundtrip err) = true for %s dir; want false (%v)", hint, err)
+				}
+
+				if err := WaitListening(t.Context(), sock); err == nil {
+					t.Fatalf("WaitListening in %s dir succeeded; want error", hint)
+				} else if IsNotRunning(err) {
+					t.Errorf("IsNotRunning(WaitListening err) = true for %s dir; want false (%v)", hint, err)
+				}
+			})
+		}
+	})
+
+	t.Run("symlinked parent dir rejected fail-closed", func(t *testing.T) {
+		base := shortTempDir(t)
+		realDir := filepath.Join(base, "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		realSock := filepath.Join(realDir, "a.sock")
+		ln, err := Listen(realSock)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer ln.Close()
+
+		linkDir := filepath.Join(base, "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		linkSock := filepath.Join(linkDir, "a.sock")
+
+		if conn, err := Dial(linkSock, 200*time.Millisecond); err == nil {
+			_ = conn.Close()
+			t.Fatal("Dial through symlinked dir succeeded; want error")
+		} else if IsNotRunning(err) {
+			t.Errorf("IsNotRunning(Dial err) = true; want false (%v)", err)
+		}
+
+		if _, err := Roundtrip(t.Context(), linkSock, &protocol.Request{Op: protocol.OpState}); err == nil {
+			t.Fatal("Roundtrip through symlinked dir succeeded; want error")
+		} else if IsNotRunning(err) {
+			t.Errorf("IsNotRunning(Roundtrip err) = true; want false (%v)", err)
+		}
+
+		if err := WaitListening(t.Context(), linkSock); err == nil {
+			t.Fatal("WaitListening through symlinked dir succeeded; want error")
+		} else if IsNotRunning(err) {
+			t.Errorf("IsNotRunning(WaitListening err) = true; want false (%v)", err)
+		}
+	})
+
+	t.Run("symlinked socket and regular file rejected fail-closed", func(t *testing.T) {
+		dir := shortTempDir(t)
+		realSock := filepath.Join(dir, "real.sock")
+		ln, err := Listen(realSock)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer ln.Close()
+
+		symSock := filepath.Join(dir, "sym.sock")
+		if err := os.Symlink(realSock, symSock); err != nil {
+			t.Fatal(err)
+		}
+		regFile := filepath.Join(dir, "plain.sock")
+		if err := os.WriteFile(regFile, []byte("nope"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for hint, p := range map[string]string{"symlink": symSock, "regular": regFile} {
+			if conn, err := Dial(p, 200*time.Millisecond); err == nil {
+				_ = conn.Close()
+				t.Fatalf("Dial(%s) succeeded; want error", hint)
+			} else if IsNotRunning(err) {
+				t.Errorf("IsNotRunning(Dial(%s)) = true; want false (%v)", hint, err)
+			}
+			if _, err := Roundtrip(t.Context(), p, &protocol.Request{Op: protocol.OpState}); err == nil {
+				t.Fatalf("Roundtrip(%s) succeeded; want error", hint)
+			} else if IsNotRunning(err) {
+				t.Errorf("IsNotRunning(Roundtrip(%s)) = true; want false (%v)", hint, err)
+			}
+			if err := WaitListening(t.Context(), p); err == nil {
+				t.Fatalf("WaitListening(%s) succeeded; want error", hint)
+			} else if IsNotRunning(err) {
+				t.Errorf("IsNotRunning(WaitListening(%s)) = true; want false (%v)", hint, err)
+			}
+		}
+	})
+
+	t.Run("missing dir or socket reports IsNotRunning", func(t *testing.T) {
+		dir := shortTempDir(t)
+		for hint, p := range map[string]string{
+			"missing socket": filepath.Join(dir, "missing.sock"),
+			"missing dir":    filepath.Join(dir, "absent", "a.sock"),
+		} {
+			if conn, err := Dial(p, 200*time.Millisecond); err == nil {
+				_ = conn.Close()
+				t.Fatalf("Dial(%s) succeeded; want ErrNotExist", hint)
+			} else if !IsNotRunning(err) {
+				t.Errorf("IsNotRunning(Dial(%s)) = false; want true (%v)", hint, err)
+			}
+			if _, err := Roundtrip(t.Context(), p, &protocol.Request{Op: protocol.OpState}); err == nil {
+				t.Fatalf("Roundtrip(%s) succeeded; want ErrNotExist", hint)
+			} else if !IsNotRunning(err) {
+				t.Errorf("IsNotRunning(Roundtrip(%s)) = false; want true (%v)", hint, err)
+			}
+		}
+	})
+
+	t.Run("valid 0700 dir and owned socket succeed", func(t *testing.T) {
+		dir := shortTempDir(t)
+		sock := filepath.Join(dir, "ok.sock")
+		ln, err := Listen(sock)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer ln.Close()
+
+		if err := WaitListening(t.Context(), sock); err != nil {
+			t.Fatalf("WaitListening(valid): %v", err)
+		}
+		conn, err := Dial(sock, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("Dial(valid): %v", err)
+		}
+		_ = conn.Close()
+	})
+}
+
 func TestRoundtrip_honorsPreCanceledContext(t *testing.T) {
 	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "missing.sock")

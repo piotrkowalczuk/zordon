@@ -273,6 +273,70 @@ func EnsurePrivateDir(path string) error {
 	return nil
 }
 
+// VerifyPrivateDir checks that path already exists as a non-symlink directory
+// owned by the current effective UID with no group or other permissions
+// (0o700). It never creates or modifies path, and preserves os.ErrNotExist when
+// path is absent.
+func VerifyPrivateDir(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("zfs: verify private dir: empty path")
+	}
+	clean := filepath.Clean(path)
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return fmt.Errorf("zfs: resolve private dir %s: %w", path, err)
+	}
+	if filepath.Dir(abs) == abs {
+		return fmt.Errorf("zfs: private dir %s must not be a filesystem root", path)
+	}
+	euid := os.Geteuid()
+	if euid < 0 {
+		return fmt.Errorf("zfs: invalid effective uid %d", euid)
+	}
+	linfo, err := os.Lstat(clean)
+	if err != nil {
+		return fmt.Errorf("zfs: lstat private dir %s: %w", path, err)
+	}
+	if err := validatePrivateDirInfo(path, linfo, euid); err != nil {
+		return err
+	}
+	if perm := linfo.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("zfs: private dir %s has group/other permissions %04o", path, perm)
+	}
+	return nil
+}
+
+// VerifyOwnedSocket checks that path exists as a non-symlink Unix domain socket
+// owned by the current effective UID. It preserves os.ErrNotExist when path is
+// absent.
+func VerifyOwnedSocket(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("zfs: verify socket: empty path")
+	}
+	euid := os.Geteuid()
+	if euid < 0 {
+		return fmt.Errorf("zfs: invalid effective uid %d", euid)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("zfs: lstat socket %s: %w", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("zfs: socket %s must not be a symlink", path)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("zfs: %s is not a unix socket", path)
+	}
+	owned, err := ownedByUID(fi, euid)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return fmt.Errorf("zfs: socket %s is not owned by current user", path)
+	}
+	return nil
+}
+
 // TryLock attempts a non-blocking exclusive flock on <stateDir>/<name>.lock.
 // When held by another process, it returns a *LockError wrapping ErrLocked.
 func TryLock(stateDir, name string) (UnlockFunc, error) {

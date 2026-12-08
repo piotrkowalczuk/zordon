@@ -873,6 +873,56 @@ func TestEnsurePrivateDir_rejectsSharedAndInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestVerifyPrivateDir(t *testing.T) {
+	base := t.TempDir()
+
+	okDir := filepath.Join(base, "ok")
+	if err := os.Mkdir(okDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPrivateDir(okDir); err != nil {
+		t.Fatalf("VerifyPrivateDir(0700) = %v; want nil", err)
+	}
+
+	missing := filepath.Join(base, "missing")
+	if err := VerifyPrivateDir(missing); !IsMissingErr(err) {
+		t.Errorf("VerifyPrivateDir(missing) = %v; want ErrNotExist", err)
+	}
+
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(okDir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPrivateDir(link); err == nil || IsMissingErr(err) {
+		t.Errorf("VerifyPrivateDir(symlink) = %v; want non-missing error", err)
+	}
+
+	for hint, mode := range map[string]os.FileMode{
+		"0750":         0o750,
+		"0755":         0o755,
+		"0777":         0o777,
+		"sticky-01755": os.ModeSticky | 0o755,
+	} {
+		dir := filepath.Join(base, hint)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPrivateDir(dir); err == nil || IsMissingErr(err) {
+			t.Errorf("VerifyPrivateDir(%s) = %v; want non-missing error", hint, err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != mode.Perm() {
+			t.Errorf("VerifyPrivateDir(%s) modified dir mode to %04o", hint, info.Mode().Perm())
+		}
+	}
+}
+
 func TestOpenAppendLog_createsAndAppendsOwnedFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "alpha.log")
 
