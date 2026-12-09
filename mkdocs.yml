@@ -87,6 +87,7 @@ nav:
       - --build.maxcpu: reference/build-maxcpu.md
       - zordon mcp: reference/mcp.md
       - zordon status --format: reference/status-formats.md
+      - zordon stop: reference/stop.md
       - Log filter DSL: reference/log-filter.md
       - zordon.work, zordon.mod and zordon.lock: reference/files.md
   - Compare:

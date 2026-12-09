@@ -55,6 +55,8 @@ Provisions without a `clean` snippet are skipped, so adding `clean` to a few pro
 
 A still-running stack is refused — run `zordon stop` first, or use `zordon stop --clean`.
 
+`zordon stop --clean` runs manifest-free `zordon stop` first and then requires a valid `Alphasfile` for the `clean` phase; see [`zordon stop`](../reference/stop.md).
+
 Only the invocation level is cleaned; shared parent levels in a [federation](../federation.md) chain are left untouched, the same scope as `zordon stop`.
 
 A clean snippet that needs a binary from its own package or toolchain reaches it the same way a `cmd` does — see [Use a binary from another service or toolchain](use-a-binary-from-another-service.md).

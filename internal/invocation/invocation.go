@@ -152,13 +152,22 @@ func (i *InvocationState) WorkspaceName() (WorkspaceName, error) {
 // SocketPath is the alpha control socket for this invocation (kept under
 // $TMPDIR to stay within the unix-socket path length limit).
 func (i *InvocationState) SocketPath() string {
+	if i == nil {
+		panic("invocation: nil InvocationState")
+	}
 	return filepath.Join(i.TmpDir, "alpha.sock")
 }
 
-// LegacyFsHash returns the pre-canonicalization hash of filepath.Clean(Dir)
-// when Dir traverses a symlink, or "" when lexical and physical paths agree.
+// LegacyFsHash is a temporary upgrade-migration shim returning the
+// pre-canonicalization hash of filepath.Clean(Dir) when Dir traverses a
+// symlink, or "" when lexical and physical paths agree. Probe-only: callers
+// may use it to locate or reap pre-canonicalization state, never to create new
+// state. Removable once the release backwards-compatibility window passes.
 func (i *InvocationState) LegacyFsHash() string {
-	if i == nil || strings.TrimSpace(i.Dir) == "" {
+	if i == nil {
+		panic("invocation: nil InvocationState")
+	}
+	if strings.TrimSpace(i.Dir) == "" {
 		return ""
 	}
 	clean := filepath.Clean(i.Dir)
@@ -168,8 +177,11 @@ func (i *InvocationState) LegacyFsHash() string {
 	return shortSum([]byte(clean))
 }
 
-// LegacySocketPath returns the pre-canonicalization control socket path when
-// Dir traverses a symlink, or "" when lexical and physical paths agree.
+// LegacySocketPath is a temporary upgrade-migration shim returning the
+// pre-canonicalization control socket path when Dir traverses a symlink, or ""
+// when lexical and physical paths agree. Probe-only: callers may dial it to
+// query or stop an already-running pre-upgrade alpha, never listen on it.
+// Removable once the release backwards-compatibility window passes.
 func (i *InvocationState) LegacySocketPath() string {
 	legacyHash := i.LegacyFsHash()
 	if legacyHash == "" {
@@ -179,6 +191,9 @@ func (i *InvocationState) LegacySocketPath() string {
 }
 
 // SocketPaths returns SocketPath followed by LegacySocketPath when distinct.
+// Probe-only helper for clients that must still reach pre-canonicalization
+// symlink alphas during upgrade; new alphas always listen on SocketPath. Once
+// the legacy migration shim is removed, this collapses to SocketPath.
 func (i *InvocationState) SocketPaths() []string {
 	primary := i.SocketPath()
 	if legacy := i.LegacySocketPath(); legacy != "" {
@@ -257,9 +272,10 @@ func NewInvocationState(cwd string) (*InvocationState, error) {
 	return build(invocationDir, root, ws), nil
 }
 
-// NewInvocationStateAt builds the invocation for an Alphasfile addressed by its own
-// directory (used for federation parents, which are never workspaces —
-// always "main" rooted at the file's dir).
+// NewInvocationStateAt builds the invocation rooted directly at alphasfileDir
+// without walking up for an Alphasfile. Used for federation parents (always
+// "main" rooted at the file's dir) and for probing candidate directories during
+// a deleted-Alphasfile `zordon stop` ancestor walk.
 func NewInvocationStateAt(alphasfileDir string) (*InvocationState, error) {
 	abs, err := filepath.Abs(alphasfileDir)
 	if err != nil {

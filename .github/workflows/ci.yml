@@ -210,6 +210,7 @@ jobs:
           - toolchain_bootstrap
           - build_maxcpu
           - priority
+          - stop_resilience
     container:
       image: ${{ matrix.distro }}
       # tini as pid 1 to reap zombies; GitHub's bare `tail` pid 1

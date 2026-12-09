@@ -52,11 +52,9 @@ into the context.
 
 ## The invocation
 
-A run's identity is not the file — it's **where you ran it**. The
-invocation is that resolved identity: a hash over the invocation
-directory, and from it a state dir, sockets, build outputs and
-per-service checkouts. Two runs of the same Alphasfile from different
-directories are different invocations, hence fully disjoint.
+A run's identity is not the file — it's **where you ran it**.
+The invocation is that resolved identity: a hash over the physical (`realpath`) invocation directory, and from it a state dir, sockets, build outputs, and per-service checkouts.
+Two runs of the same Alphasfile from different physical directories are different invocations, hence fully disjoint, while symlinks pointing to the same directory share one invocation.
 
 So the Alphasfile is a template; an invocation (a workspace) is one
 concrete instantiation of it. "A run" — not "the file" — is the noun

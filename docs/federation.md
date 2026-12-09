@@ -35,8 +35,8 @@ Rules:
 - **One start at a time per Alphasfile.** Each level is guarded by an
   exclusive `flock` (`<stateDir>/start.lock`), acquired strictly
   top-down so concurrent `zordon start`s can't deadlock.
-- **`zordon stop` only stops the invocation.** Parents are shared; a
-  child doesn't get to tear them down.
+- **`zordon stop` only stops the invocation.**
+  Parents are shared; a child never tears them down, even when the leaf `Alphasfile` is broken or deleted (see [`zordon stop`](reference/stop.md)).
 - **`zordon status` reports the whole chain** — every level, whether it's
   running, and the services under each.
 

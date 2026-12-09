@@ -62,8 +62,9 @@ func Dial(path string, timeout time.Duration) (net.Conn, error) {
 
 // IsNotRunning reports whether err means "no alpha is listening on this path"
 // (including a connection that was closed or reset while alpha tore down its
-// listener). Context cancellation and read/write timeouts are NOT matched, so
-// callers can distinguish a canceled/wedged call from an absent alpha.
+// listener). Context cancellation, timeouts, and permission or path-length dial
+// errors (such as EPERM, EACCES, ENAMETOOLONG) are NOT matched, so callers can
+// distinguish a canceled, wedged, or inaccessible socket from an absent alpha.
 func IsNotRunning(err error) bool {
 	if err == nil {
 		return false
@@ -71,14 +72,11 @@ func IsNotRunning(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if zfs.IsMissingErr(err) ||
+	return zfs.IsMissingErr(err) ||
 		errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	var opErr *net.OpError
-	return errors.As(err, &opErr) && opErr.Op == "dial"
+		errors.Is(err, syscall.EPIPE)
 }
 
 // Roundtrip opens one connection, sends req, reads one Response, and honors

@@ -193,11 +193,12 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	stopCmd := &ff.Command{
 		Name:      "stop",
 		Usage:     "zordon stop [--clean]",
-		ShortHelp: "ask the running alpha to shut down (--clean also runs each provision's clean snippet once the stack is down)",
+		ShortHelp: "shut down the invocation level's running alpha without loading Alphasfile (works if broken or deleted; --clean still requires a valid Alphasfile for teardown)",
 		Flags:     stopFlags,
 		Exec: func(ctx context.Context, args []string) error {
 			log := zlog.New(stdio.Stderr, *agent)
-			if err := runStop(ctx, log); err != nil {
+			stopped, err := runStop(ctx, log)
+			if err != nil {
 				return err
 			}
 			if *stopClean {
@@ -205,7 +206,7 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 				if err != nil {
 					return err
 				}
-				return runClean(ctx, log, *stopAlphaBin, *stopAlphaLog, *stopTimeout, *verbose, *agent, true, zordonHome, kc, miseVersion, buildMaxCPU, testCfg())
+				return runClean(ctx, log, *stopAlphaBin, *stopAlphaLog, *stopTimeout, *verbose, *agent, stopped, zordonHome, kc, miseVersion, buildMaxCPU, testCfg())
 			}
 			return nil
 		},
@@ -1116,24 +1117,24 @@ const (
 	stopWalkBoundary
 )
 
-func runStop(ctx context.Context, log *zlog.Logger) error {
+func runStop(ctx context.Context, log *zlog.Logger) (bool, error) {
 	cwd, err := zfs.Getwd()
 	if err != nil {
-		return err
+		return false, err
 	}
 	inv, err := resolveStopInvocation(cwd)
 	if err != nil {
 		if !errors.Is(err, invocation.ErrNoAlphasfile) {
-			return err
+			return false, err
 		}
 		outcome, stopErr := walkStopAncestors(ctx, log, cwd, map[string]struct{}{}, nil, nil, false)
 		if stopErr != nil {
-			return stopErr
+			return false, stopErr
 		}
 		if outcome != stopWalkMiss {
-			return nil
+			return outcome == stopWalkStopped, nil
 		}
-		return err
+		return false, err
 	}
 	return stopResolvedInvocation(ctx, log, cwd, inv)
 }
@@ -1166,7 +1167,7 @@ func resolveStopInvocation(cwd string) (*invocation.InvocationState, error) {
 	return inv, nil
 }
 
-func stopResolvedInvocation(ctx context.Context, log *zlog.Logger, cwd string, inv *invocation.InvocationState) error {
+func stopResolvedInvocation(ctx context.Context, log *zlog.Logger, cwd string, inv *invocation.InvocationState) (bool, error) {
 	invDir := filepath.Clean(inv.Dir)
 	realInvDir, err := zfs.EvalExisting(invDir)
 	if err != nil {
@@ -1189,10 +1190,10 @@ func stopResolvedInvocation(ctx context.Context, log *zlog.Logger, cwd string, i
 			true,
 		)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if outcome != stopWalkMiss {
-			return nil
+			return outcome == stopWalkStopped, nil
 		}
 	}
 
@@ -1202,16 +1203,16 @@ func stopResolvedInvocation(ctx context.Context, log *zlog.Logger, cwd string, i
 			if control.IsNotRunning(err) {
 				continue
 			}
-			return err
+			return false, err
 		}
 		if resp.Error != "" {
-			return fmt.Errorf("alpha: %s", resp.Error)
+			return false, fmt.Errorf("alpha: %s", resp.Error)
 		}
 		log.Info("alpha", "shutdown requested (workspace=%s)", inv.Workspace)
-		return nil
+		return true, nil
 	}
 	log.Info("zordon", "alpha is not running")
-	return nil
+	return false, nil
 }
 
 func walkStopAncestors(
@@ -1343,6 +1344,12 @@ func isStrictSubdirOfInvocation(dir, invDir, realInvDir string) bool {
 	return zfs.Within(invDir, clean)
 }
 
+// isDeletedInstanceBoundary reports whether dir is a zordon instance root or
+// workspace boundary that a deleted-Alphasfile ancestor walk must not climb
+// past. When requireExplicitWorkspaceMarker is false (no Alphasfile exists
+// anywhere above cwd), any .../workspaces/<name> directory halts the walk
+// fail-closed so `zordon stop` can never climb into an enclosing main or
+// parent/global stack.
 func isDeletedInstanceBoundary(dir string, requireExplicitWorkspaceMarker bool) bool {
 	clean := filepath.Clean(dir)
 	if isExistingDir(filepath.Join(clean, invocation.WorkspacesDirName, invocation.MainWorkspace)) {

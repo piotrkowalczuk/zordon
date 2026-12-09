@@ -61,7 +61,7 @@ const serverInstructions = `zordon manages this project's local development stac
 
 Use these tools when the task involves that stack: bring it up or down (start, stop), see what is running and on which ports (status, get), render the resolved config (plan), or run a provision on demand (the provision__* tools — one-off setup such as seeding, migrations, or topic creation). Provisions run inside the already-running supervisor and never tear it down; a failed provision is reported but leaves the stack running.
 
-Prefer these tools over shelling out to ` + "`zordon`" + ` in the terminal — they return structured results and run provisions in the live supervisor. If the working directory has no Alphasfile, this project is not zordon-managed and these tools do not apply.`
+Prefer these tools over shelling out to ` + "`zordon`" + ` in the terminal — they return structured results and run provisions in the live supervisor. If the working directory has no Alphasfile, this project is normally not zordon-managed — except ` + "`stop`" + `, which can still shut down an already-running stack even if its Alphasfile is broken or has been deleted.`
 
 func runMCP(ctx context.Context, stdio commandIO, cfg mcpConfig) error {
 	log := zlog.New(stdio.Stderr, cfg.Agent)
@@ -715,10 +715,10 @@ func registerProvisionTools(ctx context.Context, srv *mcp.Server, log *zlog.Logg
 		if lv.state == nil {
 			continue
 		}
-		socket := lv.socketPath()
+		sockets := lv.inv.SocketPaths()
 		for _, p := range mcpserver.Provisions(lv.state.Services) {
 			name := mcpserver.Unique(seen, p.ToolName())
-			provID, sock := p.ID, socket
+			provID, socks := p.ID, sockets
 			// Dynamic per-provision schema: declared arguments become typed
 			// fields, so the non-generic AddTool (which takes a manual schema)
 			// is used instead of the generic, fixed-input one.
@@ -728,7 +728,7 @@ func registerProvisionTools(ctx context.Context, srv *mcp.Server, log *zlog.Logg
 				InputSchema: p.InputSchema(),
 			}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				args, env := splitProvisionInput(req)
-				return invokeProvisionTool(ctx, sock, provID, args, env), nil
+				return invokeProvisionTool(ctx, socks, provID, args, env), nil
 			})
 			count++
 		}
@@ -754,17 +754,27 @@ func splitProvisionInput(req *mcp.CallToolRequest) (args map[string]any, env map
 	return raw, env
 }
 
-// invokeProvisionTool dials the level's alpha, sends OpInvoke with the supplied
-// arguments + env, and streams the provision's output back as the tool result.
-// A failed provision (or a missing alpha) yields an error result (IsError) —
-// never a torn-down alpha and never a protocol-level error.
-func invokeProvisionTool(ctx context.Context, socket, provID string, args map[string]any, env map[string]string) *mcp.CallToolResult {
-	conn, err := control.Dial(socket, 1*time.Second)
-	if err != nil {
-		if control.IsNotRunning(err) {
-			return errorResult("alpha is not running for this provision; run `zordon start` first")
+// invokeProvisionTool dials the level's alpha (trying canonical then legacy
+// sockets on IsNotRunning), sends OpInvoke with the supplied arguments + env,
+// and streams the provision's output back as the tool result. A failed
+// provision (or a missing alpha) yields an error result (IsError) — never a
+// torn-down alpha and never a protocol-level error.
+func invokeProvisionTool(ctx context.Context, sockets []string, provID string, args map[string]any, env map[string]string) *mcp.CallToolResult {
+	var (
+		conn net.Conn
+		err  error
+	)
+	for _, sock := range sockets {
+		conn, err = control.Dial(sock, 1*time.Second)
+		if err == nil {
+			break
 		}
-		return errorResult(fmt.Sprintf("dial alpha: %v", err))
+		if !control.IsNotRunning(err) {
+			return errorResult(fmt.Sprintf("dial alpha: %v", err))
+		}
+	}
+	if conn == nil {
+		return errorResult("alpha is not running for this provision; run `zordon start` first")
 	}
 	defer conn.Close()
 

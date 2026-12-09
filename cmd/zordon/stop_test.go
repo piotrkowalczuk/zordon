@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/peterbourgon/ff/v4"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
@@ -26,7 +30,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 )
 
-func TestRootCommand_stop_brokenAlphasfile(t *testing.T) {
+func TestRootCommand_stopBrokenAlphasfile(t *testing.T) {
 	withShortTmpDir(t)
 	root := t.TempDir()
 	home := t.TempDir()
@@ -52,7 +56,7 @@ func TestRootCommand_stop_brokenAlphasfile(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_deletedAlphasfile(t *testing.T) {
+func TestRootCommand_stopDeletedAlphasfile(t *testing.T) {
 	withShortTmpDir(t)
 	root := t.TempDir()
 	home := t.TempDir()
@@ -80,10 +84,12 @@ func TestRootCommand_stop_deletedAlphasfile(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_notRunningWithBrokenAlphasfile(t *testing.T) {
+func TestRootCommand_stopNotRunningWithBrokenAlphasfile(t *testing.T) {
 	cases := map[string]struct {
-		manifest string
-		lockfile string
+		manifest        string
+		lockfile        string
+		extraFiles      map[string]string
+		parentExtraFile map[string]string
 	}{
 		"syntax error": {
 			manifest: `service "go" "api" { unclosed`,
@@ -95,16 +101,50 @@ func TestRootCommand_stop_notRunningWithBrokenAlphasfile(t *testing.T) {
 			manifest: `import "./sub" {}`,
 			lockfile: "<<<corrupt-lockfile-garbage>>>\x00{{{",
 		},
+		"corrupt zordon.work": {
+			manifest:   "sysenv = []\n",
+			extraFiles: map[string]string{"zordon.work": "use { broken {{{"},
+		},
+		"duplicate ancestor zordon.work": {
+			manifest:        "sysenv = []\n",
+			extraFiles:      map[string]string{"zordon.work": "use \"./a\"\n"},
+			parentExtraFile: map[string]string{"zordon.work": "use \"./proj\"\n"},
+		},
+		"corrupt Alphasfile fragment": {
+			manifest:   "sysenv = []\n",
+			extraFiles: map[string]string{"Alphasfile.db": `service "go" "db" { unclosed`},
+		},
+		"broken local package import": {
+			manifest: "sysenv = []\nimport \"./pkg\" {}\n",
+			extraFiles: map[string]string{
+				filepath.Join("pkg", invocation.AlphasfileName): `package "pkg" { unclosed`,
+			},
+		},
+		"cyclic local package imports": {
+			manifest: "sysenv = []\nimport \"./a\" {}\n",
+			extraFiles: map[string]string{
+				filepath.Join("a", invocation.AlphasfileName): "package \"a\" {\n  import \"../b\" {}\n}\n",
+				filepath.Join("b", invocation.AlphasfileName): "package \"b\" {\n  import \"../a\" {}\n}\n",
+			},
+		},
 	}
 
 	for hint, c := range cases {
 		t.Run(hint, func(t *testing.T) {
 			withShortTmpDir(t)
-			root := t.TempDir()
+			parent := t.TempDir()
+			root := filepath.Join(parent, "proj")
+			mustDir(t, root)
 			home := t.TempDir()
 			mustWrite(t, filepath.Join(root, invocation.AlphasfileName), c.manifest)
 			if c.lockfile != "" {
 				mustWrite(t, filepath.Join(root, alphasfile.LockFileName), c.lockfile)
+			}
+			for rel, body := range c.extraFiles {
+				mustWrite(t, filepath.Join(root, rel), body)
+			}
+			for rel, body := range c.parentExtraFile {
+				mustWrite(t, filepath.Join(parent, rel), body)
 			}
 			chdirWithPWD(t, root)
 
@@ -119,11 +159,13 @@ func TestRootCommand_stop_notRunningWithBrokenAlphasfile(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_brokenManifestImportsAndLockfile(t *testing.T) {
+func TestRootCommand_stopBrokenManifestImportsAndLockfile(t *testing.T) {
 	cases := map[string]struct {
-		manifest string
-		lockfile string
-		modfile  string
+		manifest        string
+		lockfile        string
+		modfile         string
+		extraFiles      map[string]string
+		parentExtraFile map[string]string
 	}{
 		"syntax error": {
 			manifest: `service "go" "api" { unclosed`,
@@ -146,6 +188,32 @@ func TestRootCommand_stop_brokenManifestImportsAndLockfile(t *testing.T) {
 			manifest: "sysenv = []\n",
 			modfile:  `require { broken {{{`,
 		},
+		"corrupt zordon.work": {
+			manifest:   "sysenv = []\n",
+			extraFiles: map[string]string{"zordon.work": "use { broken {{{"},
+		},
+		"duplicate ancestor zordon.work": {
+			manifest:        "sysenv = []\n",
+			extraFiles:      map[string]string{"zordon.work": "use \"./a\"\n"},
+			parentExtraFile: map[string]string{"zordon.work": "use \"./proj\"\n"},
+		},
+		"corrupt Alphasfile fragment": {
+			manifest:   "sysenv = []\n",
+			extraFiles: map[string]string{"Alphasfile.db": `service "go" "db" { unclosed`},
+		},
+		"broken local package import": {
+			manifest: "sysenv = []\nimport \"./pkg\" {}\n",
+			extraFiles: map[string]string{
+				filepath.Join("pkg", invocation.AlphasfileName): `package "pkg" { unclosed`,
+			},
+		},
+		"cyclic local package imports": {
+			manifest: "sysenv = []\nimport \"./a\" {}\n",
+			extraFiles: map[string]string{
+				filepath.Join("a", invocation.AlphasfileName): "package \"a\" {\n  import \"../b\" {}\n}\n",
+				filepath.Join("b", invocation.AlphasfileName): "package \"b\" {\n  import \"../a\" {}\n}\n",
+			},
+		},
 		"eval error on unset env": {
 			manifest: "sysenv = []\nservice \"go\" \"api\" {\n  vars = { x = os::env(\"ZORDON_STOP_TEST_UNSET_VAR\") }\n}\n",
 		},
@@ -154,7 +222,9 @@ func TestRootCommand_stop_brokenManifestImportsAndLockfile(t *testing.T) {
 	for hint, c := range cases {
 		t.Run(hint, func(t *testing.T) {
 			withShortTmpDir(t)
-			root := t.TempDir()
+			parent := t.TempDir()
+			root := filepath.Join(parent, "proj")
+			mustDir(t, root)
 			home := t.TempDir()
 			afPath := filepath.Join(root, invocation.AlphasfileName)
 			mustWrite(t, afPath, "sysenv = []\n")
@@ -168,6 +238,12 @@ func TestRootCommand_stop_brokenManifestImportsAndLockfile(t *testing.T) {
 			}
 			if c.modfile != "" {
 				mustWrite(t, filepath.Join(root, "zordon.mod"), c.modfile)
+			}
+			for rel, body := range c.extraFiles {
+				mustWrite(t, filepath.Join(root, rel), body)
+			}
+			for rel, body := range c.parentExtraFile {
+				mustWrite(t, filepath.Join(parent, rel), body)
 			}
 			chdirWithPWD(t, root)
 
@@ -186,7 +262,7 @@ func TestRootCommand_stop_brokenManifestImportsAndLockfile(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_fromSubdirAndWorkspace(t *testing.T) {
+func TestRootCommand_stopFromSubdirAndWorkspace(t *testing.T) {
 	cases := map[string]struct {
 		workspace  string
 		startRel   string
@@ -294,7 +370,7 @@ func TestRootCommand_stop_fromSubdirAndWorkspace(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_symlinkCwdVsRealpath(t *testing.T) {
+func TestRootCommand_stopSymlinkCwdVsRealpath(t *testing.T) {
 	cases := map[string]struct {
 		startViaLink bool
 		stopVia      string // "real", "link", "ext-sublink", "link-ws-sub"
@@ -442,12 +518,45 @@ func TestRootCommand_stop_symlinkCwdVsRealpath(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_legacySymlinkSocketUpgradePath(t *testing.T) {
+func TestRootCommand_stopLegacySymlinkSocketUpgradePath(t *testing.T) {
 	cases := map[string]struct {
+		workspace  string
+		stopRel    string
 		afterStart string // "broken" or "deleted"
+		wantWS     string
 	}{
-		"broken Alphasfile":  {afterStart: "broken"},
-		"deleted Alphasfile": {afterStart: "deleted"},
+		"link root broken Alphasfile": {
+			stopRel:    ".",
+			afterStart: "broken",
+			wantWS:     invocation.MainWorkspace,
+		},
+		"link root deleted Alphasfile": {
+			stopRel:    ".",
+			afterStart: "deleted",
+			wantWS:     invocation.MainWorkspace,
+		},
+		"link subdir broken Alphasfile": {
+			stopRel:    filepath.Join("sub", "deep"),
+			afterStart: "broken",
+			wantWS:     invocation.MainWorkspace,
+		},
+		"link subdir deleted Alphasfile": {
+			stopRel:    filepath.Join("sub", "deep"),
+			afterStart: "deleted",
+			wantWS:     invocation.MainWorkspace,
+		},
+		"link named workspace broken Alphasfile": {
+			workspace:  "feat",
+			stopRel:    filepath.Join(invocation.WorkspacesDirName, "feat"),
+			afterStart: "broken",
+			wantWS:     "feat",
+		},
+		"link named workspace deleted Alphasfile": {
+			workspace:  "feat",
+			stopRel:    filepath.Join(invocation.WorkspacesDirName, "feat"),
+			afterStart: "deleted",
+			wantWS:     "feat",
+		},
 	}
 
 	for hint, c := range cases {
@@ -461,18 +570,29 @@ func TestRootCommand_stop_legacySymlinkSocketUpgradePath(t *testing.T) {
 			mustDir(t, home)
 
 			realRoot := filepath.Join(base, "real-proj")
-			mustDir(t, realRoot)
+			mustDir(t, filepath.Join(realRoot, "sub", "deep"))
 			afPath := filepath.Join(realRoot, invocation.AlphasfileName)
 			mustWrite(t, afPath, "sysenv = []\n")
+
+			if c.workspace != "" {
+				ws := invocation.NewProject(realRoot).Workspace(mustWorkspaceName(t, c.workspace))
+				if err := ws.Create(); err != nil {
+					t.Fatalf("Create workspace: %v", err)
+				}
+			}
 
 			linkRoot := filepath.Join(base, "link-proj")
 			if err := zfs.Symlink(realRoot, linkRoot); err != nil {
 				t.Fatalf("Symlink: %v", err)
 			}
 
-			invLink, err := invocation.NewInvocationState(linkRoot)
+			startDir := linkRoot
+			if c.workspace != "" {
+				startDir = filepath.Join(linkRoot, invocation.WorkspacesDirName, c.workspace)
+			}
+			invLink, err := invocation.NewInvocationState(startDir)
 			if err != nil {
-				t.Fatalf("NewInvocationState(linkRoot): %v", err)
+				t.Fatalf("NewInvocationState(%s): %v", startDir, err)
 			}
 			legacySock := invLink.LegacySocketPath()
 			if legacySock == "" {
@@ -488,7 +608,7 @@ func TestRootCommand_stop_legacySymlinkSocketUpgradePath(t *testing.T) {
 					t.Fatalf("RemoveIfPresent: %v", err)
 				}
 			}
-			chdirWithPWD(t, linkRoot)
+			chdirWithPWD(t, filepath.Join(linkRoot, c.stopRel))
 
 			stderr, err := execZordonStop(t, home)
 			if err != nil {
@@ -498,11 +618,15 @@ func TestRootCommand_stop_legacySymlinkSocketUpgradePath(t *testing.T) {
 			if len(ops) != 1 || ops[0] != protocol.OpShutdown {
 				t.Fatalf("legacy alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
 			}
+			wantLog := "shutdown requested (workspace=" + c.wantWS + ")"
+			if !strings.Contains(stderr, wantLog) {
+				t.Errorf("stderr = %q, want %q", stderr, wantLog)
+			}
 		})
 	}
 }
 
-func TestRootCommand_stop_federatedLeafOnly(t *testing.T) {
+func TestRootCommand_stopFederatedLeafOnly(t *testing.T) {
 	cases := map[string]struct {
 		parentState string // "valid", "broken", "deleted"
 		leafState   string // "broken", "deleted"
@@ -597,7 +721,7 @@ func TestRootCommand_stop_federatedLeafOnly(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_federatedExternalSymlinkDeletedLeafLegacySocket(t *testing.T) {
+func TestRootCommand_stopFederatedExternalSymlinkDeletedLeafLegacySocket(t *testing.T) {
 	withShortTmpDir(t)
 	bound, err := zfs.EvalExisting(t.TempDir())
 	if err != nil {
@@ -655,7 +779,7 @@ func TestRootCommand_stop_federatedExternalSymlinkDeletedLeafLegacySocket(t *tes
 	}
 }
 
-func TestRootCommand_stop_noAlphasfileNotRunning(t *testing.T) {
+func TestRootCommand_stopNoAlphasfileNotRunning(t *testing.T) {
 	withShortTmpDir(t)
 	dir := t.TempDir()
 	home := t.TempDir()
@@ -667,7 +791,7 @@ func TestRootCommand_stop_noAlphasfileNotRunning(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_deletedAlphasfileWorkspaceNotRunningDoesNotStopMain(t *testing.T) {
+func TestRootCommand_stopDeletedAlphasfileWorkspaceNotRunningDoesNotStopMain(t *testing.T) {
 	cases := map[string]struct {
 		stopRel    string
 		withMarker bool
@@ -726,7 +850,7 @@ func TestRootCommand_stop_deletedAlphasfileWorkspaceNotRunningDoesNotStopMain(t 
 	}
 }
 
-func TestRootCommand_stop_federatedLeafDeletedNotRunningDoesNotStopParent(t *testing.T) {
+func TestRootCommand_stopFederatedLeafDeletedNotRunningDoesNotStopParent(t *testing.T) {
 	cases := map[string]struct {
 		parentState string // "valid", "broken", "deleted"
 		stopRel     string
@@ -814,7 +938,7 @@ func TestRootCommand_stop_federatedLeafDeletedNotRunningDoesNotStopParent(t *tes
 	}
 }
 
-func TestRootCommand_stop_alphaError(t *testing.T) {
+func TestRootCommand_stopAlphaError(t *testing.T) {
 	withShortTmpDir(t)
 	root := t.TempDir()
 	home := t.TempDir()
@@ -833,7 +957,7 @@ func TestRootCommand_stop_alphaError(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_invalidWorkspace(t *testing.T) {
+func TestRootCommand_stopInvalidWorkspace(t *testing.T) {
 	withShortTmpDir(t)
 	root := t.TempDir()
 	home := t.TempDir()
@@ -848,7 +972,7 @@ func TestRootCommand_stop_invalidWorkspace(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_customHomeAndUnsetHome(t *testing.T) {
+func TestRootCommand_stopCustomHomeAndUnsetHome(t *testing.T) {
 	withShortTmpDir(t)
 	root := t.TempDir()
 	customHome := filepath.Join(t.TempDir(), "custom-home")
@@ -881,7 +1005,7 @@ func TestRootCommand_stop_customHomeAndUnsetHome(t *testing.T) {
 	}
 }
 
-func TestRootCommand_stop_cleanStopsBeforeCleanPhase(t *testing.T) {
+func TestRootCommand_stopCleanStopsBeforeCleanPhase(t *testing.T) {
 	withShortTmpDir(t)
 	root := t.TempDir()
 	home := t.TempDir()
@@ -905,10 +1029,12 @@ func TestRootCommand_stop_cleanStopsBeforeCleanPhase(t *testing.T) {
 	}
 }
 
-func TestRunCommandTool_stop_brokenAndDeletedAlphasfile(t *testing.T) {
+func TestRunCommandTool_stopBrokenAndDeletedAlphasfile(t *testing.T) {
 	cases := map[string]struct {
 		running    bool
-		afterStart string // "broken", "deleted"
+		alphaErr   string
+		afterStart string // "broken", "deleted", "absent"
+		wantErr    bool
 		wantText   string
 	}{
 		"running with broken Alphasfile": {
@@ -926,6 +1052,19 @@ func TestRunCommandTool_stop_brokenAndDeletedAlphasfile(t *testing.T) {
 			afterStart: "broken",
 			wantText:   "alpha is not running",
 		},
+		"no Alphasfile returns IsError": {
+			running:    false,
+			afterStart: "absent",
+			wantErr:    true,
+			wantText:   invocation.ErrNoAlphasfile.Error(),
+		},
+		"alpha busy returns IsError": {
+			running:    true,
+			alphaErr:   "busy",
+			afterStart: "broken",
+			wantErr:    true,
+			wantText:   "alpha: busy",
+		},
 	}
 
 	for hint, c := range cases {
@@ -934,12 +1073,18 @@ func TestRunCommandTool_stop_brokenAndDeletedAlphasfile(t *testing.T) {
 			root := t.TempDir()
 			home := filepath.Join(t.TempDir(), "mcp-home")
 			afPath := filepath.Join(root, invocation.AlphasfileName)
-			mustWrite(t, afPath, "sysenv = []\n")
+			if c.afterStart != "absent" {
+				mustWrite(t, afPath, "sysenv = []\n")
+			}
 
 			var alpha *mockAlpha
 			if c.running {
 				inv := startLeafInvocation(t, root, home)
-				alpha = startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+				resp := protocol.Response{OK: true}
+				if c.alphaErr != "" {
+					resp = protocol.Response{Error: c.alphaErr}
+				}
+				alpha = startMockAlpha(t, inv.SocketPath(), resp)
 			}
 
 			switch c.afterStart {
@@ -957,8 +1102,8 @@ func TestRunCommandTool_stop_brokenAndDeletedAlphasfile(t *testing.T) {
 				t.Fatalf("runCommandTool(stop) protocol error = %v", err)
 			}
 			text := mcpResultText(res)
-			if res.IsError {
-				t.Fatalf("runCommandTool(stop) IsError = true, want false; text=%q", text)
+			if res.IsError != c.wantErr {
+				t.Fatalf("runCommandTool(stop) IsError = %v, want %v; text=%q", res.IsError, c.wantErr, text)
 			}
 			if !strings.Contains(text, c.wantText) {
 				t.Errorf("tool output = %q, want substring %q", text, c.wantText)
@@ -972,12 +1117,130 @@ func TestRunCommandTool_stop_brokenAndDeletedAlphasfile(t *testing.T) {
 	}
 }
 
+func TestRunCommandTool_stopNamedWorkspaceAndFederatedLeaf(t *testing.T) {
+	t.Run("named workspace stops only workspace", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		home := filepath.Join(t.TempDir(), "mcp-home")
+		afPath := filepath.Join(root, invocation.AlphasfileName)
+		mustWrite(t, afPath, "sysenv = []\n")
+
+		ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feat"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("Create workspace: %v", err)
+		}
+		wsDir := filepath.Join(root, invocation.WorkspacesDirName, "feat")
+
+		mainInv := startLeafInvocation(t, root, home)
+		wsInv := startLeafInvocation(t, wsDir, home)
+		mainAlpha := startMockAlpha(t, mainInv.SocketPath(), protocol.Response{OK: true})
+		wsAlpha := startMockAlpha(t, wsInv.SocketPath(), protocol.Response{OK: true})
+
+		if err := zfs.RemoveIfPresent(afPath); err != nil {
+			t.Fatalf("RemoveIfPresent: %v", err)
+		}
+		chdirWithPWD(t, wsDir)
+
+		res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "stop", nil)
+		if err != nil {
+			t.Fatalf("runCommandTool(stop) protocol error = %v", err)
+		}
+		text := mcpResultText(res)
+		if res.IsError {
+			t.Fatalf("IsError = true, want false; text=%q", text)
+		}
+		if !strings.Contains(text, "shutdown requested (workspace=feat)") {
+			t.Errorf("tool output = %q, want workspace=feat", text)
+		}
+		if ops := wsAlpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+			t.Errorf("workspace alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+		}
+		if ops := mainAlpha.receivedOps(); len(ops) != 0 {
+			t.Errorf("main alpha ops = %v, want none", ops)
+		}
+	})
+
+	t.Run("federated leaf stops only leaf", func(t *testing.T) {
+		withShortTmpDir(t)
+		bound, err := zfs.EvalExisting(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalExisting: %v", err)
+		}
+		home := filepath.Join(bound, ".zordon")
+		parentDir := filepath.Join(bound, "parent")
+		leafDir := filepath.Join(parentDir, "leaf")
+		mustDir(t, home)
+		mustDir(t, leafDir)
+		mustWrite(t, filepath.Join(parentDir, invocation.AlphasfileName), "sysenv = []\n")
+		leafAF := filepath.Join(leafDir, invocation.AlphasfileName)
+		mustWrite(t, leafAF, "sysenv = []\n")
+
+		chdirWithPWD(t, leafDir)
+		fed, err := NewFederationState(home, zlock.NewGlobalKeychain(home))
+		if err != nil {
+			t.Fatalf("NewFederationState: %v", err)
+		}
+		parentAlpha := startMockAlpha(t, fed.Levels()[0].Invocation().SocketPath(), protocol.Response{OK: true})
+		leafAlpha := startMockAlpha(t, fed.Levels()[1].Invocation().SocketPath(), protocol.Response{OK: true})
+
+		mustWrite(t, leafAF, `broken leaf {{{`)
+		chdirWithPWD(t, leafDir)
+
+		res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "stop", nil)
+		if err != nil {
+			t.Fatalf("runCommandTool(stop) protocol error = %v", err)
+		}
+		text := mcpResultText(res)
+		if res.IsError {
+			t.Fatalf("IsError = true, want false; text=%q", text)
+		}
+		if !strings.Contains(text, "shutdown requested (workspace=main)") {
+			t.Errorf("tool output = %q, want shutdown requested", text)
+		}
+		if ops := leafAlpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+			t.Errorf("leaf alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+		}
+		if ops := parentAlpha.receivedOps(); len(ops) != 0 {
+			t.Errorf("parent alpha ops = %v, want none", ops)
+		}
+	})
+}
+
 func TestRunStatus_symlinkAndLegacySocket(t *testing.T) {
 	cases := map[string]struct {
 		useLegacy bool
+		args      []string
+		wantJSON  bool
+		wantAgent bool
 	}{
-		"canonical socket via symlink cwd": {useLegacy: false},
-		"legacy socket via symlink cwd":    {useLegacy: true},
+		"canonical socket default text": {
+			useLegacy: false,
+			args:      []string{"status"},
+		},
+		"legacy socket default text": {
+			useLegacy: true,
+			args:      []string{"status"},
+		},
+		"canonical socket --agent": {
+			useLegacy: false,
+			args:      []string{"--agent", "status"},
+			wantAgent: true,
+		},
+		"legacy socket --agent": {
+			useLegacy: true,
+			args:      []string{"--agent", "status"},
+			wantAgent: true,
+		},
+		"canonical socket --format=json": {
+			useLegacy: false,
+			args:      []string{"status", "--format=json"},
+			wantJSON:  true,
+		},
+		"legacy socket --format=json": {
+			useLegacy: true,
+			args:      []string{"status", "--format=json"},
+			wantJSON:  true,
+		},
 	}
 
 	for hint, c := range cases {
@@ -1004,21 +1267,47 @@ func TestRunStatus_symlinkAndLegacySocket(t *testing.T) {
 				t.Fatalf("NewInvocationState: %v", err)
 			}
 			sock := invLink.SocketPath()
+			wantHash := invLink.FsHash
 			if c.useLegacy {
 				sock = invLink.LegacySocketPath()
+				wantHash = invLink.LegacyFsHash()
 			}
 			startMockAlphaState(t, sock, &protocol.StateInfo{
-				PID: 4242,
+				PID:    4242,
+				FsHash: wantHash,
 			})
 
 			chdirWithPWD(t, linkRoot)
 			var stdout, stderr bytes.Buffer
 			cmd, _ := buildRootCommand(commandIO{Stdin: nil, Stdout: &stdout, Stderr: &stderr})
-			if err := cmd.ParseAndRun(t.Context(), []string{"--home", home, "status"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
-				t.Fatalf("zordon status (%s): %v (stderr=%q)", hint, err, stderr.String())
+			argv := append([]string{"--home", home}, c.args...)
+			if err := cmd.ParseAndRun(t.Context(), argv, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+				t.Fatalf("zordon %v (%s): %v (stderr=%q)", c.args, hint, err, stderr.String())
 			}
-			if !strings.Contains(stdout.String(), "4242") {
-				t.Errorf("status stdout = %q, want alpha pid 4242", stdout.String())
+			out := stdout.String()
+			switch {
+			case c.wantJSON:
+				var parsed map[string]any
+				if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+					t.Fatalf("status --format=json output is not valid JSON: %v (out=%q)", err, out)
+				}
+				if got := parsed["state"]; got != "running" {
+					t.Errorf("status --format=json state = %v, want running (out=%q)", got, out)
+				}
+				if got := parsed["workspace"]; got != invocation.MainWorkspace {
+					t.Errorf("status --format=json workspace = %v, want %s (out=%q)", got, invocation.MainWorkspace, out)
+				}
+			case c.wantAgent:
+				if !strings.Contains(out, "workspace=main") || !strings.Contains(out, "state=running") {
+					t.Errorf("status --agent stdout = %q, want workspace=main and state=running", out)
+				}
+			default:
+				if !strings.Contains(out, "4242") {
+					t.Errorf("status stdout = %q, want alpha pid 4242", out)
+				}
+				if !strings.Contains(out, "["+wantHash+"]") {
+					t.Errorf("status stdout = %q, want live FsHash [%s]", out, wantHash)
+				}
 			}
 		})
 	}
@@ -1234,6 +1523,1195 @@ func TestReconcileAlpha_reapsLegacySymlinkOrphanAndSparesCanonical(t *testing.T)
 	}
 }
 
+func TestRootCommand_stopCleanDeletedAlphasfile(t *testing.T) {
+	t.Run("running alpha stopped before ErrNoAlphasfile", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		home := t.TempDir()
+		afPath := filepath.Join(root, invocation.AlphasfileName)
+		mustWrite(t, afPath, "sysenv = []\n")
+
+		inv := startLeafInvocation(t, root, home)
+		alpha := startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+
+		if err := zfs.RemoveIfPresent(afPath); err != nil {
+			t.Fatalf("RemoveIfPresent: %v", err)
+		}
+		chdirWithPWD(t, root)
+
+		stderr, err := execZordonStop(t, home, "--clean")
+		if !errors.Is(err, invocation.ErrNoAlphasfile) {
+			t.Fatalf("zordon stop --clean error = %v, want %v (stderr=%q)", err, invocation.ErrNoAlphasfile, stderr)
+		}
+		if ops := alpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+			t.Fatalf("alpha ops = %v, want [%s] before clean phase failed", ops, protocol.OpShutdown)
+		}
+	})
+
+	cases := map[string]struct {
+		withMainState bool
+	}{
+		"not running without workspaces/main": {withMainState: false},
+		"not running with workspaces/main":    {withMainState: true},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			withShortTmpDir(t)
+			root := t.TempDir()
+			home := t.TempDir()
+			if c.withMainState {
+				mustDir(t, filepath.Join(root, invocation.WorkspacesDirName, invocation.MainWorkspace))
+			}
+			chdirWithPWD(t, root)
+
+			stderr, err := execZordonStop(t, home, "--clean")
+			if !errors.Is(err, invocation.ErrNoAlphasfile) {
+				t.Fatalf("zordon stop --clean (%s) error = %v, want %v (stderr=%q)", hint, err, invocation.ErrNoAlphasfile, stderr)
+			}
+		})
+	}
+}
+
+func TestRootCommand_stopStaleSocketFile(t *testing.T) {
+	withShortTmpDir(t)
+	root := t.TempDir()
+	home := t.TempDir()
+	afPath := filepath.Join(root, invocation.AlphasfileName)
+	mustWrite(t, afPath, "sysenv = []\n")
+
+	inv := startLeafInvocation(t, root, home)
+	createStaleSocket(t, inv.SocketPath())
+
+	mustWrite(t, afPath, `broken {{{`)
+	chdirWithPWD(t, root)
+
+	stderr, err := execZordonStop(t, home)
+	if err != nil {
+		t.Fatalf("zordon stop on stale socket: %v (stderr=%q)", err, stderr)
+	}
+	if !strings.Contains(stderr, "alpha is not running") {
+		t.Errorf("stderr = %q, want %q", stderr, "alpha is not running")
+	}
+}
+
+func TestRootCommand_staleCanonicalSocketFallsBackToLiveLegacySocket(t *testing.T) {
+	withShortTmpDir(t)
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	home := filepath.Join(base, "home")
+	mustDir(t, home)
+
+	realRoot := filepath.Join(base, "real-proj")
+	mustDir(t, realRoot)
+	afPath := filepath.Join(realRoot, invocation.AlphasfileName)
+	mustWrite(t, afPath, "sysenv = []\n")
+
+	linkRoot := filepath.Join(base, "link-proj")
+	if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	chdirWithPWD(t, linkRoot)
+	kc := zlock.NewGlobalKeychain(home)
+	fed, err := NewFederationState(home, kc)
+	if err != nil {
+		t.Fatalf("NewFederationState: %v", err)
+	}
+	lvl := fed.Levels()[0]
+	lvl.isLeaf = false
+	inv := lvl.Invocation()
+	legacySock := inv.LegacySocketPath()
+	if legacySock == "" {
+		t.Fatal("expected non-empty LegacySocketPath")
+	}
+
+	createStaleSocket(t, inv.SocketPath())
+	cfgHash := lvl.ConfigHash([]byte("null"))
+	legacyAlpha := startMockAlphaState(t, legacySock, &protocol.StateInfo{
+		PID:     6161,
+		FsHash:  inv.LegacyFsHash(),
+		CfgHash: cfgHash,
+	})
+
+	running, err := workspaceAlphaRunning(inv, zlock.GlobalKeychain{})
+	if err != nil || !running {
+		t.Fatalf("workspaceAlphaRunning = (%v, %v), want (true, nil)", running, err)
+	}
+
+	_, _, old, oldSock, reused, err := resolveLevel(t.Context(), lvl, cfgHash, nil, alphasfile.TestConfig{}, zlock.GlobalKeychain{})
+	if err != nil {
+		t.Fatalf("resolveLevel: %v", err)
+	}
+	if !reused || old == nil || old.PID != 6161 || oldSock != legacySock {
+		t.Fatalf("resolveLevel = (reused=%v, old=%+v, oldSock=%q), want reused=true PID=6161 oldSock=%q", reused, old, oldSock, legacySock)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd, _ := buildRootCommand(commandIO{Stdin: nil, Stdout: &stdout, Stderr: &stderr})
+	if err := cmd.ParseAndRun(t.Context(), []string{"--home", home, "status"}, ff.WithEnvVarPrefix("ZORDON")); err != nil {
+		t.Fatalf("zordon status: %v (stderr=%q)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "6161") {
+		t.Errorf("status stdout = %q, want PID 6161", stdout.String())
+	}
+
+	mustWrite(t, afPath, `broken {{{`)
+	stopStderr, err := execZordonStop(t, home)
+	if err != nil {
+		t.Fatalf("zordon stop: %v (stderr=%q)", err, stopStderr)
+	}
+	ops := legacyAlpha.receivedOps()
+	if len(ops) == 0 || ops[len(ops)-1] != protocol.OpShutdown {
+		t.Fatalf("legacy alpha ops = %v, want trailing %s", ops, protocol.OpShutdown)
+	}
+}
+
+func TestRootCommand_stopSocketSecurityAndTimeoutErrors(t *testing.T) {
+	t.Run("regular file at alpha.sock fails closed", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+		inv := startLeafInvocation(t, root, home)
+		if err := zfs.EnsurePrivateDir(filepath.Dir(inv.SocketPath())); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		mustWrite(t, inv.SocketPath(), "not-a-socket")
+		chdirWithPWD(t, root)
+
+		stderr, err := execZordonStop(t, home)
+		if err == nil {
+			t.Fatalf("zordon stop on regular file succeeded, want error (stderr=%q)", stderr)
+		}
+		if strings.Contains(stderr, "alpha is not running") {
+			t.Errorf("stderr = %q, must not report alpha is not running", stderr)
+		}
+	})
+
+	t.Run("symlink at alpha.sock fails closed", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+		inv := startLeafInvocation(t, root, home)
+		sockDir := filepath.Dir(inv.SocketPath())
+		if err := zfs.EnsurePrivateDir(sockDir); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		target := filepath.Join(sockDir, "other.sock")
+		mustWrite(t, target, "target")
+		if err := zfs.Symlink(target, inv.SocketPath()); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		chdirWithPWD(t, root)
+
+		stderr, err := execZordonStop(t, home)
+		if err == nil {
+			t.Fatalf("zordon stop on symlink socket succeeded, want error (stderr=%q)", stderr)
+		}
+		if strings.Contains(stderr, "alpha is not running") {
+			t.Errorf("stderr = %q, must not report alpha is not running", stderr)
+		}
+	})
+
+	t.Run("wedged alpha past ctx deadline returns timeout error", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+
+		inv := startLeafInvocation(t, root, home)
+		startWedgedMockAlpha(t, inv.SocketPath())
+		chdirWithPWD(t, root)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		stderr, err := execZordonStopWith(ctx, t, []string{"--home", home}, nil)
+		if err == nil {
+			t.Fatalf("zordon stop on wedged alpha succeeded, want timeout error (stderr=%q)", stderr)
+		}
+		if control.IsNotRunning(err) {
+			t.Fatalf("IsNotRunning(%v) = true, want false for wedged alpha", err)
+		}
+		netErr, isNetErr := errors.AsType[net.Error](err)
+		if !errors.Is(err, context.DeadlineExceeded) && (!isNetErr || !netErr.Timeout()) {
+			t.Fatalf("zordon stop on wedged alpha error = %v, want timeout or %v (stderr=%q)", err, context.DeadlineExceeded, stderr)
+		}
+		if strings.Contains(stderr, "alpha is not running") {
+			t.Errorf("stderr = %q, must not report alpha is not running", stderr)
+		}
+	})
+}
+
+func TestRootCommand_stopDeletedAlphasfileBoundaryCases(t *testing.T) {
+	t.Run("fail-closed src/workspaces/foo with deleted root Alphasfile does not stop root", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		home := t.TempDir()
+		afPath := filepath.Join(root, invocation.AlphasfileName)
+		mustWrite(t, afPath, "sysenv = []\n")
+
+		mainInv := startLeafInvocation(t, root, home)
+		mainAlpha := startMockAlpha(t, mainInv.SocketPath(), protocol.Response{OK: true})
+
+		if err := zfs.RemoveIfPresent(afPath); err != nil {
+			t.Fatalf("RemoveIfPresent: %v", err)
+		}
+		stopDir := filepath.Join(root, "src", invocation.WorkspacesDirName, "foo")
+		mustDir(t, stopDir)
+		chdirWithPWD(t, stopDir)
+
+		stderr, err := execZordonStop(t, home)
+		if err != nil {
+			t.Fatalf("zordon stop: %v (stderr=%q)", err, stderr)
+		}
+		if !strings.Contains(stderr, "alpha is not running") {
+			t.Errorf("stderr = %q, want %q", stderr, "alpha is not running")
+		}
+		if ops := mainAlpha.receivedOps(); len(ops) != 0 {
+			t.Fatalf("root main alpha ops = %v, want none (must halt fail-closed at src/workspaces/foo)", ops)
+		}
+	})
+
+	t.Run("deleted Alphasfile from sub/deep with workspaces/main present vs absent", func(t *testing.T) {
+		cases := map[string]struct {
+			withMainDir bool
+			running     bool
+			wantErr     error
+			wantLog     string
+		}{
+			"workspaces/main present and stopped": {
+				withMainDir: true,
+				running:     false,
+				wantLog:     "alpha is not running",
+			},
+			"workspaces/main absent and stopped": {
+				withMainDir: false,
+				running:     false,
+				wantErr:     invocation.ErrNoAlphasfile,
+			},
+			"workspaces/main present and running": {
+				withMainDir: true,
+				running:     true,
+				wantLog:     "shutdown requested (workspace=main)",
+			},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				withShortTmpDir(t)
+				root := t.TempDir()
+				home := t.TempDir()
+				afPath := filepath.Join(root, invocation.AlphasfileName)
+				mustWrite(t, afPath, "sysenv = []\n")
+
+				var alpha *mockAlpha
+				if c.running {
+					inv := startLeafInvocation(t, root, home)
+					alpha = startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+				}
+				if c.withMainDir {
+					mustDir(t, filepath.Join(root, invocation.WorkspacesDirName, invocation.MainWorkspace))
+				}
+				if err := zfs.RemoveIfPresent(afPath); err != nil {
+					t.Fatalf("RemoveIfPresent: %v", err)
+				}
+				deep := filepath.Join(root, "sub", "deep")
+				mustDir(t, deep)
+				chdirWithPWD(t, deep)
+
+				stderr, err := execZordonStop(t, home)
+				if c.wantErr != nil {
+					if !errors.Is(err, c.wantErr) {
+						t.Fatalf("zordon stop error = %v, want %v", err, c.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("zordon stop: %v (stderr=%q)", err, stderr)
+				}
+				if !strings.Contains(stderr, c.wantLog) {
+					t.Errorf("stderr = %q, want %q", stderr, c.wantLog)
+				}
+				if alpha != nil {
+					if ops := alpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+						t.Fatalf("alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("enclosed in valid main Alphasfile, child workspaces/feat explicit markers halt without stopping parent", func(t *testing.T) {
+		cases := map[string]struct {
+			markerKind string // "alpha.log", "alpha.lock", "sibling-main"
+		}{
+			"alpha.log marker":        {markerKind: "alpha.log"},
+			"alpha.lock marker":       {markerKind: "alpha.lock"},
+			"sibling workspaces/main": {markerKind: "sibling-main"},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				withShortTmpDir(t)
+				parent := t.TempDir()
+				home := t.TempDir()
+				mustWrite(t, filepath.Join(parent, invocation.AlphasfileName), "sysenv = []\n")
+
+				parentInv := startLeafInvocation(t, parent, home)
+				parentAlpha := startMockAlpha(t, parentInv.SocketPath(), protocol.Response{OK: true})
+
+				child := filepath.Join(parent, "child")
+				feat := filepath.Join(child, invocation.WorkspacesDirName, "feat")
+				stopDir := filepath.Join(feat, "src", "api")
+				mustDir(t, stopDir)
+
+				switch c.markerKind {
+				case "alpha.log":
+					mustWrite(t, filepath.Join(feat, "alpha.log"), "")
+				case "alpha.lock":
+					mustWrite(t, filepath.Join(feat, "alpha.lock"), "")
+				case "sibling-main":
+					mustDir(t, filepath.Join(child, invocation.WorkspacesDirName, invocation.MainWorkspace))
+				}
+
+				chdirWithPWD(t, stopDir)
+				stderr, err := execZordonStop(t, home)
+				if err != nil {
+					t.Fatalf("zordon stop (%s): %v (stderr=%q)", hint, err, stderr)
+				}
+				if !strings.Contains(stderr, "alpha is not running") {
+					t.Errorf("stderr = %q, want %q", stderr, "alpha is not running")
+				}
+				if ops := parentAlpha.receivedOps(); len(ops) != 0 {
+					t.Fatalf("parent alpha ops = %v, want none", ops)
+				}
+			})
+		}
+	})
+}
+
+func TestRootCommand_stopSymlinkPermutations(t *testing.T) {
+	t.Run("explicit symlinked TMPDIR, symlinked parent, chained symlinks, and unset PWD", func(t *testing.T) {
+		cases := map[string]struct {
+			mode       string // "symlink-tmpdir", "symlink-parent", "chained-links", "unset-pwd", "symlink-workspaces"
+			afterStart string // "broken", "deleted"
+			wantWS     string
+		}{
+			"symlinked TMPDIR broken": {
+				mode:       "symlink-tmpdir",
+				afterStart: "broken",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"symlinked TMPDIR deleted": {
+				mode:       "symlink-tmpdir",
+				afterStart: "deleted",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"symlinked parent dir broken": {
+				mode:       "symlink-parent",
+				afterStart: "broken",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"symlinked parent dir deleted": {
+				mode:       "symlink-parent",
+				afterStart: "deleted",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"chained symlinks broken": {
+				mode:       "chained-links",
+				afterStart: "broken",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"chained symlinks deleted": {
+				mode:       "chained-links",
+				afterStart: "deleted",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"unset PWD from symlink broken": {
+				mode:       "unset-pwd",
+				afterStart: "broken",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"unset PWD from symlink deleted": {
+				mode:       "unset-pwd",
+				afterStart: "deleted",
+				wantWS:     invocation.MainWorkspace,
+			},
+			"symlinked workspaces dir broken": {
+				mode:       "symlink-workspaces",
+				afterStart: "broken",
+				wantWS:     "feat",
+			},
+			"symlinked workspaces dir deleted": {
+				mode:       "symlink-workspaces",
+				afterStart: "deleted",
+				wantWS:     "feat",
+			},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				shortTmp := withShortTmpDir(t)
+				if c.mode == "symlink-tmpdir" {
+					realTmp := filepath.Join(shortTmp, "r")
+					linkTmp := filepath.Join(shortTmp, "l")
+					if err := zfs.EnsurePrivateDir(realTmp); err != nil {
+						t.Fatalf("EnsurePrivateDir: %v", err)
+					}
+					if err := zfs.Symlink(realTmp, linkTmp); err != nil {
+						t.Fatalf("Symlink(TMPDIR): %v", err)
+					}
+					t.Setenv("TMPDIR", linkTmp)
+				}
+
+				base, err := zfs.EvalExisting(t.TempDir())
+				if err != nil {
+					t.Fatalf("EvalExisting: %v", err)
+				}
+				home := filepath.Join(base, "home")
+				mustDir(t, home)
+
+				realParent := filepath.Join(base, "real-parent")
+				realRoot := filepath.Join(realParent, "proj")
+				mustDir(t, realRoot)
+				afPath := filepath.Join(realRoot, invocation.AlphasfileName)
+				mustWrite(t, afPath, "sysenv = []\n")
+
+				startDir := realRoot
+				stopDir := realRoot
+				unsetPWD := false
+
+				switch c.mode {
+				case "symlink-tmpdir":
+					linkRoot := filepath.Join(base, "link-proj")
+					if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+						t.Fatalf("Symlink: %v", err)
+					}
+					stopDir = linkRoot
+				case "symlink-parent":
+					linkParent := filepath.Join(base, "link-parent")
+					if err := zfs.Symlink(realParent, linkParent); err != nil {
+						t.Fatalf("Symlink: %v", err)
+					}
+					stopDir = filepath.Join(linkParent, "proj")
+				case "chained-links":
+					link1 := filepath.Join(base, "link1")
+					link2 := filepath.Join(base, "link2")
+					if err := zfs.Symlink(realRoot, link1); err != nil {
+						t.Fatalf("Symlink(link1): %v", err)
+					}
+					if err := zfs.Symlink(link1, link2); err != nil {
+						t.Fatalf("Symlink(link2): %v", err)
+					}
+					stopDir = link2
+				case "unset-pwd":
+					linkRoot := filepath.Join(base, "link-proj")
+					if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+						t.Fatalf("Symlink: %v", err)
+					}
+					stopDir = linkRoot
+					unsetPWD = true
+				case "symlink-workspaces":
+					fastDisk := filepath.Join(base, "fast-disk")
+					mustDir(t, fastDisk)
+					if err := zfs.Symlink(fastDisk, filepath.Join(realRoot, invocation.WorkspacesDirName)); err != nil {
+						t.Fatalf("Symlink(workspaces): %v", err)
+					}
+					wsDir := filepath.Join(realRoot, invocation.WorkspacesDirName, "feat")
+					mustDir(t, wsDir)
+					mustWrite(t, filepath.Join(wsDir, invocation.WorkspaceMarker), "")
+					startDir = wsDir
+					stopDir = wsDir
+				}
+
+				inv := startLeafInvocationWithPWD(t, startDir, home)
+				alpha := startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+
+				switch c.afterStart {
+				case "broken":
+					mustWrite(t, afPath, `broken {{{`)
+				case "deleted":
+					if err := zfs.RemoveIfPresent(afPath); err != nil {
+						t.Fatalf("RemoveIfPresent: %v", err)
+					}
+				}
+
+				if unsetPWD {
+					t.Chdir(stopDir)
+					t.Setenv("PWD", "")
+				} else {
+					chdirWithPWD(t, stopDir)
+				}
+
+				stderr, err := execZordonStop(t, home)
+				if err != nil {
+					t.Fatalf("zordon stop (%s): %v (stderr=%q)", hint, err, stderr)
+				}
+				if ops := alpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+					t.Fatalf("alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+				}
+				wantLog := "shutdown requested (workspace=" + c.wantWS + ")"
+				if !strings.Contains(stderr, wantLog) {
+					t.Errorf("stderr = %q, want %q", stderr, wantLog)
+				}
+			})
+		}
+	})
+
+	t.Run("escaping symlinked workspaces/feat rejected with ErrPathEscape", func(t *testing.T) {
+		withShortTmpDir(t)
+		root := t.TempDir()
+		outside := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		wsDir := filepath.Join(root, invocation.WorkspacesDirName)
+		mustDir(t, wsDir)
+		evil := filepath.Join(wsDir, "feat")
+		if err := zfs.Symlink(outside, evil); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		chdirWithPWD(t, evil)
+
+		_, err := execZordonStop(t, home)
+		if !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("zordon stop in escaping workspaces/feat error = %v, want %v", err, zfs.ErrPathEscape)
+		}
+	})
+}
+
+func TestRootCommand_stopAgentAndHumanFormatting(t *testing.T) {
+	cases := map[string]struct {
+		agent        bool
+		running      bool
+		alphaErr     string
+		wantErrText  string
+		wantContains string
+		wantPrefix   string
+	}{
+		"human running": {
+			agent:        false,
+			running:      true,
+			wantContains: "[INFO ] - shutdown requested (workspace=main)",
+			wantPrefix:   "[",
+		},
+		"agent running": {
+			agent:        true,
+			running:      true,
+			wantContains: " alpha INFO shutdown requested (workspace=main)",
+		},
+		"human not running": {
+			agent:        false,
+			running:      false,
+			wantContains: "[INFO ] - alpha is not running",
+			wantPrefix:   "[",
+		},
+		"agent not running": {
+			agent:        true,
+			running:      false,
+			wantContains: " zordon INFO alpha is not running",
+		},
+		"human alpha error": {
+			agent:       false,
+			running:     true,
+			alphaErr:    "busy",
+			wantErrText: "alpha: busy",
+		},
+		"agent alpha error": {
+			agent:       true,
+			running:     true,
+			alphaErr:    "busy",
+			wantErrText: "alpha: busy",
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			withShortTmpDir(t)
+			root := t.TempDir()
+			home := t.TempDir()
+			afPath := filepath.Join(root, invocation.AlphasfileName)
+			mustWrite(t, afPath, "sysenv = []\n")
+
+			if c.running {
+				inv := startLeafInvocation(t, root, home)
+				resp := protocol.Response{OK: true}
+				if c.alphaErr != "" {
+					resp = protocol.Response{Error: c.alphaErr}
+				}
+				startMockAlpha(t, inv.SocketPath(), resp)
+			}
+			mustWrite(t, afPath, `broken {{{`)
+			chdirWithPWD(t, root)
+
+			rootArgs := []string{"--home", home}
+			if c.agent {
+				rootArgs = append(rootArgs, "--agent")
+			}
+			stderr, err := execZordonStopWith(t.Context(), t, rootArgs, nil)
+			if c.wantErrText != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErrText) {
+					t.Fatalf("error = %v, want substring %q", err, c.wantErrText)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("zordon stop (%s): %v (stderr=%q)", hint, err, stderr)
+			}
+			if !strings.Contains(stderr, c.wantContains) {
+				t.Errorf("stderr = %q, want substring %q", stderr, c.wantContains)
+			}
+			if c.wantPrefix != "" && !strings.HasPrefix(stderr, c.wantPrefix) {
+				t.Errorf("stderr = %q, want prefix %q", stderr, c.wantPrefix)
+			}
+			if c.agent && strings.HasPrefix(stderr, "[") {
+				t.Errorf("agent stderr = %q, must not start with human timestamp bracket", stderr)
+			}
+		})
+	}
+}
+
+func TestRootCommand_stopUnusualAlphasfileEntries(t *testing.T) {
+	cases := map[string]struct {
+		entryKind string // "dir", "empty", "dangling-symlink", "valid-symlink"
+	}{
+		"directory named Alphasfile": {entryKind: "dir"},
+		"empty 0-byte Alphasfile":    {entryKind: "empty"},
+		"dangling symlink":           {entryKind: "dangling-symlink"},
+		"valid symlink to broken":    {entryKind: "valid-symlink"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			withShortTmpDir(t)
+			root := t.TempDir()
+			home := t.TempDir()
+			afPath := filepath.Join(root, invocation.AlphasfileName)
+			mustWrite(t, afPath, "sysenv = []\n")
+
+			inv := startLeafInvocation(t, root, home)
+			alpha := startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+
+			if err := zfs.RemoveIfPresent(afPath); err != nil {
+				t.Fatalf("RemoveIfPresent: %v", err)
+			}
+			switch c.entryKind {
+			case "dir":
+				mustDir(t, afPath)
+			case "empty":
+				mustWrite(t, afPath, "")
+			case "dangling-symlink":
+				if err := zfs.Symlink(filepath.Join(root, "does-not-exist"), afPath); err != nil {
+					t.Fatalf("Symlink(dangling): %v", err)
+				}
+			case "valid-symlink":
+				target := filepath.Join(root, "Alphasfile.broken")
+				mustWrite(t, target, `service "go" "api" { broken`)
+				if err := zfs.Symlink(target, afPath); err != nil {
+					t.Fatalf("Symlink(valid): %v", err)
+				}
+			}
+
+			chdirWithPWD(t, root)
+			stderr, err := execZordonStop(t, home)
+			if err != nil {
+				t.Fatalf("zordon stop (%s): %v (stderr=%q)", hint, err, stderr)
+			}
+			if ops := alpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+				t.Fatalf("alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+			}
+			if !strings.Contains(stderr, "shutdown requested (workspace=main)") {
+				t.Errorf("stderr = %q, want shutdown requested (workspace=main)", stderr)
+			}
+		})
+	}
+}
+
+func TestReconcileAlpha_shutsDownLegacySocketAndWaitsBothSockets(t *testing.T) {
+	t.Run("sends OpShutdown to legacy socket and waits for both sockets", func(t *testing.T) {
+		withShortTmpDir(t)
+		base, err := zfs.EvalExisting(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalExisting: %v", err)
+		}
+		home := filepath.Join(base, "home")
+		mustDir(t, home)
+
+		realRoot := filepath.Join(base, "real-proj")
+		mustDir(t, realRoot)
+		mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+		linkRoot := filepath.Join(base, "link-proj")
+		if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		chdirWithPWD(t, linkRoot)
+		kc := zlock.NewGlobalKeychain(home)
+		fed, err := NewFederationState(home, kc)
+		if err != nil {
+			t.Fatalf("NewFederationState: %v", err)
+		}
+		lvl := fed.Levels()[0]
+		inv := lvl.Invocation()
+		legacySock := inv.LegacySocketPath()
+		if legacySock == "" {
+			t.Fatal("expected non-empty LegacySocketPath")
+		}
+
+		legacyAlpha := startShutdownClosingMockAlpha(t, legacySock)
+		canonicalAlpha := startClosableMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			canonicalAlpha.close()
+		}()
+
+		var logBuf bytes.Buffer
+		cfg := startConfig{
+			alphaBin:   filepath.Join(base, "nonexistent-alpha-bin"),
+			zordonHome: home,
+			kc:         kc,
+			timeout:    2 * time.Second,
+		}
+		_, err = reconcileAlpha(t.Context(), lvl, &alphasfile.Alphasfile{}, nil, &protocol.StateInfo{PID: 999999}, legacySock, nil, nil, cfg, zlog.New(&logBuf, false))
+		if err == nil {
+			t.Fatal("reconcileAlpha succeeded with nonexistent alpha binary, want spawn error")
+		}
+		if strings.Contains(err.Error(), "waiting for old alpha to exit") {
+			t.Fatalf("reconcileAlpha failed during waitAlphaGone: %v", err)
+		}
+		if ops := legacyAlpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+			t.Fatalf("legacy alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+		}
+		if ops := canonicalAlpha.receivedOps(); len(ops) != 0 {
+			t.Fatalf("canonical alpha ops = %v, want none (OpShutdown must go to oldSock)", ops)
+		}
+	})
+
+	t.Run("waits on canonical socket after legacy closes", func(t *testing.T) {
+		withShortTmpDir(t)
+		base, err := zfs.EvalExisting(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalExisting: %v", err)
+		}
+		home := filepath.Join(base, "home")
+		mustDir(t, home)
+
+		realRoot := filepath.Join(base, "real-proj")
+		mustDir(t, realRoot)
+		mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+		linkRoot := filepath.Join(base, "link-proj")
+		if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		chdirWithPWD(t, linkRoot)
+		kc := zlock.NewGlobalKeychain(home)
+		fed, err := NewFederationState(home, kc)
+		if err != nil {
+			t.Fatalf("NewFederationState: %v", err)
+		}
+		lvl := fed.Levels()[0]
+		inv := lvl.Invocation()
+		legacySock := inv.LegacySocketPath()
+
+		legacyAlpha := startShutdownClosingMockAlpha(t, legacySock)
+		startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+
+		var logBuf bytes.Buffer
+		cfg := startConfig{
+			alphaBin:   filepath.Join(base, "nonexistent-alpha-bin"),
+			zordonHome: home,
+			kc:         kc,
+			timeout:    200 * time.Millisecond,
+		}
+		_, err = reconcileAlpha(t.Context(), lvl, &alphasfile.Alphasfile{}, nil, &protocol.StateInfo{PID: 999999}, legacySock, nil, nil, cfg, zlog.New(&logBuf, false))
+		if err == nil || !strings.Contains(err.Error(), "waiting for old alpha to exit") {
+			t.Fatalf("reconcileAlpha error = %v, want waiting for old alpha to exit", err)
+		}
+		if ops := legacyAlpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+			t.Fatalf("legacy alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+		}
+	})
+}
+
+func TestReconcileAlpha_crossPathLockedAlphaActionableError(t *testing.T) {
+	withShortTmpDir(t)
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	home := filepath.Join(base, "home")
+	mustDir(t, home)
+
+	realRoot := filepath.Join(base, "real-proj")
+	mustDir(t, realRoot)
+	mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+
+	chdirWithPWD(t, realRoot)
+	kc := zlock.NewGlobalKeychain(home)
+	fed, err := NewFederationState(home, kc)
+	if err != nil {
+		t.Fatalf("NewFederationState: %v", err)
+	}
+	lvl := fed.Levels()[0]
+
+	unlockAlpha, err := lvl.Keychain().LockAlpha(t.Context())
+	if err != nil {
+		t.Fatalf("LockAlpha: %v", err)
+	}
+	defer unlockAlpha()
+
+	var logBuf bytes.Buffer
+	cfg := startConfig{
+		alphaBin:   filepath.Join(base, "nonexistent-alpha-bin"),
+		zordonHome: home,
+		kc:         kc,
+		timeout:    15 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = reconcileAlpha(ctx, lvl, &alphasfile.Alphasfile{}, nil, nil, "", nil, nil, cfg, zlog.New(&logBuf, false))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("reconcileAlpha with locked alpha.lock and old==nil succeeded, want actionable lock error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("reconcileAlpha took %v, want return near 150ms context deadline", elapsed)
+	}
+	wantPID := fmt.Sprintf("alpha lock is held by pid=%d", syscall.Getpid())
+	if !strings.Contains(err.Error(), wantPID) {
+		t.Errorf("error = %q, want substring %q", err.Error(), wantPID)
+	}
+	if !strings.Contains(err.Error(), "different symlink path") {
+		t.Errorf("error = %q, want actionable symlink-path hint", err.Error())
+	}
+}
+
+func TestWaitUnreachableAlphaLock_waitsForDrainingAlphaRelease(t *testing.T) {
+	withShortTmpDir(t)
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	home := filepath.Join(base, "home")
+	mustDir(t, home)
+
+	realRoot := filepath.Join(base, "real-proj")
+	mustDir(t, realRoot)
+	mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+
+	chdirWithPWD(t, realRoot)
+	kc := zlock.NewGlobalKeychain(home)
+	fed, err := NewFederationState(home, kc)
+	if err != nil {
+		t.Fatalf("NewFederationState: %v", err)
+	}
+	lvl := fed.Levels()[0]
+
+	unlockAlpha, err := lvl.Keychain().LockAlpha(t.Context())
+	if err != nil {
+		t.Fatalf("LockAlpha: %v", err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(unlockAlpha) }
+	t.Cleanup(release)
+
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		release()
+		close(released)
+	}()
+
+	var logBuf bytes.Buffer
+	start := time.Now()
+	if err := waitUnreachableAlphaLock(t.Context(), lvl, lvl.Invocation().SocketPath(), 3*time.Second, zlog.New(&logBuf, false)); err != nil {
+		t.Fatalf("waitUnreachableAlphaLock returned error while draining alpha released lock: %v", err)
+	}
+	<-released
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+		t.Fatalf("waitUnreachableAlphaLock returned after %v, expected to wait for lock release", elapsed)
+	}
+}
+
+func TestRunClean_legacySymlinkSocket(t *testing.T) {
+	t.Run("waitStopped=false refuses running legacy alpha", func(t *testing.T) {
+		withShortTmpDir(t)
+		base, err := zfs.EvalExisting(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalExisting: %v", err)
+		}
+		home := filepath.Join(base, "home")
+		mustDir(t, home)
+
+		realRoot := filepath.Join(base, "real-proj")
+		mustDir(t, realRoot)
+		mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+		linkRoot := filepath.Join(base, "link-proj")
+		if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		invLink, err := invocation.NewInvocationState(linkRoot)
+		if err != nil {
+			t.Fatalf("NewInvocationState: %v", err)
+		}
+		startMockAlphaState(t, invLink.LegacySocketPath(), &protocol.StateInfo{PID: 4321})
+
+		chdirWithPWD(t, linkRoot)
+		var logBuf bytes.Buffer
+		err = runClean(t.Context(), zlog.New(&logBuf, false), filepath.Join(base, "nonexistent-alpha-bin"), "", 2*time.Second, false, false, false, home, zlock.NewGlobalKeychain(home), "", 0, alphasfile.TestConfig{})
+		if err == nil || !strings.Contains(err.Error(), "alpha is running (pid=4321)") {
+			t.Fatalf("runClean(waitStopped=false) error = %v, want alpha is running (pid=4321)", err)
+		}
+	})
+
+	t.Run("waitStopped=true waits on legacy and canonical sockets then enters cleanLeaf", func(t *testing.T) {
+		withShortTmpDir(t)
+		base, err := zfs.EvalExisting(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalExisting: %v", err)
+		}
+		home := filepath.Join(base, "home")
+		mustDir(t, home)
+
+		realRoot := filepath.Join(base, "real-proj")
+		mustDir(t, realRoot)
+		mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+		linkRoot := filepath.Join(base, "link-proj")
+		if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		invLink, err := invocation.NewInvocationState(linkRoot)
+		if err != nil {
+			t.Fatalf("NewInvocationState: %v", err)
+		}
+		legacyAlpha := startClosableMockAlphaState(t, invLink.LegacySocketPath(), &protocol.StateInfo{PID: 999999})
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			legacyAlpha.close()
+		}()
+
+		chdirWithPWD(t, linkRoot)
+		var logBuf bytes.Buffer
+		err = runClean(t.Context(), zlog.New(&logBuf, false), filepath.Join(base, "nonexistent-alpha-bin"), "", 2*time.Second, false, false, true, home, zlock.NewGlobalKeychain(home), "", 0, alphasfile.TestConfig{})
+		if err == nil {
+			t.Fatal("runClean with nonexistent alpha binary succeeded, want spawn error")
+		}
+		if strings.Contains(err.Error(), "waiting for alpha to stop before clean") {
+			t.Fatalf("runClean failed during waitAlphaGone: %v", err)
+		}
+	})
+
+	t.Run("waitStopped=true waits on canonical socket after legacy closes", func(t *testing.T) {
+		withShortTmpDir(t)
+		base, err := zfs.EvalExisting(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalExisting: %v", err)
+		}
+		home := filepath.Join(base, "home")
+		mustDir(t, home)
+
+		realRoot := filepath.Join(base, "real-proj")
+		mustDir(t, realRoot)
+		mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+		linkRoot := filepath.Join(base, "link-proj")
+		if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		invLink, err := invocation.NewInvocationState(linkRoot)
+		if err != nil {
+			t.Fatalf("NewInvocationState: %v", err)
+		}
+		legacyAlpha := startClosableMockAlphaState(t, invLink.LegacySocketPath(), &protocol.StateInfo{PID: 999999})
+		var canonicalStarted sync.Once
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			canonicalStarted.Do(func() {
+				startMockAlpha(t, invLink.SocketPath(), protocol.Response{OK: true})
+			})
+			legacyAlpha.close()
+		}()
+
+		chdirWithPWD(t, linkRoot)
+		var logBuf bytes.Buffer
+		err = runClean(t.Context(), zlog.New(&logBuf, false), filepath.Join(base, "nonexistent-alpha-bin"), "", 250*time.Millisecond, false, false, true, home, zlock.NewGlobalKeychain(home), "", 0, alphasfile.TestConfig{})
+		if err == nil || !strings.Contains(err.Error(), "waiting for alpha to stop before clean") {
+			t.Fatalf("runClean error = %v, want waiting for alpha to stop before clean", err)
+		}
+	})
+}
+
+func TestRunClean_crossPathLockedAlphaActionableError(t *testing.T) {
+	withShortTmpDir(t)
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	home := filepath.Join(base, "home")
+	mustDir(t, home)
+
+	realRoot := filepath.Join(base, "real-proj")
+	mustDir(t, realRoot)
+	mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+
+	chdirWithPWD(t, realRoot)
+	kc := zlock.NewGlobalKeychain(home)
+	fed, err := NewFederationState(home, kc)
+	if err != nil {
+		t.Fatalf("NewFederationState: %v", err)
+	}
+	unlockAlpha, err := fed.Levels()[0].Keychain().LockAlpha(t.Context())
+	if err != nil {
+		t.Fatalf("LockAlpha: %v", err)
+	}
+	defer unlockAlpha()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	start := time.Now()
+	err = runClean(ctx, zlog.New(&logBuf, false), filepath.Join(base, "nonexistent-alpha-bin"), "", 15*time.Second, false, false, false, home, kc, "", 0, alphasfile.TestConfig{})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("runClean with locked alpha.lock and old==nil succeeded, want actionable lock error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("runClean took %v, want return near 250ms context deadline", elapsed)
+	}
+	wantPID := fmt.Sprintf("alpha lock is held by pid=%d", syscall.Getpid())
+	if !strings.Contains(err.Error(), wantPID) {
+		t.Errorf("error = %q, want substring %q", err.Error(), wantPID)
+	}
+	if !strings.Contains(err.Error(), "different symlink path") {
+		t.Errorf("error = %q, want actionable symlink-path hint", err.Error())
+	}
+}
+
+func TestRegisterProvisionTools_legacySocketAndLiveMigration(t *testing.T) {
+	withShortTmpDir(t)
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	home := filepath.Join(base, "home")
+	mustDir(t, home)
+
+	realRoot := filepath.Join(base, "real-proj")
+	mustDir(t, realRoot)
+	mustWrite(t, filepath.Join(realRoot, invocation.AlphasfileName), "sysenv = []\n")
+	linkRoot := filepath.Join(base, "link-proj")
+	if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	invLink, err := invocation.NewInvocationState(linkRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState: %v", err)
+	}
+	legacySock := invLink.LegacySocketPath()
+	canonicalSock := invLink.SocketPath()
+	if legacySock == "" {
+		t.Fatal("expected non-empty LegacySocketPath")
+	}
+
+	provState := &protocol.StateInfo{
+		PID: 7001,
+		Services: []*alphasfile.Service{
+			{
+				Toolchain: "go",
+				Runtime: &alphasfile.RuntimeConfig{
+					Name: "api",
+					Provision: []*alphasfile.ProvisionStep{
+						{Name: "seed", Cmd: "echo seed"},
+					},
+				},
+			},
+		},
+	}
+
+	legacyAlpha := startProvisionMockAlpha(t, legacySock, provState, "from-legacy")
+
+	chdirWithPWD(t, linkRoot)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "zordon-test", Version: "test"}, nil)
+	var logBuf bytes.Buffer
+	registerProvisionTools(t.Context(), srv, zlog.New(&logBuf, false), home, zlock.NewGlobalKeychain(home), alphasfile.TestConfig{})
+
+	ct, st := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(t.Context(), st, nil)
+	if err != nil {
+		t.Fatalf("server Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = serverSession.Close() })
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil)
+	clientSession, err := client.Connect(t.Context(), ct, nil)
+	if err != nil {
+		t.Fatalf("client Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = clientSession.Close() })
+
+	const toolName = "provision__go_api__seed"
+
+	// 1. Only legacy alpha running -> falls back to legacy socket.
+	res, err := clientSession.CallTool(t.Context(), &mcp.CallToolParams{Name: toolName})
+	if err != nil {
+		t.Fatalf("CallTool(legacy): %v", err)
+	}
+	if res.IsError || !strings.Contains(mcpResultText(res), "from-legacy") {
+		t.Fatalf("CallTool(legacy) = (IsError=%v, text=%q), want from-legacy", res.IsError, mcpResultText(res))
+	}
+
+	// 2. Canonical alpha starts alongside legacy -> dials canonical first without restarting MCP.
+	canonicalAlpha := startProvisionMockAlpha(t, canonicalSock, provState, "from-canonical")
+	res, err = clientSession.CallTool(t.Context(), &mcp.CallToolParams{Name: toolName})
+	if err != nil {
+		t.Fatalf("CallTool(both running): %v", err)
+	}
+	if res.IsError || !strings.Contains(mcpResultText(res), "from-canonical") {
+		t.Fatalf("CallTool(both running) = (IsError=%v, text=%q), want from-canonical", res.IsError, mcpResultText(res))
+	}
+
+	// 3. Legacy alpha shuts down -> live migration complete, still reaches canonical without restarting MCP.
+	legacyAlpha.close()
+	res, err = clientSession.CallTool(t.Context(), &mcp.CallToolParams{Name: toolName})
+	if err != nil {
+		t.Fatalf("CallTool(post-migration): %v", err)
+	}
+	if res.IsError || !strings.Contains(mcpResultText(res), "from-canonical") {
+		t.Fatalf("CallTool(post-migration) = (IsError=%v, text=%q), want from-canonical", res.IsError, mcpResultText(res))
+	}
+
+	// 4. Canonical alpha shuts down too -> IsError with actionable not-running message.
+	canonicalAlpha.close()
+	res, err = clientSession.CallTool(t.Context(), &mcp.CallToolParams{Name: toolName})
+	if err != nil {
+		t.Fatalf("CallTool(both stopped): %v", err)
+	}
+	if !res.IsError || !strings.Contains(mcpResultText(res), "alpha is not running for this provision") {
+		t.Fatalf("CallTool(both stopped) = (IsError=%v, text=%q), want IsError not-running", res.IsError, mcpResultText(res))
+	}
+
+	// 5. Security/non-IsNotRunning dial error on canonical socket fails closed immediately.
+	if err := zfs.EnsurePrivateDir(filepath.Dir(canonicalSock)); err != nil {
+		t.Fatalf("EnsurePrivateDir: %v", err)
+	}
+	mustWrite(t, canonicalSock, "not-a-socket")
+	errRes := invokeProvisionTool(t.Context(), invLink.SocketPaths(), "service.go.api.runtime.provision.seed", nil, nil)
+	if !errRes.IsError || !strings.Contains(mcpResultText(errRes), "dial alpha:") {
+		t.Fatalf("invokeProvisionTool(regular file) = (IsError=%v, text=%q), want IsError dial alpha:", errRes.IsError, mcpResultText(errRes))
+	}
+}
+
 func spawnTestSleeper(t *testing.T) (int, <-chan struct{}) {
 	t.Helper()
 	cmd := exec.Command("sleep", "60")
@@ -1256,15 +2734,25 @@ func spawnTestSleeper(t *testing.T) (int, <-chan struct{}) {
 
 func execZordonStop(t *testing.T, home string, extraArgs ...string) (string, error) {
 	t.Helper()
-	var stderr bytes.Buffer
-	cmd, _ := buildRootCommand(commandIO{Stdin: nil, Stdout: io.Discard, Stderr: &stderr})
-	args := make([]string, 0, len(extraArgs)+3)
+	var rootArgs []string
 	if home != "" {
-		args = append(args, "--home", home)
+		rootArgs = append(rootArgs, "--home", home)
 	}
+	return execZordonStopWith(t.Context(), t, rootArgs, extraArgs)
+}
+
+func execZordonStopWith(ctx context.Context, t *testing.T, rootArgs, stopArgs []string) (string, error) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd, _ := buildRootCommand(commandIO{Stdin: nil, Stdout: &stdout, Stderr: &stderr})
+	args := make([]string, 0, len(rootArgs)+1+len(stopArgs))
+	args = append(args, rootArgs...)
 	args = append(args, "stop")
-	args = append(args, extraArgs...)
-	err := cmd.ParseAndRun(t.Context(), args, ff.WithEnvVarPrefix("ZORDON"))
+	args = append(args, stopArgs...)
+	err := cmd.ParseAndRun(ctx, args, ff.WithEnvVarPrefix("ZORDON"))
+	if stdout.Len() != 0 {
+		t.Errorf("zordon stop wrote unexpected stdout: %q", stdout.String())
+	}
 	return stderr.String(), err
 }
 
@@ -1365,4 +2853,197 @@ func startMockAlphaHandler(t *testing.T, sock string, handle func(protocol.Reque
 		wg.Wait()
 	})
 	return m
+}
+
+type closableMockAlpha struct {
+	*mockAlpha
+	closeOnce sync.Once
+	closeFn   func()
+}
+
+func (c *closableMockAlpha) close() {
+	c.closeOnce.Do(c.closeFn)
+}
+
+func startClosableMockAlpha(t *testing.T, sock string, resp protocol.Response) *closableMockAlpha {
+	t.Helper()
+	return startClosableMockAlphaHandler(t, sock, func(protocol.Request) protocol.Response {
+		return resp
+	})
+}
+
+func startClosableMockAlphaState(t *testing.T, sock string, state *protocol.StateInfo) *closableMockAlpha {
+	t.Helper()
+	return startClosableMockAlphaHandler(t, sock, func(req protocol.Request) protocol.Response {
+		if req.Op == protocol.OpState {
+			return protocol.Response{OK: true, State: state}
+		}
+		return protocol.Response{OK: true}
+	})
+}
+
+func startShutdownClosingMockAlpha(t *testing.T, sock string) *closableMockAlpha {
+	t.Helper()
+	ln, err := control.Listen(sock)
+	if err != nil {
+		t.Fatalf("control.Listen(%s): %v", sock, err)
+	}
+	m := &mockAlpha{}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req protocol.Request
+			if err := protocol.NewDecoder(c).Read(&req); err == nil {
+				m.mu.Lock()
+				m.ops = append(m.ops, req.Op)
+				m.mu.Unlock()
+				resp := protocol.Response{OK: true}
+				_ = protocol.NewEncoder(c).Write(&resp)
+				_ = c.Close()
+				if req.Op == protocol.OpShutdown {
+					_ = ln.Close()
+					return
+				}
+				continue
+			}
+			_ = c.Close()
+		}
+	})
+	cm := &closableMockAlpha{
+		mockAlpha: m,
+		closeFn: func() {
+			_ = ln.Close()
+			wg.Wait()
+		},
+	}
+	t.Cleanup(cm.close)
+	return cm
+}
+
+func startClosableMockAlphaHandler(t *testing.T, sock string, handle func(protocol.Request) protocol.Response) *closableMockAlpha {
+	t.Helper()
+	ln, err := control.Listen(sock)
+	if err != nil {
+		t.Fatalf("control.Listen(%s): %v", sock, err)
+	}
+	m := &mockAlpha{}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req protocol.Request
+			if err := protocol.NewDecoder(c).Read(&req); err == nil {
+				m.mu.Lock()
+				m.ops = append(m.ops, req.Op)
+				m.mu.Unlock()
+				resp := handle(req)
+				_ = protocol.NewEncoder(c).Write(&resp)
+			}
+			_ = c.Close()
+		}
+	})
+	cm := &closableMockAlpha{
+		mockAlpha: m,
+		closeFn: func() {
+			_ = ln.Close()
+			wg.Wait()
+		},
+	}
+	t.Cleanup(cm.close)
+	return cm
+}
+
+func startProvisionMockAlpha(t *testing.T, sock string, state *protocol.StateInfo, invokeLine string) *closableMockAlpha {
+	t.Helper()
+	ln, err := control.Listen(sock)
+	if err != nil {
+		t.Fatalf("control.Listen(%s): %v", sock, err)
+	}
+	m := &mockAlpha{}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req protocol.Request
+			if err := protocol.NewDecoder(c).Read(&req); err == nil {
+				m.mu.Lock()
+				m.ops = append(m.ops, req.Op)
+				m.mu.Unlock()
+				enc := protocol.NewEncoder(c)
+				switch req.Op {
+				case protocol.OpState:
+					_ = enc.Write(&protocol.Response{OK: true, State: state})
+				case protocol.OpInvoke:
+					_ = enc.Write(&protocol.Event{Kind: protocol.EventLog, Stream: "stdout", Line: invokeLine})
+					_ = enc.Write(&protocol.Event{Kind: protocol.EventDone})
+				default:
+					_ = enc.Write(&protocol.Response{OK: true})
+				}
+			}
+			_ = c.Close()
+		}
+	})
+	cm := &closableMockAlpha{
+		mockAlpha: m,
+		closeFn: func() {
+			_ = ln.Close()
+			wg.Wait()
+		},
+	}
+	t.Cleanup(cm.close)
+	return cm
+}
+
+func startWedgedMockAlpha(t *testing.T, sock string) {
+	t.Helper()
+	ln, err := control.Listen(sock)
+	if err != nil {
+		t.Fatalf("control.Listen(%s): %v", sock, err)
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() {
+				<-done
+				_ = c.Close()
+			})
+		}
+	})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+		wg.Wait()
+	})
+}
+
+func createStaleSocket(t *testing.T, sock string) {
+	t.Helper()
+	ln, err := control.Listen(sock)
+	if err != nil {
+		t.Fatalf("control.Listen(%s): %v", sock, err)
+	}
+	uln, ok := ln.(*net.UnixListener)
+	if !ok {
+		_ = ln.Close()
+		t.Fatalf("listener type = %T, want *net.UnixListener", ln)
+	}
+	uln.SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		t.Fatalf("Close(%s): %v", sock, err)
+	}
 }

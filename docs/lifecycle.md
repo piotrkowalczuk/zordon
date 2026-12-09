@@ -145,14 +145,12 @@ Idempotent: steady state prompts for nothing. See
 
 ## `zordon stop`
 
-Stops **only the invocation level** (parents are shared infra). `alpha`
-SIGTERMs every child, waits the grace period, SIGKILLs stragglers, then
-unlinks the generated files and exits. `zordon status` reports the
-whole chain regardless.
+Stops **only the invocation level** (parents are shared infra) without loading or parsing `Alphasfile`, so a running leaf `alpha` can still be shut down when the manifest is broken or deleted.
+`alpha` SIGTERMs every child, waits the grace period, SIGKILLs stragglers, then unlinks the generated files and exits.
+`zordon status` reports the whole chain regardless.
 
-`zordon stop --clean` is sugar for `zordon stop` followed by `zordon clean`:
-it brings the stack down, waits for it to actually exit, then runs the
-teardown snippets (see below).
+`zordon stop --clean` runs in two phases: manifest-free `zordon stop` shuts down the running stack first, then `zordon clean` resolves `ZORDON_HOME` and requires a valid `Alphasfile` to run the teardown snippets (see below).
+For resolution order, deleted-`Alphasfile` boundaries, exit codes, and symlink migration details, see [`zordon stop`](reference/stop.md).
 
 ## `zordon clean`
 

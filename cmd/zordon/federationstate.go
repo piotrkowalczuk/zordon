@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -248,6 +249,11 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 			log.Error("zordon", "shutdown %s: %v", lvl.afPath, e)
 		}
 	}
+	if old == nil {
+		if err := waitUnreachableAlphaLock(ctx, lvl, sock, cfg.timeout, log); err != nil {
+			return nil, fmt.Errorf("%s: %w", lvl.afPath, err)
+		}
+	}
 	if err := waitAlphaGone(ctx, lvl.Keychain(), oldSock, oldPID, oldHasLock, cfg.timeout, log); err != nil {
 		return nil, fmt.Errorf("%s: waiting for old alpha to exit: %w", lvl.afPath, err)
 	}
@@ -298,4 +304,50 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 		return nil, fmt.Errorf("%s: %w", lvl.afPath, err)
 	}
 	return sum, nil
+}
+
+// waitUnreachableAlphaLock handles the case where no alpha answered on any of
+// lvl's candidate sockets (old == nil), yet <StateDir>/alpha.lock is held by a
+// live process. A draining alpha legitimately holds alpha.lock while
+// shutdownAll runs, so we wait for timeout (respecting ctx) before returning
+// an actionable error naming the holder PID. Stale/dead PIDs are left to
+// waitAlphaGone so stale-PID diagnostics stay intact.
+func waitUnreachableAlphaLock(ctx context.Context, lvl ChainLevel, sock string, timeout time.Duration, log *zlog.Logger) error {
+	if !zfs.Exists(filepath.Join(lvl.inv.StateDir, "alpha.lock")) {
+		return nil
+	}
+	probeCtx, probeCancel := context.WithCancel(ctx)
+	probeCancel()
+	err := lvl.Keychain().WaitUnlockedAlpha(probeCtx)
+	if err == nil {
+		return nil
+	}
+	lockErr, ok := errors.AsType[*zlock.LockError](err)
+	if !ok || lockErr.HolderPID <= 0 {
+		return nil
+	}
+
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stopLog := startTeardownWaitLog(waitCtx, log)
+	defer stopLog()
+
+	err = lvl.Keychain().WaitUnlockedAlpha(waitCtx)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	if cur, ok := errors.AsType[*zlock.LockError](err); ok && cur.HolderPID > 0 && zfs.ProcessAlive(cur.HolderPID) {
+		return fmt.Errorf(
+			"alpha lock is held by pid=%d, but no alpha is listening on %s (if it was started via a different symlink path before upgrading, stop it from its original path or stop pid=%d): %w",
+			cur.HolderPID, sock, cur.HolderPID, cur,
+		)
+	}
+	return wrapAlphaTeardownErr(err, 0, timeout)
 }

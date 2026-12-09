@@ -44,10 +44,9 @@ arguments / readiness probe that consume them.
 - `fs::service::etc(service.<tc>.<name>)` / `fs::service::var(...)` — a
   **peer's** etc/var dir, the cross-service handle `fs::service::bin` gives
   for bins. Lets one service drop a file straight into another's config dir.
-- `fs::hash()` — short hash identifying this **alpha instance** by its
-  filesystem location (project root + workspace). Stable across edits;
-  distinct per workspace. Handy for collision-free names, e.g.
-  `app.${fs::hash()}.test`.
+- `fs::hash()` — short hash (`sha(realpath(invocation_dir))`) identifying this **alpha instance** by its physical filesystem location (project root or workspace).
+  Stable across edits and shared across symlinks to the same directory; distinct per workspace.
+  Handy for collision-free names, e.g. `app.${fs::hash()}.test`.
 - `cfg::hash()` — short hash of the **manifest** (Alphasfile bytes +
   resolved parent context). Changes whenever the manifest does — what
   federation drift detection compares.

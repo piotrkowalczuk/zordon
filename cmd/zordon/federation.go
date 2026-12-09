@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
@@ -181,17 +182,9 @@ type level struct {
 	tree         *alphasfile.Tree
 	isInvocation bool
 	inv          *invocation.InvocationState
-	sock         string
 	parentCtx    *alphasfile.ParentContext
 	cfgHash      string              // manifest identity: invocation.ConfigHash(bytes, parentJSON)
 	state        *protocol.StateInfo // nil ⇒ not running
-}
-
-func (lv *level) socketPath() string {
-	if lv.sock != "" {
-		return lv.sock
-	}
-	return lv.inv.SocketPath()
 }
 
 // resolveChain walks the chain top-down WITHOUT spawning anything, building
@@ -208,7 +201,6 @@ func resolveChain(ctx context.Context, zordonHome string, kc zlock.GlobalKeychai
 		// re-evaluated from disk.
 		for _, sock := range lv.inv.SocketPaths() {
 			if resp, e := control.Roundtrip(ctx, sock, &protocol.Request{Op: protocol.OpState}); e == nil && resp != nil && resp.State != nil {
-				lv.sock = sock
 				return resp.State, nil
 			}
 		}
@@ -530,6 +522,11 @@ func runClean(ctx context.Context, log *zlog.Logger, alphaBin, alphaLog string, 
 		if old != nil && !waitStopped {
 			return fmt.Errorf("%s: alpha is running (pid=%d); run `zordon stop` first, or `zordon stop --clean`", lvl.Path(), old.PID)
 		}
+		if old == nil && !waitStopped {
+			if err := waitUnreachableAlphaLock(ctx, lvl, inv.SocketPath(), timeout, log); err != nil {
+				return fmt.Errorf("%s: %w", lvl.Path(), err)
+			}
+		}
 		oldPID := 0
 		oldHasLock := false
 		if old != nil {
@@ -690,35 +687,8 @@ func waitAlphaGone(ctx context.Context, kc zlock.WorkspaceKeychain, sock string,
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	start := time.Now()
-	done := make(chan struct{})
-	defer close(done)
-	if log != nil {
-		go func() {
-			timer := time.NewTimer(1 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-done:
-				return
-			case <-waitCtx.Done():
-				return
-			case <-timer.C:
-				log.Warn("zordon", "waiting for old alpha to finish teardown (%s elapsed)", time.Since(start).Round(100*time.Millisecond))
-			}
-			ticker := time.NewTicker(2 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-waitCtx.Done():
-					return
-				case <-ticker.C:
-					log.Warn("zordon", "waiting for old alpha to finish teardown (%s elapsed)", time.Since(start).Round(100*time.Millisecond))
-				}
-			}
-		}()
-	}
+	stopLog := startTeardownWaitLog(waitCtx, log)
+	defer stopLog()
 
 	if err := waitSocketGone(waitCtx, sock); err != nil {
 		return wrapAlphaTeardownErr(err, oldPID, timeout)
@@ -735,6 +705,43 @@ func waitAlphaGone(ctx context.Context, kc zlock.WorkspaceKeychain, sock string,
 		}
 	}
 	return nil
+}
+
+func startTeardownWaitLog(ctx context.Context, log *zlog.Logger) func() {
+	if log == nil {
+		return func() {}
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		timer := time.NewTimer(1 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			log.Warn("zordon", "waiting for old alpha to finish teardown (%s elapsed)", time.Since(start).Round(100*time.Millisecond))
+		}
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				log.Warn("zordon", "waiting for old alpha to finish teardown (%s elapsed)", time.Since(start).Round(100*time.Millisecond))
+			}
+		}
+	})
+	return func() {
+		close(done)
+		wg.Wait()
+	}
 }
 
 func wrapAlphaTeardownErr(err error, oldPID int, timeout time.Duration) error {

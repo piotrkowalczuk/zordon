@@ -39,11 +39,9 @@ Stateless. For one `zordon start` it:
 2. **Discovers the chain** — from that resolved root, collects every
    `Alphasfile` up to `$HOME`, plus the optional global
    `~/.zordon/Alphasfile`; root-first, leaf last.
-3. **Builds an Invocation per level** — `Dir`, `Workspace`, `StateDir`,
-   `Hash`, `TmpDir`. The leaf's identity comes from the **resolved**
-   root/workspace, not the raw CWD — so every subdir of a project gets the
-   same `Hash` (and re-attaches to the same alpha) instead of a nested
-   stack; parents are always `main` rooted at their own dir.
+3. **Builds an Invocation per level** — `Dir`, `Workspace`, `StateDir`, `FsHash`, `TmpDir`.
+   The leaf's `FsHash` is derived from `realpath(Dir)` of the **resolved** root or workspace, not the raw CWD, so every subdir and symlink to that directory gets the same `FsHash` (and re-attaches to the same alpha) instead of forking a nested stack; parents are always `main` rooted at their own dir.
+   (`zordon stop` bypasses chain discovery and manifest loading altogether, resolving only the leaf directly from CWD; see [`zordon stop`](reference/stop.md).)
 4. **Resolves** each Alphasfile (pure: HCL2 parse → DAG → interpolate;
    no process spawn, no clone). Parent results feed the child's
    evaluation context.
