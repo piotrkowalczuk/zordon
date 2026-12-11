@@ -193,19 +193,20 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	stopCmd := &ff.Command{
 		Name:      "stop",
 		Usage:     "zordon stop [--clean]",
-		ShortHelp: "ask the running alpha to shut down (--clean also runs each provision's clean snippet once the stack is down)",
+		ShortHelp: "shut down the invocation level's running alpha without loading Alphasfile (works if broken or deleted; --clean still requires a valid Alphasfile for teardown)",
 		Flags:     stopFlags,
 		Exec: func(ctx context.Context, args []string) error {
 			log := zlog.New(stdio.Stderr, *agent)
-			zordonHome, kc, err := homeAndKeychain()
+			stopped, err := runStop(ctx, log)
 			if err != nil {
 				return err
 			}
-			if err := runStop(ctx, log, zordonHome, kc, testCfg()); err != nil {
-				return err
-			}
 			if *stopClean {
-				return runClean(ctx, log, *stopAlphaBin, *stopAlphaLog, *stopTimeout, *verbose, *agent, true, zordonHome, kc, miseVersion, buildMaxCPU, testCfg())
+				zordonHome, kc, err := homeAndKeychain()
+				if err != nil {
+					return err
+				}
+				return runClean(ctx, log, *stopAlphaBin, *stopAlphaLog, *stopTimeout, *verbose, *agent, stopped, zordonHome, kc, miseVersion, buildMaxCPU, testCfg())
 			}
 			return nil
 		},
@@ -1108,36 +1109,291 @@ func probeBaseEnv(rt *alphasfile.RuntimeConfig) []string {
 	return []string{"PATH=" + pathVal}
 }
 
-func runStop(ctx context.Context, log *zlog.Logger, zordonHome string, kc zlock.GlobalKeychain, testCfg alphasfile.TestConfig) error {
-	// Stop only the invocation (leaf); parents are shared infra. We still
-	// need the chain walk to derive the leaf's socket (its hash depends on
-	// the resolved parent context).
-	levels, err := resolveChain(ctx, zordonHome, kc, testCfg)
+type stopWalkOutcome int
+
+const (
+	stopWalkMiss stopWalkOutcome = iota
+	stopWalkStopped
+	stopWalkBoundary
+)
+
+func runStop(ctx context.Context, log *zlog.Logger) (bool, error) {
+	cwd, err := zfs.Getwd()
 	if err != nil {
-		return err
+		return false, err
 	}
-	var leaf *level
-	for _, lv := range levels {
-		if lv.isInvocation {
-			leaf = lv
+	inv, err := resolveStopInvocation(cwd)
+	if err != nil {
+		if !errors.Is(err, invocation.ErrNoAlphasfile) {
+			return false, err
+		}
+		outcome, stopErr := walkStopAncestors(ctx, log, cwd, map[string]struct{}{}, nil, nil, false)
+		if stopErr != nil {
+			return false, stopErr
+		}
+		if outcome != stopWalkMiss {
+			return outcome == stopWalkStopped, nil
+		}
+		return false, err
+	}
+	return stopResolvedInvocation(ctx, log, cwd, inv)
+}
+
+func resolveStopInvocation(cwd string) (*invocation.InvocationState, error) {
+	inv, err := invocation.NewInvocationState(cwd)
+	if err == nil {
+		if _, err := inv.WorkspaceName(); err != nil {
+			return nil, err
+		}
+		return inv, nil
+	}
+	if !errors.Is(err, invocation.ErrNoAlphasfile) {
+		return nil, err
+	}
+	realCwd, realErr := zfs.EvalExisting(cwd)
+	if realErr != nil || realCwd == filepath.Clean(cwd) {
+		return nil, err
+	}
+	inv, realInvErr := invocation.NewInvocationState(realCwd)
+	if realInvErr != nil {
+		if errors.Is(realInvErr, invocation.ErrNoAlphasfile) {
+			return nil, err
+		}
+		return nil, realInvErr
+	}
+	if _, err := inv.WorkspaceName(); err != nil {
+		return nil, err
+	}
+	return inv, nil
+}
+
+func stopResolvedInvocation(ctx context.Context, log *zlog.Logger, cwd string, inv *invocation.InvocationState) (bool, error) {
+	invDir := filepath.Clean(inv.Dir)
+	realInvDir, err := zfs.EvalExisting(invDir)
+	if err != nil {
+		realInvDir = invDir
+	}
+
+	invSocks := inv.SocketPaths()
+	seen := make(map[string]struct{}, len(invSocks))
+	for _, s := range invSocks {
+		seen[s] = struct{}{}
+	}
+
+	// Only a main invocation can enclose a deleted federated child project; a
+	// named workspace shadows nested manifests and markers inside its checkouts.
+	if inv.Workspace == invocation.MainWorkspace {
+		outcome, err := walkStopAncestors(
+			ctx, log, cwd, seen,
+			func(d string) bool { return d != realInvDir && zfs.Within(realInvDir, d) },
+			func(d string) bool { return isStrictSubdirOfInvocation(d, invDir, realInvDir) },
+			true,
+		)
+		if err != nil {
+			return false, err
+		}
+		if outcome != stopWalkMiss {
+			return outcome == stopWalkStopped, nil
 		}
 	}
-	if leaf == nil {
-		return errors.New("no invocation level in chain")
+
+	for _, sock := range invSocks {
+		resp, err := control.Roundtrip(ctx, sock, &protocol.Request{Op: protocol.OpShutdown})
+		if err != nil {
+			if control.IsNotRunning(err) {
+				continue
+			}
+			return false, err
+		}
+		if resp.Error != "" {
+			return false, fmt.Errorf("alpha: %s", resp.Error)
+		}
+		log.Info("alpha", "shutdown requested (workspace=%s)", inv.Workspace)
+		return true, nil
 	}
-	resp, err := control.Roundtrip(ctx, leaf.inv.SocketPath(), &protocol.Request{Op: protocol.OpShutdown})
+	log.Info("zordon", "alpha is not running")
+	return false, nil
+}
+
+func walkStopAncestors(
+	ctx context.Context,
+	log *zlog.Logger,
+	cwd string,
+	seen map[string]struct{},
+	allowReal func(string) bool,
+	allowLex func(string) bool,
+	requireExplicitWorkspaceMarker bool,
+) (stopWalkOutcome, error) {
+	absCwd, err := filepath.Abs(cwd)
 	if err != nil {
-		if control.IsNotRunning(err) {
+		return stopWalkMiss, err
+	}
+	realCwd, err := zfs.EvalExisting(absCwd)
+	if err != nil {
+		realCwd = absCwd
+	}
+
+	realDir := realCwd
+	lexDir := absCwd
+	realActive := allowReal == nil || allowReal(realDir)
+	lexActive := lexDir != realDir && (allowLex == nil || allowLex(lexDir))
+
+	for realActive || lexActive {
+		var stepReal, stepLex string
+		if realActive {
+			stepReal = realDir
+			lexHint := ""
+			if lexActive {
+				if evalLex, err := zfs.EvalExisting(lexDir); err == nil && evalLex == realDir {
+					lexHint = lexDir
+				}
+			}
+			stopped, err := tryStopDir(ctx, log, realDir, lexHint, seen)
+			if err != nil {
+				return stopWalkMiss, err
+			}
+			if stopped {
+				return stopWalkStopped, nil
+			}
+		}
+		if lexActive {
+			stepLex = lexDir
+			stopped, err := tryStopDir(ctx, log, lexDir, "", seen)
+			if err != nil {
+				return stopWalkMiss, err
+			}
+			if stopped {
+				return stopWalkStopped, nil
+			}
+		}
+
+		// Both canonical and legacy sockets at this depth have been probed; do
+		// not climb past a stopped zordon instance into an enclosing main or
+		// federation parent.
+		if (stepReal != "" && isDeletedInstanceBoundary(stepReal, requireExplicitWorkspaceMarker)) ||
+			(stepLex != "" && isDeletedInstanceBoundary(stepLex, requireExplicitWorkspaceMarker)) {
 			log.Info("zordon", "alpha is not running")
-			return nil
+			return stopWalkBoundary, nil
 		}
-		return err
+
+		if realActive {
+			parent := filepath.Dir(realDir)
+			if parent == realDir {
+				realActive = false
+			} else {
+				realDir = parent
+				realActive = allowReal == nil || allowReal(realDir)
+			}
+		}
+		if lexActive {
+			parent := filepath.Dir(lexDir)
+			if parent == lexDir {
+				lexActive = false
+			} else {
+				lexDir = parent
+				lexActive = allowLex == nil || allowLex(lexDir)
+			}
+		}
 	}
-	if resp.Error != "" {
-		return fmt.Errorf("alpha: %s", resp.Error)
+	return stopWalkMiss, nil
+}
+
+func tryStopDir(ctx context.Context, log *zlog.Logger, dir, lexHint string, seen map[string]struct{}) (bool, error) {
+	inv, err := invocation.NewInvocationStateAt(dir)
+	if err != nil {
+		return false, err
 	}
-	log.Info("alpha", "shutdown requested (workspace=%s)", leaf.inv.Workspace)
-	return nil
+	for _, sock := range inv.SocketPaths() {
+		if _, dup := seen[sock]; dup {
+			continue
+		}
+		seen[sock] = struct{}{}
+		resp, err := control.Roundtrip(ctx, sock, &protocol.Request{Op: protocol.OpShutdown})
+		if err != nil {
+			if control.IsNotRunning(err) {
+				continue
+			}
+			return false, err
+		}
+		if resp.Error != "" {
+			return false, fmt.Errorf("alpha: %s", resp.Error)
+		}
+		ws := inferDeletedWorkspace(dir)
+		if ws == invocation.MainWorkspace && lexHint != "" {
+			ws = inferDeletedWorkspace(lexHint)
+		}
+		log.Info("alpha", "shutdown requested (workspace=%s)", ws)
+		return true, nil
+	}
+	return false, nil
+}
+
+func isStrictSubdirOfInvocation(dir, invDir, realInvDir string) bool {
+	clean := filepath.Clean(dir)
+	if clean == invDir {
+		return false
+	}
+	if evalDir, err := zfs.EvalExisting(clean); err == nil {
+		if evalDir == realInvDir {
+			return false
+		}
+		if zfs.Within(realInvDir, evalDir) {
+			return true
+		}
+	}
+	return zfs.Within(invDir, clean)
+}
+
+// isDeletedInstanceBoundary reports whether dir is a zordon instance root or
+// workspace boundary that a deleted-Alphasfile ancestor walk must not climb
+// past. When requireExplicitWorkspaceMarker is false (no Alphasfile exists
+// anywhere above cwd), any .../workspaces/<name> directory halts the walk
+// fail-closed so `zordon stop` can never climb into an enclosing main or
+// parent/global stack.
+func isDeletedInstanceBoundary(dir string, requireExplicitWorkspaceMarker bool) bool {
+	clean := filepath.Clean(dir)
+	if isExistingDir(filepath.Join(clean, invocation.WorkspacesDirName, invocation.MainWorkspace)) {
+		return true
+	}
+	ws, err := invocation.ParseWorkspaceName(filepath.Base(clean))
+	if err != nil || ws.IsMain() {
+		return false
+	}
+	if zfs.Exists(filepath.Join(clean, invocation.WorkspaceMarker)) {
+		return true
+	}
+	parent := filepath.Dir(clean)
+	if parent == clean || !strings.EqualFold(filepath.Base(parent), invocation.WorkspacesDirName) {
+		return false
+	}
+	if !requireExplicitWorkspaceMarker {
+		return true
+	}
+	return isExistingDir(filepath.Join(parent, invocation.MainWorkspace)) ||
+		zfs.Exists(filepath.Join(clean, "alpha.log")) ||
+		zfs.Exists(filepath.Join(clean, "alpha.lock"))
+}
+
+func isExistingDir(path string) bool {
+	info, err := zfs.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func inferDeletedWorkspace(dir string) string {
+	clean := filepath.Clean(dir)
+	ws, err := invocation.ParseWorkspaceName(filepath.Base(clean))
+	if err != nil || ws.IsMain() {
+		return invocation.MainWorkspace
+	}
+	if zfs.Exists(filepath.Join(clean, invocation.WorkspaceMarker)) {
+		return ws.Name()
+	}
+	parent := filepath.Dir(clean)
+	if parent != clean && strings.EqualFold(filepath.Base(parent), invocation.WorkspacesDirName) &&
+		!zfs.Exists(filepath.Join(clean, invocation.WorkspacesDirName, invocation.MainWorkspace)) {
+		return ws.Name()
+	}
+	return invocation.MainWorkspace
 }
 
 func alphaRunArgs(sock, alphaLog, zordonHome string, miseVersion tools.MiseVersion, buildMaxCPU buildquota.MaxCPU) []string {

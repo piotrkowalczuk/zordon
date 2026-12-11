@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/znet"
@@ -132,6 +133,60 @@ service "go" "api" {
 
 	if _, err := plan.Compute(); err == nil || !strings.Contains(err.Error(), "no free port available") {
 		t.Fatalf("Compute when only WorkspacePort(%q)=%d is unpicked: err = %v, want no free port available", inv.FsHash, wsPort, err)
+	}
+}
+
+func TestPlan_Compute_skipsLegacyWorkspacePort(t *testing.T) {
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	realRoot := filepath.Join(base, "real-proj")
+	if err := zfs.EnsureDir(realRoot); err != nil {
+		t.Fatalf("EnsureDir: %v", err)
+	}
+	if err := zfs.AtomicWrite(filepath.Join(realRoot, invocation.AlphasfileName), []byte("sysenv = []\n")); err != nil {
+		t.Fatalf("AtomicWrite: %v", err)
+	}
+	linkRoot := filepath.Join(base, "link-proj")
+	if err := zfs.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	inv, err := invocation.NewInvocationState(linkRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState: %v", err)
+	}
+	legacyHash := inv.LegacyFsHash()
+	if legacyHash == "" || legacyHash == inv.FsHash {
+		t.Fatalf("expected distinct LegacyFsHash for symlinked root; canonical=%q legacy=%q", inv.FsHash, legacyHash)
+	}
+	canonicalPort := WorkspacePort(inv.FsHash)
+	legacyPort := WorkspacePort(legacyHash)
+
+	m, err := NewManifestState("test.hcl", []byte(`
+service "go" "api" {
+  package = "example.com/api@v1.0.0"
+  vars = { port = net::pickport() }
+}
+`), inv)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	plan, err := m.Plan(nil, testCfgHash, TestConfig{})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	for i := range znet.PortRangeSpan {
+		p := znet.PortRangeBase + i
+		if p != canonicalPort && p != legacyPort {
+			plan.r.ports.Exclude(p)
+		}
+	}
+
+	if _, err := plan.Compute(); err == nil || !strings.Contains(err.Error(), "no free port available") {
+		t.Fatalf("Compute when only canonical=%d and legacy=%d workspace ports remain: err = %v, want no free port available", canonicalPort, legacyPort, err)
 	}
 }
 

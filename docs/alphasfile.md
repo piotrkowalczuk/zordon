@@ -812,9 +812,7 @@ would simply not be the one alpha draws later. Values that depend on a running
 service belong in that service's own [`file {}`](#generated-files) block, which
 alpha materializes at start with the whole resolved graph in scope.
 
-`workspace.port` is the exception that makes static files useful: it is derived
-from `workspace.hash`, so it is stable across runs of a given workspace and can
-name a server that is started afterwards.
+`workspace.port` is the exception that makes static files useful: it is derived from `workspace.hash` (`sha(realpath(invocation_dir))`), so it is stable across runs of a given physical workspace (including via symlinks) and can name a server that is started afterwards.
 
 See [Workspaces](workspaces.md) for where a generated file may not go, and for
 the branch template.

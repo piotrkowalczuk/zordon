@@ -21,7 +21,11 @@ func statusHeader(lv *level, wd string) string {
 	if lv.isInvocation {
 		fmt.Fprintf(&b, "  workspace %s", lv.inv.Workspace)
 	}
-	fmt.Fprintf(&b, "  [%s]  ", lv.inv.FsHash)
+	fsHash := lv.inv.FsHash
+	if live(lv.state) && lv.state.FsHash != "" {
+		fsHash = lv.state.FsHash
+	}
+	fmt.Fprintf(&b, "  [%s]  ", fsHash)
 	if st := lv.state; live(st) {
 		fmt.Fprintf(&b, "alpha: running pid=%d", st.PID)
 		if st.StartedAt != "" {

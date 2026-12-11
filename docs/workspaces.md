@@ -39,10 +39,9 @@ Both reject `--workspace=main`, which has no per-service checkout.
 project's `Alphasfile`, and adopts it as the leaf — same file on disk,
 different invocation. Every level carries two short hashes:
 
-- **`fs::hash()`** — `sha(invocation_dir)`. Identifies *which alpha
-  instance* this is; names the socket / tmp dir. `main` and `feature`
-  get distinct `fs::hash()` ⇒ distinct sockets, state dirs, and fresh
-  `pickport()` values — they run side by side without colliding.
+- **`fs::hash()`** — `sha(realpath(invocation_dir))`.
+  Identifies *which alpha instance* this is and names its socket and tmp dir.
+  `main` and `feature` get distinct `fs::hash()` values — distinct sockets, state dirs, and fresh `pickport()` draws — so they run side by side without colliding.
 - **`cfg::hash()`** — `sha(alphasfile_bytes + parent_context)`. Identifies
   *the manifest content*. Changes when you edit the Alphasfile (or a
   parent's resolved services change). Drives federation drift detection.
@@ -82,14 +81,10 @@ The instance identity (`fs::hash()`, state dir) comes from the resolved root/wor
 
 ### The `.workspace` marker
 
-`zordon workspace create` drops an empty `.workspace` file into
-`workspaces/<name>/` — an explicit, durable "this directory is a workspace"
-signal for zordon and for agents/tooling that would otherwise have to guess
-from the path.
-The `<root>/workspaces/<name>/` path stays authoritative, so editing or
-deleting the marker never un-workspaces a conventional workspace; the marker
-is an additive signal, not a single point of failure.
+`zordon workspace create` drops an empty `.workspace` file into `workspaces/<name>/` — an explicit, durable "this directory is a workspace" signal for zordon and for agents/tooling that would otherwise have to guess from the path.
+The `<root>/workspaces/<name>/` path stays authoritative, so editing or deleting the marker never un-workspaces a conventional workspace; the marker is an additive signal, not a single point of failure.
 `main` is the project root and carries no marker.
+When an `Alphasfile` has been deleted, `.workspace` also acts as a stop boundary; see [`zordon stop`](reference/stop.md).
 
 ### Generated workspace files
 
@@ -124,7 +119,7 @@ It is also a hard limit: nothing in this block can name a port or any other valu
 `net::pickport()`, `service.<tc>.<svc>.*` and `self.*` are all rejected here with an error pointing at the alternative, which is a `file {}` block inside the service itself — those are materialized by alpha at start, with the whole resolved graph in scope.
 
 Available instead: `workspace.name`, `workspace.dir`, `workspace.root`, `workspace.hash`, `workspace.port`, plus `os::env()` and the `enc::` encoders.
-`workspace.port` is derived from `workspace.hash`, so it is the same on every run of a given workspace — which is what lets a static file carry the address of a server started later.
+`workspace.port` is derived from `workspace.hash` (`sha(realpath(invocation_dir))`), so it is the same on every run of a given physical workspace — whether reached directly or through a symlink — which lets a static file carry the address of a server started later.
 
 `main` is never created, so `zordon workspace apply` is the only way the project root gets its files.
 Run it there deliberately: unlike a workspace directory, the project root is your real repository.

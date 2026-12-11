@@ -888,6 +888,237 @@ func TestInvocationState_ProjectRoot(t *testing.T) {
 	assertProjectPanics(t, "nil receiver", nil)
 }
 
+func TestInvocationState_SocketPaths_symlinkCanonicalization(t *testing.T) {
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	realRoot := filepath.Join(base, "real-project")
+	writeAlphasfile(t, realRoot)
+	realWS := filepath.Join(realRoot, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, realWS)
+
+	linkRoot := filepath.Join(base, "link-project")
+	mustSymlink(t, realRoot, linkRoot)
+	linkWS := filepath.Join(linkRoot, WorkspacesDirName, "feat")
+
+	invReal, err := NewInvocationState(realRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState(realRoot): %v", err)
+	}
+	invLink, err := NewInvocationState(linkRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState(linkRoot): %v", err)
+	}
+	if invReal.FsHash != invLink.FsHash {
+		t.Fatalf("FsHash mismatch: real=%q link=%q", invReal.FsHash, invLink.FsHash)
+	}
+	if invReal.SocketPath() != invLink.SocketPath() {
+		t.Fatalf("SocketPath mismatch: real=%q link=%q", invReal.SocketPath(), invLink.SocketPath())
+	}
+	if got := invReal.LegacySocketPath(); got != "" {
+		t.Errorf("realRoot LegacySocketPath() = %q, want empty", got)
+	}
+	if got := invReal.LegacyFsHash(); got != "" {
+		t.Errorf("realRoot LegacyFsHash() = %q, want empty", got)
+	}
+	wantLegacyHash := shortSum([]byte(linkRoot))
+	if got := invLink.LegacyFsHash(); got != wantLegacyHash {
+		t.Errorf("linkRoot LegacyFsHash() = %q, want %q", got, wantLegacyHash)
+	}
+	wantLegacy := filepath.Join(zfs.SystemTempDir(), "zordon-"+wantLegacyHash, "alpha.sock")
+	if got := invLink.LegacySocketPath(); got != wantLegacy {
+		t.Errorf("linkRoot LegacySocketPath() = %q, want %q", got, wantLegacy)
+	}
+	if paths := invReal.SocketPaths(); len(paths) != 1 || paths[0] != invReal.SocketPath() {
+		t.Errorf("realRoot SocketPaths() = %v, want [%s]", paths, invReal.SocketPath())
+	}
+	if paths := invLink.SocketPaths(); len(paths) != 2 || paths[0] != invLink.SocketPath() || paths[1] != wantLegacy {
+		t.Errorf("linkRoot SocketPaths() = %v, want [%s %s]", paths, invLink.SocketPath(), wantLegacy)
+	}
+
+	wsReal, err := NewInvocationState(realWS)
+	if err != nil {
+		t.Fatalf("NewInvocationState(realWS): %v", err)
+	}
+	wsLink, err := NewInvocationState(linkWS)
+	if err != nil {
+		t.Fatalf("NewInvocationState(linkWS): %v", err)
+	}
+	if wsReal.FsHash != wsLink.FsHash || wsReal.SocketPath() != wsLink.SocketPath() {
+		t.Fatalf("workspace canonical mismatch: real=(%q,%q) link=(%q,%q)", wsReal.FsHash, wsReal.SocketPath(), wsLink.FsHash, wsLink.SocketPath())
+	}
+	if wsLink.LegacySocketPath() == "" || wsLink.LegacySocketPath() == wsLink.SocketPath() {
+		t.Errorf("workspace link LegacySocketPath() = %q, want distinct non-empty path", wsLink.LegacySocketPath())
+	}
+
+	atReal, err := NewInvocationStateAt(realRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationStateAt(realRoot): %v", err)
+	}
+	atLink, err := NewInvocationStateAt(linkRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationStateAt(linkRoot): %v", err)
+	}
+	if atReal.SocketPath() != atLink.SocketPath() {
+		t.Errorf("NewInvocationStateAt SocketPath mismatch: real=%q link=%q", atReal.SocketPath(), atLink.SocketPath())
+	}
+	if atLink.LegacySocketPath() != wantLegacy {
+		t.Errorf("NewInvocationStateAt LegacySocketPath() = %q, want %q", atLink.LegacySocketPath(), wantLegacy)
+	}
+}
+
+func TestInvocationState_SocketPaths_symlinkPermutations(t *testing.T) {
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+	realTmp := filepath.Join(base, "real-tmp")
+	mustEnsureDir(t, realTmp)
+	linkTmp := filepath.Join(base, "link-tmp")
+	mustSymlink(t, realTmp, linkTmp)
+	t.Setenv("TMPDIR", linkTmp)
+
+	realParent := filepath.Join(base, "real-parent")
+	realRoot := filepath.Join(realParent, "proj")
+	writeAlphasfile(t, realRoot)
+
+	linkParent := filepath.Join(base, "link-parent")
+	mustSymlink(t, realParent, linkParent)
+	viaLinkParent := filepath.Join(linkParent, "proj")
+
+	link1 := filepath.Join(base, "link1")
+	link2 := filepath.Join(base, "link2")
+	mustSymlink(t, realRoot, link1)
+	mustSymlink(t, link1, link2)
+
+	linkedWSRoot := filepath.Join(base, "linked-ws-proj")
+	writeAlphasfile(t, linkedWSRoot)
+	fastDisk := filepath.Join(base, "fast-disk")
+	mustEnsureDir(t, fastDisk)
+	mustSymlink(t, fastDisk, filepath.Join(linkedWSRoot, WorkspacesDirName))
+	linkedWS := filepath.Join(linkedWSRoot, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, linkedWS)
+	realLinkedWS := filepath.Join(fastDisk, "feat")
+
+	realInv, err := NewInvocationState(realRoot)
+	if err != nil {
+		t.Fatalf("NewInvocationState(realRoot): %v", err)
+	}
+
+	cases := map[string]struct {
+		cwd         string
+		wantHash    string
+		wantLegacy  string
+		wantTmpBase string
+	}{
+		"symlinked parent dir": {
+			cwd:         viaLinkParent,
+			wantHash:    realInv.FsHash,
+			wantLegacy:  shortSum([]byte(viaLinkParent)),
+			wantTmpBase: linkTmp,
+		},
+		"chained symlinks link2 -> link1 -> realRoot": {
+			cwd:         link2,
+			wantHash:    realInv.FsHash,
+			wantLegacy:  shortSum([]byte(link2)),
+			wantTmpBase: linkTmp,
+		},
+		"symlinked workspaces dir": {
+			cwd:         linkedWS,
+			wantHash:    shortSum([]byte(realLinkedWS)),
+			wantLegacy:  shortSum([]byte(linkedWS)),
+			wantTmpBase: linkTmp,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			inv, err := NewInvocationState(c.cwd)
+			if err != nil {
+				t.Fatalf("NewInvocationState(%q): %v", c.cwd, err)
+			}
+			if inv.FsHash != c.wantHash {
+				t.Errorf("FsHash = %q, want %q", inv.FsHash, c.wantHash)
+			}
+			if got := inv.LegacyFsHash(); got != c.wantLegacy {
+				t.Errorf("LegacyFsHash() = %q, want %q", got, c.wantLegacy)
+			}
+			wantSock := filepath.Join(c.wantTmpBase, "zordon-"+c.wantHash, "alpha.sock")
+			if got := inv.SocketPath(); got != wantSock {
+				t.Errorf("SocketPath() = %q, want %q", got, wantSock)
+			}
+			wantLegacySock := filepath.Join(c.wantTmpBase, "zordon-"+c.wantLegacy, "alpha.sock")
+			if got := inv.LegacySocketPath(); got != wantLegacySock {
+				t.Errorf("LegacySocketPath() = %q, want %q", got, wantLegacySock)
+			}
+			paths := inv.SocketPaths()
+			if len(paths) != 2 || paths[0] != wantSock || paths[1] != wantLegacySock {
+				t.Errorf("SocketPaths() = %v, want [%s %s]", paths, wantSock, wantLegacySock)
+			}
+		})
+	}
+
+	t.Run("deleted Dir falls back without legacy hash", func(t *testing.T) {
+		deleted := filepath.Join(base, "deleted-dir")
+		inv := &InvocationState{Dir: deleted, TmpDir: filepath.Join(linkTmp, "zordon-deleted")}
+		if got := inv.LegacyFsHash(); got != "" {
+			t.Errorf("LegacyFsHash(deleted) = %q, want empty", got)
+		}
+		if got := inv.LegacySocketPath(); got != "" {
+			t.Errorf("LegacySocketPath(deleted) = %q, want empty", got)
+		}
+		if paths := inv.SocketPaths(); len(paths) != 1 || paths[0] != inv.SocketPath() {
+			t.Errorf("SocketPaths(deleted) = %v, want [%s]", paths, inv.SocketPath())
+		}
+	})
+}
+
+func TestInvocationState_SocketPaths_nilAndEmptyReceiver(t *testing.T) {
+	assertSocketMethodPanics(t, "SocketPath", func(inv *InvocationState) { _ = inv.SocketPath() })
+	assertSocketMethodPanics(t, "LegacyFsHash", func(inv *InvocationState) { _ = inv.LegacyFsHash() })
+	assertSocketMethodPanics(t, "LegacySocketPath", func(inv *InvocationState) { _ = inv.LegacySocketPath() })
+	assertSocketMethodPanics(t, "SocketPaths", func(inv *InvocationState) { _ = inv.SocketPaths() })
+
+	cases := map[string]struct {
+		dir string
+	}{
+		"empty Dir":      {dir: ""},
+		"whitespace Dir": {dir: "   "},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			inv := &InvocationState{Dir: c.dir, TmpDir: "/tmp/zordon-empty"}
+			if got := inv.LegacyFsHash(); got != "" {
+				t.Errorf("LegacyFsHash() = %q, want empty", got)
+			}
+			if got := inv.LegacySocketPath(); got != "" {
+				t.Errorf("LegacySocketPath() = %q, want empty", got)
+			}
+			if paths := inv.SocketPaths(); len(paths) != 1 || paths[0] != inv.SocketPath() {
+				t.Errorf("SocketPaths() = %v, want [%s]", paths, inv.SocketPath())
+			}
+		})
+	}
+}
+
+func assertSocketMethodPanics(t *testing.T, name string, call func(*InvocationState)) {
+	t.Helper()
+	t.Run("nil receiver "+name+" panics", func(t *testing.T) {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("nil.%s() did not panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, "nil InvocationState") {
+				t.Fatalf("nil.%s() panic = %v, want nil InvocationState", name, r)
+			}
+		}()
+		call(nil)
+	})
+}
+
 func assertProjectPanics(t *testing.T, label string, inv *InvocationState) {
 	t.Helper()
 	t.Run(label+" Project panics", func(t *testing.T) {

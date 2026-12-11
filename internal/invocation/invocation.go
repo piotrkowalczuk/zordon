@@ -43,9 +43,10 @@ const WorkspaceMarker = ".workspace"
 const AlphasfileName = "Alphasfile"
 
 // InvocationState is the filesystem-location identity of a run: pure directory
-// facts. FsHash depends only on Dir, so two runs from the same directory get
-// the same FsHash, letting zordon re-attach to an already-running alpha; it
-// names the socket / tmp dir and answers "is this the same alpha instance?".
+// facts. FsHash depends only on realpath(Dir), so two runs from the same
+// physical directory (even via a symlink) get the same FsHash, letting zordon
+// re-attach to an already-running alpha; it names the socket / tmp dir and
+// answers "is this the same alpha instance?".
 //
 // The manifest identity (ConfigHash) is deliberately NOT here — it depends on the
 // Alphasfile bytes + resolved parent context, so it is computed at the call
@@ -54,7 +55,7 @@ type InvocationState struct {
 	Dir       string            // normalized invocation dir (project root or workspace dir)
 	Workspace string            // "main" or "<name>"
 	StateDir  string            // <X>/workspaces/<Workspace>
-	FsHash    string            // sha8(Dir) — instance identity
+	FsHash    string            // sha8(realpath(Dir)) — instance identity
 	TmpDir    string            // $TMPDIR/zordon-<FsHash>  (short; sockets live here)
 	Env       map[string]string // injected into spawned services
 
@@ -151,7 +152,54 @@ func (i *InvocationState) WorkspaceName() (WorkspaceName, error) {
 // SocketPath is the alpha control socket for this invocation (kept under
 // $TMPDIR to stay within the unix-socket path length limit).
 func (i *InvocationState) SocketPath() string {
+	if i == nil {
+		panic("invocation: nil InvocationState")
+	}
 	return filepath.Join(i.TmpDir, "alpha.sock")
+}
+
+// LegacyFsHash is a temporary upgrade-migration shim returning the
+// pre-canonicalization hash of filepath.Clean(Dir) when Dir traverses a
+// symlink, or "" when lexical and physical paths agree. Probe-only: callers
+// may use it to locate or reap pre-canonicalization state, never to create new
+// state. Removable once the release backwards-compatibility window passes.
+func (i *InvocationState) LegacyFsHash() string {
+	if i == nil {
+		panic("invocation: nil InvocationState")
+	}
+	if strings.TrimSpace(i.Dir) == "" {
+		return ""
+	}
+	clean := filepath.Clean(i.Dir)
+	if canonicalHashDir(clean) == clean {
+		return ""
+	}
+	return shortSum([]byte(clean))
+}
+
+// LegacySocketPath is a temporary upgrade-migration shim returning the
+// pre-canonicalization control socket path when Dir traverses a symlink, or ""
+// when lexical and physical paths agree. Probe-only: callers may dial it to
+// query or stop an already-running pre-upgrade alpha, never listen on it.
+// Removable once the release backwards-compatibility window passes.
+func (i *InvocationState) LegacySocketPath() string {
+	legacyHash := i.LegacyFsHash()
+	if legacyHash == "" {
+		return ""
+	}
+	return filepath.Join(zfs.SystemTempDir(), "zordon-"+legacyHash, "alpha.sock")
+}
+
+// SocketPaths returns SocketPath followed by LegacySocketPath when distinct.
+// Probe-only helper for clients that must still reach pre-canonicalization
+// symlink alphas during upgrade; new alphas always listen on SocketPath. Once
+// the legacy migration shim is removed, this collapses to SocketPath.
+func (i *InvocationState) SocketPaths() []string {
+	primary := i.SocketPath()
+	if legacy := i.LegacySocketPath(); legacy != "" {
+		return []string{primary, legacy}
+	}
+	return []string{primary}
 }
 
 // AlphaLogPath lives in the (in-tree) state dir.
@@ -224,9 +272,10 @@ func NewInvocationState(cwd string) (*InvocationState, error) {
 	return build(invocationDir, root, ws), nil
 }
 
-// NewInvocationStateAt builds the invocation for an Alphasfile addressed by its own
-// directory (used for federation parents, which are never workspaces —
-// always "main" rooted at the file's dir).
+// NewInvocationStateAt builds the invocation rooted directly at alphasfileDir
+// without walking up for an Alphasfile. Used for federation parents (always
+// "main" rooted at the file's dir) and for probing candidate directories during
+// a deleted-Alphasfile `zordon stop` ancestor walk.
 func NewInvocationStateAt(alphasfileDir string) (*InvocationState, error) {
 	abs, err := filepath.Abs(alphasfileDir)
 	if err != nil {
@@ -318,9 +367,17 @@ func shortSum(parts ...[]byte) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+func canonicalHashDir(dir string) string {
+	clean := filepath.Clean(dir)
+	if realDir, err := zfs.EvalExisting(clean); err == nil {
+		return realDir
+	}
+	return clean
+}
+
 func build(dir, root, ws string) *InvocationState {
 	stateDir := filepath.Join(root, WorkspacesDirName, ws)
-	fsh := shortSum([]byte(dir))
+	fsh := shortSum([]byte(canonicalHashDir(dir)))
 	tmp := filepath.Join(zfs.SystemTempDir(), "zordon-"+fsh)
 	return &InvocationState{
 		Dir:           dir,

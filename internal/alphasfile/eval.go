@@ -186,8 +186,15 @@ func (m *ManifestState) Plan(parent *ParentContext, cfgHash string, testCfg Test
 	// filename it makes paths predictable against the test's working dir.
 	absPath, _ := filepath.Abs(name)
 	var excludePorts []int
-	if m.inv != nil && m.inv.FsHash != "" {
-		excludePorts = []int{WorkspacePort(m.inv.FsHash)}
+	if m.inv != nil {
+		if m.inv.FsHash != "" {
+			excludePorts = append(excludePorts, WorkspacePort(m.inv.FsHash))
+		}
+		if legacyHash := m.inv.LegacyFsHash(); legacyHash != "" {
+			if legacyPort := WorkspacePort(legacyHash); !slices.Contains(excludePorts, legacyPort) {
+				excludePorts = append(excludePorts, legacyPort)
+			}
+		}
 	}
 	r := &resolver{
 		path:             name,

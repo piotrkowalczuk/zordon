@@ -78,7 +78,7 @@ See [How to drive a host stack from a container](../how-to/drive-a-host-stack-fr
 The agent decides when to use these tools from three signals (it is the model's judgement — there is no hard routing):
 
 - **The Claude Code plugin** — installing it (see [how-to](../how-to/install-the-claude-code-plugin.md)) registers the server and a skill automatically; the manual signals below are what it replaces.
-- **Server `instructions`** — at `initialize` the server returns an `instructions` string (MCP's server-purpose field) that the client injects into the agent's context: what zordon is and when to reach for it, scoped so it is ignored where there is no `Alphasfile`.
+- **Server `instructions`** — at `initialize` the server returns an `instructions` string (MCP's server-purpose field) that the client injects into the agent's context: what zordon is and when to reach for it, scoped to projects with an `Alphasfile` (with `stop` still able to shut down a running stack when `Alphasfile` is broken or deleted).
 - **Per-tool descriptions** — each tool carries a description (a command's help; a provision's resolved `cmd`, flags, and the no-kill-alpha note).
 - **Project context** — for Claude Code, a line in `CLAUDE.md`/`AGENTS.md` ("this project's stack is managed by zordon — use the `zordon` MCP tools") is the strongest nudge.
 
@@ -99,6 +99,7 @@ Every subcommand is exposed except `mcp` itself.
 
 The command runs in-process against capture buffers; its output never reaches the JSON-RPC stdout channel.
 The result's `isError` is set when the command exits non-zero.
+The `stop` command tool inherits CLI manifest-free resolution and shuts down a running leaf `alpha` even when `Alphasfile` is broken or deleted; see [`zordon stop`](stop.md).
 
 ### Provision tools
 
@@ -180,4 +181,5 @@ An invoke also runs immediately (no `after` wait): the parent service is assumed
 - [How to drive a host stack from a container](../how-to/drive-a-host-stack-from-a-container.md) — the HTTP transport end to end.
 - [How to run a provision via MCP](../how-to/run-a-provision-via-mcp.md) — a step-by-step recipe.
 - [Lifecycle](../lifecycle.md) — provision states (`scheduled` → `running` → `success`/`failure`) and `after` barriers.
+- [`zordon stop`](stop.md) — manifest-free leaf shutdown, deleted-`Alphasfile` boundaries, and exit codes.
 - [Alphasfile](../alphasfile.md) — declaring provisions, including latent (`after = never`) ones.
