@@ -280,6 +280,15 @@ func ParseServicesWith(path string, opts LoadOptions) ([]*ServiceMeta, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParseServicesFromTree(tree)
+}
+
+// ParseServicesFromTree extracts ServiceMeta records from an already-loaded
+// Tree without re-reading disk or re-resolving imports.
+func ParseServicesFromTree(tree *Tree) ([]*ServiceMeta, error) {
+	if tree == nil {
+		panic("alphasfile: ParseServicesFromTree requires a non-nil tree")
+	}
 	blocks := tree.merged().allServices()
 	out := make([]*ServiceMeta, 0, len(blocks))
 	for _, sb := range blocks {
@@ -746,6 +755,9 @@ type rootBlock struct {
 	// Packages is set only in a package's file, which holds exactly one
 	// package block and nothing else.
 	Packages []*packageBlock `hcl:"package,block"`
+	// WorkspaceFragments is set only in a workspace fragment's file, which
+	// holds exactly one workspace_fragment block and nothing else.
+	WorkspaceFragments []*workspaceFragmentBlock `hcl:"workspace_fragment,block"`
 
 	// gohcl synthesizes a null expression for an absent optional
 	// attribute, so presence is read off the attribute's range.
@@ -1180,8 +1192,34 @@ type fileBlock struct {
 type workspaceRootBlock struct {
 	DefRange hcl.Range `hcl:",def_range"`
 
-	Branch hcl.Expression        `hcl:"branch,optional"`
-	Files  []*workspaceFileBlock `hcl:"file,block"`
+	Branch  hcl.Expression          `hcl:"branch,optional"`
+	Files   []*workspaceFileBlock   `hcl:"file,block"`
+	Imports []*workspaceImportBlock `hcl:"import,block"`
+}
+
+// workspaceImportBlock pulls a workspace_fragment into the entrypoint's
+// workspace {} block: `import "<path>" "<alias>"? { inputs = { ... } }`.
+type workspaceImportBlock struct {
+	Path        string         `hcl:"path,label"`
+	Inputs      hcl.Expression `hcl:"inputs,optional"`
+	InputsRange hcl.Range      `hcl:"inputs,attr_range"`
+	DefRange    hcl.Range      `hcl:",def_range"`
+
+	alias    string
+	hasAlias bool
+}
+
+// workspaceFragmentBlock exports workspace files from a module directory:
+// `workspace_fragment "<name>" { inputs = { ... } file "<label>" { ... } }`.
+type workspaceFragmentBlock struct {
+	Name        string                  `hcl:"name,label"`
+	DefRange    hcl.Range               `hcl:",def_range"`
+	Inputs      hcl.Expression          `hcl:"inputs,optional"`
+	InputsRange hcl.Range               `hcl:"inputs,attr_range"`
+	Files       []*workspaceFileBlock   `hcl:"file,block"`
+	Imports     []*workspaceImportBlock `hcl:"import,block"`
+
+	inputs map[string]*inputDecl
 }
 
 // workspaceFileBlock carries the target path plus exactly one operation. The

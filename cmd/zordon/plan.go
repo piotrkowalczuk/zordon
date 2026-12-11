@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -33,7 +35,7 @@ import (
 // service set start would bring up. Parents are always rendered whole
 // (they are shared context, not what you're starting).
 func runPlan(_ context.Context, w io.Writer, zordonHome string, kc zlock.GlobalKeychain, picks []string, testCfg alphasfile.TestConfig) error {
-	levels, err := walkChain(zordonHome, kc, func(lv *level) (*protocol.StateInfo, error) {
+	levels, err := walkChainWithOptions(zordonHome, kc, true, func(lv *level) (*protocol.StateInfo, error) {
 		af, err := alphasfile.Resolve(lv.tree, lv.inv, lv.parentCtx, lv.cfgHash, testCfg)
 		if err != nil {
 			return nil, err
@@ -54,35 +56,54 @@ func runPlan(_ context.Context, w io.Writer, zordonHome string, kc zlock.GlobalK
 	if err != nil {
 		return err
 	}
+	var buf bytes.Buffer
 	for i, lv := range levels {
 		if i > 0 {
-			fmt.Fprintln(w)
+			fmt.Fprintln(&buf)
 		}
 		marker := ""
 		if lv.isInvocation {
 			marker = " (invocation)"
 		}
-		fmt.Fprintf(w, "# === [%s] %s%s ===\n", lv.inv.FsHash, lv.afPath, marker)
-		fmt.Fprint(w, importLines("# ", lv.tree))
-		if _, err := w.Write(renderState(lv.state)); err != nil {
+		fmt.Fprintf(&buf, "# === [%s] %s%s ===\n", lv.inv.FsHash, lv.afPath, marker)
+		fmt.Fprint(&buf, importLines("# ", lv.tree))
+		if _, err := buf.Write(renderState(lv.state)); err != nil {
 			return err
 		}
 		// Workspace files belong to the level you are actually in: they are
 		// written into the invocation's own directory and never travel to a
 		// federation parent. They also never reach alpha, so they are resolved
-		// here rather than read back out of StateInfo.
+		// and validated here rather than read back out of StateInfo.
 		if !lv.isInvocation {
 			continue
 		}
-		spec, err := alphasfile.RenderWorkspace(lv.afPath, lv.inv)
+		wsOpts, err := loadOptions(zordonHome, kc, lv.afPath, nil)
 		if err != nil {
 			return err
 		}
-		if _, err := w.Write(renderWorkspaceBlock(spec)); err != nil {
+		wsOpts.ReadOnlyLock = true
+		wsOpts.LoadWorkspaceImports = true
+		wsTree, err := alphasfile.LoadTreeWith(lv.afPath, wsOpts)
+		if err != nil {
+			return err
+		}
+		spec, err := alphasfile.RenderWorkspaceFromTree(wsTree, lv.inv)
+		if err != nil {
+			return err
+		}
+		metas, err := alphasfile.ParseServicesFromTree(wsTree)
+		if err != nil {
+			return err
+		}
+		if _, err := PlanWorkspaceChangesWith(spec, lv.inv, serviceSourceDirsFromMetas(metas), PlanOptions{Force: true}); err != nil {
+			return err
+		}
+		if _, err := buf.Write(renderWorkspaceBlock(spec)); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err = w.Write(buf.Bytes())
+	return err
 }
 
 // renderWorkspaceBlock writes the resolved top-level workspace block: the
@@ -99,8 +120,15 @@ func renderWorkspaceBlock(spec *alphasfile.WorkspaceSpec) []byte {
 	body := f.Body()
 	wb := body.AppendNewBlock("workspace", nil).Body()
 	wb.SetAttributeValue("branch", cty.StringVal(spec.BranchTemplate()))
-	for _, wf := range spec.Files {
+	shadowedBy := workspaceShadowedOwners(spec.Files)
+	for i, wf := range spec.Files {
 		fb := wb.AppendNewBlock("file", []string{wf.Name}).Body()
+		if wf.Owner != "" {
+			fb.SetAttributeValue("owner", cty.StringVal(wf.Owner))
+		}
+		if winner, shadowed := shadowedBy[i]; shadowed {
+			fb.SetAttributeValue("shadowed_by", cty.StringVal(winner))
+		}
 		fb.SetAttributeValue("path", cty.StringVal(wf.Path))
 		ob := fb.AppendNewBlock(string(wf.Op), nil).Body()
 		switch wf.Op {
@@ -124,6 +152,35 @@ func renderWorkspaceBlock(spec *alphasfile.WorkspaceSpec) []byte {
 		}
 	}
 	return f.Bytes()
+}
+
+// workspaceShadowedOwners returns a map from file slice index to winning owner
+// display label for cross-owner create declarations shadowed by a later owner.
+func workspaceShadowedOwners(files []*alphasfile.WorkspaceFile) map[int]string {
+	type winnerInfo struct {
+		idx   int
+		owner string
+	}
+	latest := make(map[string]winnerInfo)
+	for i, wf := range files {
+		if wf == nil || wf.Op != alphasfile.OpCreate {
+			continue
+		}
+		exact := path.Clean(filepath.ToSlash(wf.Path))
+		latest[exact] = winnerInfo{idx: i, owner: wf.Owner}
+	}
+	shadowed := make(map[int]string)
+	for i, wf := range files {
+		if wf == nil || wf.Op != alphasfile.OpCreate {
+			continue
+		}
+		exact := path.Clean(filepath.ToSlash(wf.Path))
+		w := latest[exact]
+		if w.idx != i && w.owner != wf.Owner {
+			shadowed[i] = displayOwner(w.owner)
+		}
+	}
+	return shadowed
 }
 
 // importLines lists the packages a level imports, then packages that were

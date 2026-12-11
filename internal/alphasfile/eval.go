@@ -2537,6 +2537,10 @@ func envOpFunc(op string) function.Function {
 }
 
 func osEnvFunc(confined bool) function.Function {
+	return osEnvFuncWithKind(confined, "remote packages")
+}
+
+func osEnvFuncWithKind(confined bool, kind string) function.Function {
 	return function.New(&function.Spec{
 		Params: []function.Parameter{{Name: "name", Type: cty.String}},
 		VarParam: &function.Parameter{Name: "default", Type: cty.String,
@@ -2544,7 +2548,7 @@ func osEnvFunc(confined bool) function.Function {
 		Type: function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 			if confined {
-				return cty.NilVal, errors.New("os::env is not allowed in remote packages — declare an input instead")
+				return cty.NilVal, fmt.Errorf("os::env is not allowed in %s — declare an input instead", kind)
 			}
 			if args[0].IsNull() {
 				return cty.NilVal, errors.New("os::env: environment variable name must not be null")

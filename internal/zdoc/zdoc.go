@@ -17,13 +17,23 @@ package zdoc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"math"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"gopkg.in/yaml.v3"
 )
+
+// ErrMergeConflict reports two merge patches writing to the same leaf key path.
+var ErrMergeConflict = errors.New("merge conflict")
 
 type Format string
 
@@ -101,10 +111,31 @@ func Decode(b []byte, f Format) (map[string]any, error) {
 		if err := dec.Decode(&v); err != nil {
 			return nil, err
 		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			if err == nil {
+				return nil, errors.New("unexpected trailing JSON content")
+			}
+			return nil, fmt.Errorf("unexpected trailing JSON content: %w", err)
+		}
 		v = normalizeJSON(v)
 	case FormatYAML:
-		if err := yaml.Unmarshal(b, &v); err != nil {
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		if err := dec.Decode(&v); err != nil {
+			if errors.Is(err, io.EOF) {
+				return map[string]any{}, nil
+			}
 			return nil, err
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			if err == nil {
+				return nil, errors.New("multi-document YAML is not supported")
+			}
+			return nil, fmt.Errorf("unexpected trailing YAML document: %w", err)
+		}
+		if v == nil {
+			return map[string]any{}, nil
 		}
 	case FormatTOML:
 		if err := toml.Unmarshal(b, &v); err != nil {
@@ -136,7 +167,11 @@ func Merge(existing []byte, patch any, f Format) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("patch must be an object, got %T", patch)
 	}
-	return Encode(mergePatch(target, p), f)
+	merged, err := mergePatch(target, p)
+	if err != nil {
+		return nil, err
+	}
+	return Encode(merged, f)
 }
 
 // Region replaces the block delimited by zordon's markers for name, appending
@@ -156,13 +191,13 @@ func Region(existing []byte, name, body, comment string) ([]byte, error) {
 	openMark := fmt.Sprintf("%s >>> zordon: %s", comment, name)
 	closeMark := fmt.Sprintf("%s <<< zordon: %s", comment, name)
 	for line := range strings.SplitSeq(body, "\n") {
-		if trimmed := strings.TrimRight(line, "\r"); trimmed == openMark || trimmed == closeMark {
+		if trimmed := strings.TrimRight(line, "\r"); isZordonMarkerLine(trimmed, comment) {
 			return nil, fmt.Errorf("region %q body contains marker line %q", name, trimmed)
 		}
 	}
 
 	block := openMark + "\n"
-	if body = strings.Trim(body, "\n"); body != "" {
+	if body = trimEdgeLineEndings(body); body != "" {
 		block += body + "\n"
 	}
 	block += closeMark + "\n"
@@ -202,7 +237,312 @@ func Region(existing []byte, name, body, comment string) ([]byte, error) {
 	return []byte(strings.Join(out, "\n")), nil
 }
 
-func mergePatch(target map[string]any, patch map[string]any) map[string]any {
+// CheckMergeConflict reports whether two RFC 7386 merge patches write to any
+// overlapping leaf key path. Disjoint object subtrees compose cleanly; scalars,
+// arrays, nulls, or object-vs-non-object collisions at the same path return an
+// error wrapping ErrMergeConflict that names the offending key path.
+func CheckMergeConflict(a, b map[string]any) error {
+	return checkMergeConflict(a, b, nil)
+}
+
+// MergeLeafValues returns a canonical deep copy of patch holding the leaf
+// values owned by that patch (scalars, arrays, and explicit empty objects),
+// omitting RFC 7386 null deletions and branches that contain only null
+// deletions. Preserving the nested object structure avoids any delimiter
+// ambiguity for keys containing dots or slashes.
+func MergeLeafValues(patch map[string]any) map[string]any {
+	if len(patch) == 0 {
+		return map[string]any{}
+	}
+	out, _ := extractOwnedLeaves(patch)
+	if out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+// RemoveMergeKeys removes leaf keys recorded in owned from existing only when
+// the current value still matches what zordon wrote. Keys whose values were
+// modified by the user are left intact and reported in keptModified. Parent
+// objects that become empty as a result of removals are pruned.
+func RemoveMergeKeys(existing []byte, owned map[string]any, f Format) (updated []byte, keptModified []string, changed bool, err error) {
+	if len(owned) == 0 || len(bytes.TrimSpace(existing)) == 0 {
+		return existing, nil, false, nil
+	}
+	target, err := Decode(existing, f)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	removed := removeOwnedKeys(target, owned, nil, &keptModified)
+	if !removed {
+		return existing, keptModified, false, nil
+	}
+	encoded, err := Encode(target, f)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return encoded, keptModified, true, nil
+}
+
+// RemoveRegion removes the marker-delimited span for name from existing,
+// preserving all surrounding text. Returns removed=false when the region is
+// absent, and an error if the opening marker is unterminated or name/comment
+// contains a newline.
+func RemoveRegion(existing []byte, name, comment string) (updated []byte, removed bool, err error) {
+	if comment == "" {
+		comment = "#"
+	}
+	if strings.ContainsAny(name, "\r\n") {
+		return nil, false, fmt.Errorf("region name %q contains a newline", name)
+	}
+	if strings.ContainsAny(comment, "\r\n") {
+		return nil, false, fmt.Errorf("region comment prefix %q contains a newline", comment)
+	}
+	openMark := fmt.Sprintf("%s >>> zordon: %s", comment, name)
+	closeMark := fmt.Sprintf("%s <<< zordon: %s", comment, name)
+
+	lines := strings.Split(string(existing), "\n")
+	start, end := -1, -1
+	for i := range lines {
+		switch strings.TrimRight(lines[i], "\r") {
+		case openMark:
+			if start < 0 {
+				start = i
+			}
+		case closeMark:
+			if start >= 0 && end < 0 {
+				end = i
+			}
+		}
+	}
+	if start < 0 {
+		return existing, false, nil
+	}
+	if end < 0 {
+		return nil, false, fmt.Errorf("region %q has an opening marker but no %q", name, closeMark)
+	}
+
+	before := lines[:start]
+	after := lines[end+1:]
+	if len(before) == 0 {
+		if len(after) > 1 && strings.TrimRight(after[0], "\r") == "" {
+			after = after[1:]
+		}
+		return []byte(strings.Join(after, "\n")), true, nil
+	}
+	if len(after) == 0 {
+		return []byte(strings.Join(before, "\n") + "\n"), true, nil
+	}
+	if len(after) > 1 && strings.TrimRight(before[len(before)-1], "\r") == "" && strings.TrimRight(after[0], "\r") == "" {
+		after = after[1:]
+	}
+	out := make([]string, 0, len(before)+len(after))
+	out = append(out, before...)
+	out = append(out, after...)
+	return []byte(strings.Join(out, "\n")), true, nil
+}
+
+func checkMergeConflict(a, b map[string]any, prefix []string) error {
+	for _, k := range slices.Sorted(maps.Keys(a)) {
+		vb, ok := b[k]
+		if !ok {
+			continue
+		}
+		va := a[k]
+		next := append(slices.Clip(prefix), k)
+		am, aMap := va.(map[string]any)
+		bm, bMap := vb.(map[string]any)
+		if aMap && bMap {
+			if err := checkMergeConflict(am, bm, next); err != nil {
+				return err
+			}
+			continue
+		}
+		return fmt.Errorf("%w on key %s", ErrMergeConflict, formatKeyPath(next))
+	}
+	return nil
+}
+
+func extractOwnedLeaves(m map[string]any) (map[string]any, bool) {
+	if len(m) == 0 {
+		return map[string]any{}, true
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if v == nil {
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok {
+			if len(sub) == 0 {
+				out[k] = map[string]any{}
+				continue
+			}
+			extracted, keep := extractOwnedLeaves(sub)
+			if keep {
+				out[k] = extracted
+			}
+			continue
+		}
+		out[k] = normalizeValue(v)
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func removeOwnedKeys(target, owned map[string]any, prefix []string, keptModified *[]string) bool {
+	removed := false
+	for _, k := range slices.Sorted(maps.Keys(owned)) {
+		ownedVal := owned[k]
+		curVal, exists := target[k]
+		if !exists {
+			continue
+		}
+		next := append(slices.Clip(prefix), k)
+		if ownedSub, ok := ownedVal.(map[string]any); ok && len(ownedSub) > 0 {
+			curSub, ok := curVal.(map[string]any)
+			if !ok {
+				*keptModified = append(*keptModified, formatKeyPath(next))
+				continue
+			}
+			if removeOwnedKeys(curSub, ownedSub, next, keptModified) {
+				removed = true
+				if len(curSub) == 0 {
+					delete(target, k)
+				}
+			}
+			continue
+		}
+		if reflect.DeepEqual(normalizeValue(curVal), normalizeValue(ownedVal)) {
+			delete(target, k)
+			removed = true
+		} else {
+			*keptModified = append(*keptModified, formatKeyPath(next))
+		}
+	}
+	return removed
+}
+
+func formatKeyPath(parts []string) string {
+	var b strings.Builder
+	for i, p := range parts {
+		needsQuote := p == "" || strings.ContainsAny(p, ". \t\r\n[]\"")
+		if needsQuote {
+			fmt.Fprintf(&b, "[%q]", p)
+			continue
+		}
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(p)
+	}
+	return b.String()
+}
+
+// normalizeValue canonicalizes numeric and container representations across
+// JSON, YAML, TOML, and cty so value comparisons are format-independent.
+func normalizeValue(v any) any {
+	switch t := v.(type) {
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i
+		}
+		if f, err := t.Float64(); err == nil {
+			return normalizeFloat(f)
+		}
+		return t.String()
+	case int:
+		return int64(t)
+	case int32:
+		return int64(t)
+	case int64:
+		return t
+	case uint:
+		if uint64(t) <= math.MaxInt64 {
+			return int64(t)
+		}
+		return uint64(t)
+	case uint32:
+		return int64(t)
+	case uint64:
+		if t <= math.MaxInt64 {
+			return int64(t)
+		}
+		return t
+	case float32:
+		return normalizeFloat(float64(t))
+	case float64:
+		return normalizeFloat(t)
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[k] = normalizeValue(e)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(t))
+		for i, m := range t {
+			out[i] = normalizeValue(m)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = normalizeValue(e)
+		}
+		return out
+	case time.Time:
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return v
+}
+
+func normalizeFloat(f float64) any {
+	const maxInt64Float = 9223372036854775808.0 // 2^63
+	if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= -maxInt64Float && f < maxInt64Float && math.Trunc(f) == f {
+		return int64(f)
+	}
+	return f
+}
+
+func isZordonMarkerLine(line, comment string) bool {
+	if strings.HasPrefix(line, comment+" >>> zordon:") || strings.HasPrefix(line, comment+" <<< zordon:") {
+		return true
+	}
+	for _, tok := range []string{" >>> zordon:", " <<< zordon:"} {
+		if before, _, ok := strings.Cut(line, tok); ok && before != "" && !strings.ContainsAny(before, " \t") {
+			return true
+		}
+	}
+	return false
+}
+
+func trimEdgeLineEndings(s string) string {
+	for {
+		switch {
+		case strings.HasPrefix(s, "\r\n"):
+			s = s[2:]
+		case strings.HasPrefix(s, "\n"):
+			s = s[1:]
+		default:
+			goto trimRight
+		}
+	}
+trimRight:
+	for {
+		switch {
+		case strings.HasSuffix(s, "\r\n"):
+			s = s[:len(s)-2]
+		case strings.HasSuffix(s, "\n"):
+			s = s[:len(s)-1]
+		default:
+			return s
+		}
+	}
+}
+
+func mergePatch(target map[string]any, patch map[string]any) (map[string]any, error) {
 	if target == nil {
 		target = map[string]any{}
 	}
@@ -216,10 +556,17 @@ func mergePatch(target map[string]any, patch map[string]any) map[string]any {
 			target[k] = v
 			continue
 		}
+		if _, nonStr := target[k].(map[any]any); nonStr {
+			return nil, fmt.Errorf("cannot merge into key %q: existing object has non-string map keys", k)
+		}
 		prev, _ := target[k].(map[string]any)
-		target[k] = mergePatch(prev, sub)
+		merged, err := mergePatch(prev, sub)
+		if err != nil {
+			return nil, err
+		}
+		target[k] = merged
 	}
-	return target
+	return target, nil
 }
 
 // normalizeJSON turns the json.Number values UseNumber produces back into

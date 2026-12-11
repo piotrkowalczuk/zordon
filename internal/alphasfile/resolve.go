@@ -62,6 +62,15 @@ type LoadOptions struct {
 	// UpdateAll re-resolves every one.
 	Update    []string
 	UpdateAll bool
+	// LoadWorkspaceImports resolves, fetches, and parses imports inside the
+	// entrypoint's workspace {} block. When false, workspace fragments are not
+	// touched (so a broken or missing fragment never blocks stack commands
+	// like start/status), while already-pinned workspace-only repos in
+	// zordon.lock are still marked used so rewriting the lock never prunes them.
+	LoadWorkspaceImports bool
+	// ReadOnlyLock reads existing pins from LockPath as normal, but never
+	// creates or rewrites zordon.lock (used by --dry-run previews).
+	ReadOnlyLock bool
 }
 
 // LockChange is one lock entry that loading added or moved.
@@ -111,11 +120,44 @@ type resolved struct {
 	confine  string
 	repoAt   string
 	origin   string
+	module   string
+	ref      string
+	commit   string
+	sub      string
+	modRoot  string
+}
+
+func (r resolved) describeTarget() string {
+	p := r.sub
+	if p == "" {
+		p = "."
+	}
+	if r.commit != "" {
+		rev := r.commit
+		if len(rev) > 12 {
+			rev = rev[:12]
+		}
+		if r.ref != "" {
+			rev = r.ref + " (" + rev + ")"
+		}
+		return fmt.Sprintf("module %s at %s, path %s", r.module, rev, p)
+	}
+	if r.origin != "" {
+		mod := r.module
+		if mod == "" {
+			mod = r.path
+		}
+		return fmt.Sprintf("module %s (%s), path %s", mod, r.origin, p)
+	}
+	return fmt.Sprintf("path %s", r.path)
 }
 
 type importSource interface {
 	visit(f *treeFile) error
 	resolve(importer *treeFile, imp *importBlock) (resolved, error)
+	modRootFor(dir string) (string, error)
+	shouldLoadWorkspaceImports() bool
+	preserveWorkspaceLocks(entry *treeFile)
 }
 
 type identitySource struct {
@@ -219,6 +261,56 @@ func (s *identitySource) visit(f *treeFile) error {
 	return nil
 }
 
+func (s *identitySource) modRootFor(dir string) (string, error) {
+	mod, err := s.modAbove(dir, "")
+	if err != nil || mod == nil {
+		return "", err
+	}
+	return filepath.Dir(mod.path), nil
+}
+
+func (s *identitySource) shouldLoadWorkspaceImports() bool {
+	return s.opts.LoadWorkspaceImports
+}
+
+func (s *identitySource) preserveWorkspaceLocks(entry *treeFile) {
+	if entry == nil || entry.root == nil || entry.root.Workspace == nil {
+		return
+	}
+	sc := s.scopes[entry]
+	if sc == nil {
+		return
+	}
+	for _, wi := range entry.root.Workspace.Imports {
+		if isLocalPath(wi.Path) {
+			continue
+		}
+		parsed, err := zgit.ParseIdentity(wi.Path)
+		if err != nil || !parsed.Ref().IsEmpty() {
+			continue
+		}
+		repoStr := parsed.Repo().String()
+		reqKey, req := matchRequire(sc.reqs, repoStr, parsed.Sub())
+		if req == nil {
+			continue
+		}
+		k := sourceKey{repo: reqKey, ref: req.ref}
+		if _, locked := s.lock.repos[k]; locked {
+			s.lock.preserve[k] = true
+		}
+		if len(s.opts.Search) > 0 {
+			synImp := &importBlock{Path: wi.Path, DefRange: wi.DefRange, keyword: "workspace import"}
+			if _, ok, serr := s.search(synImp, parsed.Path()); serr == nil && ok {
+				for lk := range s.lock.repos {
+					if lk.repo == reqKey || lk.repo == repoStr {
+						s.lock.preserve[lk] = true
+					}
+				}
+			}
+		}
+	}
+}
+
 func (s *identitySource) resolve(importer *treeFile, imp *importBlock) (resolved, error) {
 	if imp.Git != nil {
 		return resolved{}, fmt.Errorf("%s: %s %q: remote imports (git {}) are not supported yet; name the repository in the path instead, such as github.com/owner/repo/dir, and pin it with require", imp.DefRange, imp.keyword, imp.Path)
@@ -305,6 +397,11 @@ func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, raw
 		confine:  dest,
 		repoAt:   repoAt,
 		origin:   repoStr + "@" + commit.Short(),
+		module:   repoStr,
+		ref:      ref.String(),
+		commit:   commit.String(),
+		sub:      sub,
+		modRoot:  dest,
 	})
 }
 
@@ -331,7 +428,8 @@ func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (res
 		return resolved{}, err
 	}
 	sub := filepath.ToSlash(rel)
-	if own, _, ok := strings.Cut(importer.repoAt, "@"); ok && sub != "." {
+	own, commit, ok := strings.Cut(importer.repoAt, "@")
+	if ok && sub != "." {
 		sc := s.scopes[importer]
 		reqKey, _ := matchRequire(sc.reqs, own, sub)
 		entryKey, _ := matchRequire(s.entry.reqs, own, sub)
@@ -345,6 +443,10 @@ func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (res
 		confine:  importer.confine,
 		repoAt:   importer.repoAt,
 		origin:   importer.origin,
+		module:   own,
+		commit:   commit,
+		sub:      sub,
+		modRoot:  importer.confine,
 	}, nil
 }
 
@@ -357,13 +459,20 @@ func confined(root, p string) bool {
 }
 
 func (s *identitySource) search(imp *importBlock, id string) (resolved, bool, error) {
-	type hit struct{ dir, path, how string }
+	type hit struct{ dir, path, how, module, sub, modRoot string }
 	var hits []hit
 	for _, dir := range s.opts.Search {
-		if subPath, subMod, err := s.subModOf(dir, id); err != nil {
+		if subPath, subMod, subRoot, subRest, err := s.subModOf(dir, id); err != nil {
 			return resolved{}, false, err
 		} else if subMod != "" {
-			hits = append(hits, hit{dir: dir, path: subPath, how: fmt.Sprintf("zordon.mod: module %q", subMod)})
+			hits = append(hits, hit{
+				dir:     dir,
+				path:    subPath,
+				how:     fmt.Sprintf("zordon.mod: module %q", subMod),
+				module:  subMod,
+				sub:     subRest,
+				modRoot: subRoot,
+			})
 			continue
 		}
 		mod, err := s.modOf(dir)
@@ -372,18 +481,46 @@ func (s *identitySource) search(imp *importBlock, id string) (resolved, bool, er
 		}
 		if mod != "" && (id == mod || strings.HasPrefix(id, mod+"/")) {
 			rest := strings.TrimPrefix(strings.TrimPrefix(id, mod), "/")
-			hits = append(hits, hit{dir: dir, path: filepath.Join(dir, filepath.FromSlash(rest)), how: fmt.Sprintf("zordon.mod: module %q", mod)})
+			hits = append(hits, hit{
+				dir:     dir,
+				path:    filepath.Join(dir, filepath.FromSlash(rest)),
+				how:     fmt.Sprintf("zordon.mod: module %q", mod),
+				module:  mod,
+				sub:     rest,
+				modRoot: dir,
+			})
 			continue
 		}
 		if p := filepath.Join(dir, filepath.FromSlash(id)); zfs.Exists(p) {
-			hits = append(hits, hit{dir: dir, path: p, how: "path " + p})
+			modName, subRest, modRoot := id, "", dir
+			if parsed, perr := zgit.ParseIdentity(id); perr == nil {
+				modName = parsed.Repo().String()
+				subRest = parsed.Sub()
+				modRoot = filepath.Join(dir, filepath.FromSlash(modName))
+			}
+			hits = append(hits, hit{
+				dir:     dir,
+				path:    p,
+				how:     "path " + p,
+				module:  modName,
+				sub:     subRest,
+				modRoot: modRoot,
+			})
 		}
 	}
 	switch len(hits) {
 	case 0:
 		return resolved{}, false, nil
 	case 1:
-		return resolved{path: hits[0].path, identity: hits[0].path, origin: "search " + hits[0].dir}, true, nil
+		h := hits[0]
+		return resolved{
+			path:     h.path,
+			identity: h.path,
+			origin:   "search " + h.dir,
+			module:   h.module,
+			sub:      h.sub,
+			modRoot:  h.modRoot,
+		}, true, nil
 	}
 	lines := make([]string, len(hits))
 	for i, h := range hits {
@@ -400,20 +537,20 @@ func (s *identitySource) modOf(dir string) (string, error) {
 	return mod.module, nil
 }
 
-func (s *identitySource) subModOf(dir, id string) (string, string, error) {
+func (s *identitySource) subModOf(dir, id string) (string, string, string, string, error) {
 	parsed, err := zgit.ParseIdentity(id)
 	if err != nil || parsed.Sub() == "" {
-		return "", "", nil
+		return "", "", "", "", nil
 	}
 	for cur := parsed.Sub(); cur != ""; {
 		subDir := filepath.Join(dir, filepath.FromSlash(cur))
 		mod, err := s.modOf(subDir)
 		if err != nil {
-			return "", "", err
+			return "", "", "", "", err
 		}
 		if mod != "" && (id == mod || strings.HasPrefix(id, mod+"/")) {
 			rest := strings.TrimPrefix(strings.TrimPrefix(id, mod), "/")
-			return filepath.Join(subDir, filepath.FromSlash(rest)), mod, nil
+			return filepath.Join(subDir, filepath.FromSlash(rest)), mod, subDir, rest, nil
 		}
 		if i := strings.LastIndexByte(cur, '/'); i >= 0 {
 			cur = cur[:i]
@@ -421,7 +558,7 @@ func (s *identitySource) subModOf(dir, id string) (string, string, error) {
 			cur = ""
 		}
 	}
-	return "", "", nil
+	return "", "", "", "", nil
 }
 
 func (s *identitySource) modIn(dir string) (*modFile, error) {
@@ -454,7 +591,7 @@ func (s *identitySource) modAbove(dir, confine string) (*modFile, error) {
 }
 
 func sameCheckout(importer *treeFile, repo, sub string) (resolved, bool) {
-	own, _, ok := strings.Cut(importer.repoAt, "@")
+	own, commit, ok := strings.Cut(importer.repoAt, "@")
 	if !ok || own != repo {
 		return resolved{}, false
 	}
@@ -464,6 +601,10 @@ func sameCheckout(importer *treeFile, repo, sub string) (resolved, bool) {
 		confine:  importer.confine,
 		repoAt:   importer.repoAt,
 		origin:   importer.origin,
+		module:   own,
+		commit:   commit,
+		sub:      sub,
+		modRoot:  importer.confine,
 	}, true
 }
 
@@ -557,12 +698,13 @@ func (s *identitySource) updating(reqKey, vcsRepo string) bool {
 }
 
 type lockFile struct {
-	path    string
-	repos   map[sourceKey]zgit.Commit
-	initial map[string]lockEntry
-	used    map[sourceKey]bool
-	sources map[sourceKey]zgit.Commit
-	dirty   bool
+	path     string
+	repos    map[sourceKey]zgit.Commit
+	initial  map[string]lockEntry
+	used     map[sourceKey]bool
+	preserve map[sourceKey]bool
+	sources  map[sourceKey]zgit.Commit
+	dirty    bool
 }
 
 type sourceKey struct {
@@ -590,11 +732,12 @@ type lockDoc struct {
 
 func readLock(path string) (*lockFile, error) {
 	l := &lockFile{
-		path:    path,
-		repos:   map[sourceKey]zgit.Commit{},
-		initial: map[string]lockEntry{},
-		used:    map[sourceKey]bool{},
-		sources: map[sourceKey]zgit.Commit{},
+		path:     path,
+		repos:    map[sourceKey]zgit.Commit{},
+		initial:  map[string]lockEntry{},
+		used:     map[sourceKey]bool{},
+		preserve: map[sourceKey]bool{},
+		sources:  map[sourceKey]zgit.Commit{},
 	}
 	if path == "" || !zfs.Exists(path) {
 		return l, nil
@@ -661,7 +804,7 @@ func (l *lockFile) write(pruneRepos bool) error {
 	})
 	repos := make([]sourceKey, 0, len(l.repos))
 	for k := range l.repos {
-		if !pruneRepos || l.used[k] {
+		if !pruneRepos || l.used[k] || l.preserve[k] {
 			repos = append(repos, k)
 		}
 	}

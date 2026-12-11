@@ -140,8 +140,9 @@ workspace {
 	if err != nil {
 		t.Fatalf("renderWorkspaceFor: %v", err)
 	}
-	if len(spec.Files) != 2 {
-		t.Fatalf("got %d files, want the block resolved", len(spec.Files))
+	br, err := spec.BranchFor("app", "go")
+	if err != nil || br.String() != "zordon/feature/app" {
+		t.Fatalf("BranchFor = (%q, %v), want zordon/feature/app", br.String(), err)
 	}
 
 	if got := readBack(t, edited); got != "EDITED BY THE USER\n" {
@@ -443,7 +444,7 @@ service "go" "app" {
 	kc := zlock.NewGlobalKeychain(home)
 	evil := mustWorkspaceName(t, "evil")
 
-	if err := runWorkspaceApply(discardLogger(), io.Discard, evil, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
+	if err := runWorkspaceApply(discardLogger(), io.Discard, evil, false, false, false, home, kc); !errors.Is(err, zfs.ErrPathEscape) {
 		t.Errorf("runWorkspaceApply(evil) = %v, want zfs.ErrPathEscape", err)
 	}
 	if err := runWorkspaceServiceAdd(t.Context(), discardLogger(), io.Discard, evil, []string{"app"}, home, kc); !errors.Is(err, zfs.ErrPathEscape) {

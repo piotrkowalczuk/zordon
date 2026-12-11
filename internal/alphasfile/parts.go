@@ -37,8 +37,14 @@ func (t *Tree) loadParts(f *treeFile) error {
 	sort.Strings(names)
 	for _, name := range names {
 		path := filepath.Join(f.dir, name)
-		if f.confine != "" && !confined(f.confine, path) {
-			return fmt.Errorf("%s leaves the checkout of %s", path, f.repoAt)
+		bound := f.confine
+		boundLabel := "the checkout of " + f.repoAt
+		if bound == "" && f.modRoot != "" {
+			bound = f.modRoot
+			boundLabel = "the module root " + f.modRoot
+		}
+		if bound != "" && !confined(bound, path) {
+			return fmt.Errorf("%s leaves %s", path, boundLabel)
 		}
 		b, err := zfs.Read(path)
 		if err != nil {
@@ -67,6 +73,21 @@ func (t *Tree) loadParts(f *treeFile) error {
 }
 
 func checkPart(f *treeFile, part *rootBlock, path string) error {
+	if f.fragment != nil {
+		if len(part.WorkspaceFragments) == 0 {
+			return fmt.Errorf("%s: a part of workspace_fragment %q (%s) must open it with workspace_fragment %q {} like its %s does", path, f.fragment.Name, f.path, f.fragment.Name, invocation.AlphasfileName)
+		}
+		if err := checkWorkspaceFragmentFile(part); err != nil {
+			return err
+		}
+		if got := part.WorkspaceFragments[0].Name; got != f.fragment.Name {
+			return fmt.Errorf("%s: workspace_fragment %q, but %s next to it declares workspace_fragment %q; every part of a directory opens the same workspace_fragment", part.WorkspaceFragments[0].DefRange, got, f.path, f.fragment.Name)
+		}
+		return nil
+	}
+	if len(part.WorkspaceFragments) > 0 {
+		return fmt.Errorf("%s: workspace_fragment %q in %s, a part of %s; a workspace_fragment lives in a directory of its own", part.WorkspaceFragments[0].DefRange, part.WorkspaceFragments[0].Name, path, f.path)
+	}
 	if f.block == nil {
 		if len(part.Packages) > 0 {
 			return fmt.Errorf("%s: package %q in %s, a part of the entrypoint %s; a package lives in a directory of its own", part.Packages[0].DefRange, part.Packages[0].Name, path, f.path)
@@ -109,6 +130,27 @@ func mergeRoot(dst, part *rootBlock) error {
 	if len(dst.Packages) == 1 && len(part.Packages) == 1 {
 		return mergePackage(dst.Packages[0], part.Packages[0])
 	}
+	if len(dst.WorkspaceFragments) == 1 && len(part.WorkspaceFragments) == 1 {
+		return mergeWorkspaceFragment(dst.WorkspaceFragments[0], part.WorkspaceFragments[0])
+	}
+	return nil
+}
+
+func mergeWorkspaceFragment(dst, part *workspaceFragmentBlock) error {
+	for name, decl := range part.inputs {
+		if _, dup := dst.inputs[name]; dup {
+			return fmt.Errorf("%s: input %q of workspace_fragment %q is already declared in another part (%s)", part.DefRange, name, dst.Name, dst.DefRange.Filename)
+		}
+		if dst.inputs == nil {
+			dst.inputs = map[string]*inputDecl{}
+		}
+		dst.inputs[name] = decl
+	}
+	if dst.InputsRange == (hcl.Range{}) {
+		dst.InputsRange = part.InputsRange
+	}
+	dst.Files = append(dst.Files, part.Files...)
+	dst.Imports = append(dst.Imports, part.Imports...)
 	return nil
 }
 

@@ -96,6 +96,7 @@ func pkgGet(out io.Writer, af string, opts alphasfile.LoadOptions, arg string) e
 func updateLock(out io.Writer, af string, opts alphasfile.LoadOptions, repos []string) error {
 	opts.Update = repos
 	opts.UpdateAll = len(repos) == 0
+	opts.LoadWorkspaceImports = true
 	tree, err := alphasfile.LoadTreeWith(af, opts)
 	if err != nil {
 		return err

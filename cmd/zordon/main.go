@@ -234,7 +234,7 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	wsFlags := ff.NewFlagSet("workspace").SetParent(rootFlags)
 	wsCmd := &ff.Command{
 		Name:      "workspace",
-		Usage:     "zordon workspace <create|list|rm|service> [args]",
+		Usage:     "zordon workspace <create|apply|list|rm|service> [args]",
 		ShortHelp: "manage parallel workspaces (isolated state/ports over the same Alphasfile)",
 		Flags:     wsFlags,
 		// No Exec: bare `zordon workspace` prints help listing the subcommands.
@@ -351,17 +351,23 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		Usage:     "target workspace (default: the one the current directory is in)",
 		NoDefault: true,
 	})
+	wsApplyDryRun := wsApplyFlags.BoolLong("dry-run", "show planned workspace file changes without writing or deleting anything")
+	wsApplyDiff := wsApplyFlags.BoolLong("diff", "print unified diffs of planned file changes")
+	wsApplyForce := wsApplyFlags.Bool('f', "force", "overwrite pre-existing unmanaged files declared by workspace imports")
 	wsApplyCmd := &ff.Command{
 		Name:      "apply",
-		Usage:     "zordon workspace apply [--workspace <name>]",
+		Usage:     "zordon workspace apply [--workspace <name>] [--dry-run] [--diff] [--force]",
 		ShortHelp: "write the declared workspace files into an existing workspace",
-		Flags:     withoutEnvFlags(wsApplyFlags, "workspace"),
+		Flags:     withoutEnvFlags(wsApplyFlags, "workspace", "dry-run", "diff", "force"),
 		Exec: func(ctx context.Context, args []string) error {
+			if len(args) > 0 {
+				return fmt.Errorf("unexpected argument %q; pass --workspace=%s", args[0], args[0])
+			}
 			zordonHome, kc, err := homeAndKeychain()
 			if err != nil {
 				return err
 			}
-			return runWorkspaceApply(zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsApplyWorkspace, zordonHome, kc)
+			return runWorkspaceApply(zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsApplyWorkspace, *wsApplyDryRun, *wsApplyDiff, *wsApplyForce, zordonHome, kc)
 		},
 	}
 	wsServiceCmd.Subcommands = []*ff.Command{wsServiceAddCmd, wsServiceRmCmd}

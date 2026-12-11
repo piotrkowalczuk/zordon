@@ -1,0 +1,23 @@
+sysenv = ["HOME", "USER", "PATH", "LANG", "LC_ALL", "TZ", "TERM", "TMPDIR"]
+
+# Compose workspace files from two local workspace_fragment modules plus
+# entrypoint-owned files. Import order establishes last-wins precedence for
+# `create` targets (./agentic_core -> ./team_security -> entrypoint), while
+# `merge` enforces disjoint keys and `region` isolates each owner via
+# namespaced markers.
+workspace {
+  import "./agentic_core" {
+    inputs = {
+      team = "payments"
+    }
+  }
+
+  import "./team_security" {}
+
+  file "guide" {
+    path = "CLAUDE.md"
+    region {
+      body = "Project-specific notes for workspace ${workspace.name}."
+    }
+  }
+}

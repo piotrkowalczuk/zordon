@@ -83,18 +83,19 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 		return err
 	}
 	af := ws.Project().Alphasfile()
-	spec, err := alphasfile.RenderWorkspace(af, inv)
+	tree, err := loadWorkspaceTree(af, zordonHome, kc, false)
 	if err != nil {
 		return err
 	}
-	metas, err := parseServices(zordonHome, kc, af)
+	spec, err := alphasfile.RenderWorkspaceFromTree(tree, inv)
 	if err != nil {
 		return err
 	}
-	fileTargets, err := planWorkspaceFiles(spec, inv, serviceSourceDirsFromMetas(metas))
+	metas, err := alphasfile.ParseServicesFromTree(tree)
 	if err != nil {
 		return err
 	}
+	protected := serviceSourceDirsFromMetas(metas)
 	picks := args[1:]
 	checkoutItems, err := planCheckoutServices(spec, ws, metas, picks, zordonHome)
 	if err != nil {
@@ -116,9 +117,25 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	// Generated files land BEFORE the checkouts: an agent or a dev container
 	// reads them the moment the directory exists, and while src/ is still
 	// absent nothing can accidentally be written into a service's git tree.
-	if err := writeWorkspaceFiles(spec, fileTargets, log, out); err != nil {
+	var unlockWS zlock.UnlockFunc
+	if kc.IsSet() {
+		var lockErr error
+		unlockWS, lockErr = kc.ForWorkspace(inv.StateDir).TryLockZordon()
+		if lockErr != nil {
+			rollback(nil)
+			return lockErr
+		}
+	}
+	filePlan, execErr := PlanWorkspaceChanges(spec, inv, protected)
+	if execErr == nil {
+		execErr = ExecuteWorkspacePlan(filePlan, log, out, false)
+	}
+	if unlockWS != nil {
+		unlockWS()
+	}
+	if execErr != nil {
 		rollback(nil)
-		return err
+		return execErr
 	}
 
 	// Materialize source checkouts. With no service args, every workspaceable
@@ -162,7 +179,7 @@ func applyTarget(flag invocation.WorkspaceName, cwd string) (invocation.Workspac
 // runWorkspaceApply re-renders the declared files for an existing workspace.
 // It is also the only way the project root ("main") ever gets them: main is
 // never created, so it has no create step to hang them off.
-func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.WorkspaceName, zordonHome string, kc zlock.GlobalKeychain) error {
+func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.WorkspaceName, dryRun, showDiff, force bool, zordonHome string, kc zlock.GlobalKeychain) error {
 	cwd, err := zfs.Getwd()
 	if err != nil {
 		return err
@@ -180,45 +197,80 @@ func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.Workspac
 			return fmt.Errorf("no such workspace %q; create it with: zordon workspace create %s", ws.Name().Name(), ws.Name().Name())
 		}
 	}
-	spec, err := applyWorkspaceTo(log, out, ws, zordonHome, kc)
+	spec, plan, err := applyWorkspaceWithOptions(log, out, ws, dryRun, showDiff, force, zordonHome, kc)
 	if err != nil {
 		return err
 	}
-	if len(spec.Files) == 0 {
+	if len(spec.Files) == 0 && !plan.HasChanges() {
 		fmt.Fprintf(out, "no workspace files declared (add a top-level workspace { file ... } block)\n")
 	}
 	return nil
 }
 
-// renderWorkspaceFor resolves the workspace block WITHOUT writing anything,
-// for callers that only need the branch template (`workspace service add`).
+// renderWorkspaceFor resolves the workspace branch template WITHOUT fetching
+// fragments or writing anything, for callers that only need branch names
+// (`workspace service add`).
 func renderWorkspaceFor(ws invocation.Workspace) (*alphasfile.WorkspaceSpec, error) {
 	inv, err := ws.Invocation()
 	if err != nil {
 		return nil, err
 	}
-	return alphasfile.RenderWorkspace(ws.Project().Alphasfile(), inv)
+	return alphasfile.RenderWorkspaceBranch(ws.Project().Alphasfile(), inv)
 }
 
 // applyWorkspaceTo renders and writes the declared files for ws.
 func applyWorkspaceTo(log *zlog.Logger, out io.Writer, ws invocation.Workspace, zordonHome string, kc zlock.GlobalKeychain) (*alphasfile.WorkspaceSpec, error) {
+	spec, _, err := applyWorkspaceWithOptions(log, out, ws, false, false, false, zordonHome, kc)
+	return spec, err
+}
+
+func applyWorkspaceWithOptions(log *zlog.Logger, out io.Writer, ws invocation.Workspace, dryRun, showDiff, force bool, zordonHome string, kc zlock.GlobalKeychain) (*alphasfile.WorkspaceSpec, *WorkspacePlan, error) {
 	inv, err := ws.Invocation()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if !dryRun && kc.IsSet() {
+		unlock, err := kc.ForWorkspace(inv.StateDir).TryLockZordon()
+		if err != nil {
+			return nil, nil, err
+		}
+		defer unlock()
 	}
 	af := ws.Project().Alphasfile()
-	spec, err := alphasfile.RenderWorkspace(af, inv)
+	tree, err := loadWorkspaceTree(af, zordonHome, kc, dryRun)
+	if err != nil {
+		return nil, nil, err
+	}
+	spec, err := alphasfile.RenderWorkspaceFromTree(tree, inv)
+	if err != nil {
+		return nil, nil, err
+	}
+	metas, err := alphasfile.ParseServicesFromTree(tree)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan, err := PlanWorkspaceChangesWith(spec, inv, serviceSourceDirsFromMetas(metas), PlanOptions{Force: force})
+	if err != nil {
+		return nil, nil, err
+	}
+	if dryRun {
+		renderWorkspacePlan(plan, out, showDiff)
+		return spec, plan, nil
+	}
+	if err := ExecuteWorkspacePlan(plan, log, out, showDiff); err != nil {
+		return nil, nil, err
+	}
+	return spec, plan, nil
+}
+
+func loadWorkspaceTree(afPath, zordonHome string, kc zlock.GlobalKeychain, readOnlyLock bool) (*alphasfile.Tree, error) {
+	opts, err := loadOptions(zordonHome, kc, afPath, nil)
 	if err != nil {
 		return nil, err
 	}
-	protected, err := serviceSourceDirs(af, zordonHome, kc)
-	if err != nil {
-		return nil, err
-	}
-	if err := applyWorkspaceFiles(spec, inv, protected, log, out); err != nil {
-		return nil, err
-	}
-	return spec, nil
+	opts.LoadWorkspaceImports = true
+	opts.ReadOnlyLock = readOnlyLock
+	return alphasfile.LoadTreeWith(afPath, opts)
 }
 
 // serviceSourceDirs lists the trees the services build from, so a generated

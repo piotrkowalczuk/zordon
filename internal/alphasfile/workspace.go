@@ -1,6 +1,7 @@
 package alphasfile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -19,6 +21,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/znet"
+	"github.com/piotrkowalczuk/zordon/internal/ztypes"
 )
 
 // DefaultBranchTemplate is the branch a picked service's checkout lives on
@@ -74,6 +77,9 @@ type WorkspaceFile struct {
 	Data    any         // merge
 	Format  zdoc.Format // merge
 	Comment string      // region
+	// Owner identifies the workspace import that produced this file
+	// ("<importPath>" or "<importPath>#<alias>"); empty for entrypoint files.
+	Owner string
 }
 
 // WorkspaceSpec is a resolved top-level `workspace {}` block.
@@ -104,28 +110,62 @@ func RenderWorkspace(path string, inv *invocation.InvocationState) (*WorkspaceSp
 	if err != nil {
 		return nil, err
 	}
-
-	spec := &WorkspaceSpec{inv: inv, branchTemplate: DefaultBranchTemplate}
-	if ws == nil {
-		return spec, nil
+	if ws != nil && len(ws.Imports) > 0 {
+		return RenderWorkspaceWith(path, inv, LoadOptions{})
 	}
-	if attrSet(ws.Branch) {
+	return renderWorkspaceBlock(ws, b, nil, inv)
+}
+
+// RenderWorkspaceWith loads the manifest tree with opts (resolving remote
+// workspace fragment imports via require / zordon.lock / zordon.work) and
+// resolves the top-level `workspace {}` block for inv.
+func RenderWorkspaceWith(path string, inv *invocation.InvocationState, opts LoadOptions) (*WorkspaceSpec, error) {
+	if inv == nil {
+		panic("alphasfile: RenderWorkspaceWith requires an invocation")
+	}
+	opts.LoadWorkspaceImports = true
+	tree, err := LoadTreeWith(path, opts)
+	if err != nil {
+		return nil, err
+	}
+	return RenderWorkspaceFromTree(tree, inv)
+}
+
+// RenderWorkspaceFromTree resolves the entrypoint's `workspace {}` block and
+// all imported workspace fragments from an already-loaded Tree.
+func RenderWorkspaceFromTree(tree *Tree, inv *invocation.InvocationState) (*WorkspaceSpec, error) {
+	if tree == nil {
+		panic("alphasfile: RenderWorkspaceFromTree requires a non-nil tree")
+	}
+	if inv == nil {
+		panic("alphasfile: RenderWorkspaceFromTree requires an invocation")
+	}
+	entry := tree.files[0]
+	if entry.root.Workspace != nil && len(entry.root.Workspace.Imports) > 0 && !tree.wsImportsLoaded {
+		panic("alphasfile: RenderWorkspaceFromTree called on a Tree loaded without LoadWorkspaceImports")
+	}
+	var src []byte
+	if entry.root.Workspace != nil {
+		src = entry.srcOf(entry.root.Workspace.DefRange.Filename)
+	}
+	return renderWorkspaceBlock(entry.root.Workspace, src, tree.wsImports, inv)
+}
+
+// RenderWorkspaceBranch parses only the entrypoint's `workspace { branch }`
+// template without resolving or fetching workspace imports — for callers like
+// `zordon workspace service add` that only need branch names.
+func RenderWorkspaceBranch(path string, inv *invocation.InvocationState) (*WorkspaceSpec, error) {
+	if inv == nil {
+		panic("alphasfile: RenderWorkspaceBranch requires an invocation")
+	}
+	ws, b, err := unitWorkspace(path)
+	if err != nil {
+		return nil, err
+	}
+	spec := &WorkspaceSpec{inv: inv, branchTemplate: DefaultBranchTemplate}
+	if ws != nil && attrSet(ws.Branch) {
 		spec.branch = ws.Branch
 		spec.branchTemplate = templateSource(ws.Branch, b)
-	}
-
-	ctx := workspaceCtx(inv)
-	seen := make(map[string]bool, len(ws.Files))
-	for _, fb := range ws.Files {
-		if seen[fb.Name] {
-			return nil, fmt.Errorf("workspace.file %q: declared twice", fb.Name)
-		}
-		seen[fb.Name] = true
-		wf, err := resolveWorkspaceFile(fb, ctx, inv)
-		if err != nil {
-			return nil, fmt.Errorf("workspace.file %q: %w", fb.Name, err)
-		}
-		spec.Files = append(spec.Files, wf)
 	}
 	return spec, nil
 }
@@ -182,7 +222,155 @@ func (s *WorkspaceSpec) BranchTemplate() string {
 	return s.branchTemplate
 }
 
-func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, inv *invocation.InvocationState) (*WorkspaceFile, error) {
+type workspaceEvalEnv struct {
+	inv         *invocation.InvocationState
+	baseDir     string
+	confineRoot string
+	rootLabel   string
+	confined    bool
+	inputs      map[string]cty.Value
+}
+
+func renderWorkspaceBlock(ws *workspaceRootBlock, src []byte, wsImports []*wsImport, inv *invocation.InvocationState) (*WorkspaceSpec, error) {
+	spec := &WorkspaceSpec{inv: inv, branchTemplate: DefaultBranchTemplate}
+	if ws == nil {
+		return spec, nil
+	}
+	if attrSet(ws.Branch) {
+		spec.branch = ws.Branch
+		spec.branchTemplate = templateSource(ws.Branch, src)
+	}
+
+	entryEnv := workspaceEvalEnv{
+		inv:         inv,
+		baseDir:     inv.ProjectRoot(),
+		confineRoot: inv.ProjectRoot(),
+		rootLabel:   "project root",
+		confined:    false,
+	}
+	entryCtx := workspaceCtx(entryEnv)
+
+	// Emit imported fragments first (in declaration order), followed by the
+	// entrypoint's own files, so slice order matches last-wins precedence
+	// (import A -> import B -> entrypoint).
+	for _, imp := range wsImports {
+		frag := imp.file.fragment
+		fragEnv := workspaceEvalEnv{
+			inv:         inv,
+			baseDir:     imp.file.dir,
+			confineRoot: imp.file.modRoot,
+			rootLabel:   "module root",
+			confined:    imp.remote,
+		}
+		baseFragCtx := workspaceCtx(fragEnv)
+		inputs, err := evalFragmentInputs(imp.block, frag, entryCtx, baseFragCtx)
+		if err != nil {
+			return nil, err
+		}
+		fragEnv.inputs = inputs
+		fragCtx := workspaceCtx(fragEnv)
+
+		fragSeen := make(map[string]bool, len(frag.Files))
+		for _, fb := range frag.Files {
+			if fragSeen[fb.Name] {
+				return nil, fmt.Errorf("workspace import %q: file %q: declared twice", imp.owner, fb.Name)
+			}
+			fragSeen[fb.Name] = true
+			wf, err := resolveWorkspaceFile(fb, fragCtx, fragEnv, imp.owner)
+			if err != nil {
+				return nil, fmt.Errorf("workspace import %q: file %q: %w", imp.owner, fb.Name, err)
+			}
+			spec.Files = append(spec.Files, wf)
+		}
+	}
+
+	seen := make(map[string]bool, len(ws.Files))
+	for _, fb := range ws.Files {
+		if seen[fb.Name] {
+			return nil, fmt.Errorf("workspace.file %q: declared twice", fb.Name)
+		}
+		seen[fb.Name] = true
+		wf, err := resolveWorkspaceFile(fb, entryCtx, entryEnv, "")
+		if err != nil {
+			return nil, fmt.Errorf("workspace.file %q: %w", fb.Name, err)
+		}
+		spec.Files = append(spec.Files, wf)
+	}
+	return spec, nil
+}
+
+func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, callerCtx, fragCtx *hcl.EvalContext) (map[string]cty.Value, error) {
+	type passedArg struct {
+		val cty.Value
+		at  hcl.Range
+	}
+	passed := map[string]passedArg{}
+	if wi.InputsRange != (hcl.Range{}) {
+		obj, ok := wi.Inputs.(*hclsyntax.ObjectConsExpr)
+		if !ok {
+			return nil, fmt.Errorf("%s: workspace import %q: inputs must be an object such as { name = value }", wi.InputsRange, wi.Path)
+		}
+		for _, item := range obj.Items {
+			name, ok := staticKey(item.KeyExpr)
+			if !ok {
+				return nil, fmt.Errorf("%s: workspace import %q: inputs must be an object such as { name = value }", item.KeyExpr.Range(), wi.Path)
+			}
+			if _, dup := passed[name]; dup {
+				return nil, fmt.Errorf("%s: workspace import %q: input %q is set twice", item.KeyExpr.Range(), wi.Path, name)
+			}
+			if _, declared := wf.inputs[name]; !declared {
+				return nil, fmt.Errorf("%s: input %q is not declared by workspace_fragment %q (declared: %s)", item.KeyExpr.Range(), name, wf.Name, listOrNone(sortedKeys(wf.inputs)))
+			}
+			if err := rejectRuntimeRefs(item.ValueExpr, "inputs."+name); err != nil {
+				return nil, err
+			}
+			v, diags := item.ValueExpr.Value(callerCtx)
+			if diags.HasErrors() {
+				return nil, fmt.Errorf("%s: input %q: %s", item.ValueExpr.Range(), name, diags.Error())
+			}
+			passed[name] = passedArg{val: v, at: item.ValueExpr.Range()}
+		}
+	}
+	if len(wf.inputs) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]cty.Value, len(wf.inputs))
+	for _, name := range sortedKeys(wf.inputs) {
+		decl := wf.inputs[name]
+		what := fmt.Sprintf("input %q of workspace_fragment %q", name, wf.Name)
+		var parts []ztypes.Part
+		if p, ok := passed[name]; ok {
+			parts = []ztypes.Part{{Value: p.val, At: p.at.String()}}
+		}
+		v, err := ztypes.Merge(decl.ty, parts, decl.unique...)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", what, err)
+		}
+		if v.IsNull() && decl.def != nil {
+			if err := rejectRuntimeRefs(decl.def, what+" default"); err != nil {
+				return nil, err
+			}
+			d, diags := decl.def.Value(fragCtx)
+			if diags.HasErrors() {
+				return nil, fmt.Errorf("%s: %s", what, diags.Error())
+			}
+			var err error
+			if v, err = ztypes.Merge(decl.ty, []ztypes.Part{{Value: d, At: decl.def.Range().String()}}, decl.unique...); err != nil {
+				return nil, fmt.Errorf("%s: the default is invalid: %w", what, err)
+			}
+		}
+		if v.IsNull() && decl.def == nil {
+			if p, ok := passed[name]; ok {
+				return nil, fmt.Errorf("%s: %s: the input is required and cannot be null", what, p.at)
+			}
+			return nil, fmt.Errorf("%s: workspace_fragment %q needs input %q; pass it with inputs = { %s = ... }", wi.DefRange, wf.Name, name, name)
+		}
+		out[name] = v
+	}
+	return out, nil
+}
+
+func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, env workspaceEvalEnv, owner string) (*WorkspaceFile, error) {
 	ops := 0
 	for _, set := range []bool{fb.Create != nil, fb.Merge != nil, fb.Region != nil} {
 		if set {
@@ -200,12 +388,12 @@ func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, inv *inv
 	if path == "" {
 		return nil, errors.New("path is empty")
 	}
-	wf := &WorkspaceFile{Name: fb.Name, Path: path}
+	wf := &WorkspaceFile{Name: fb.Name, Path: path, Owner: owner}
 
 	switch {
 	case fb.Create != nil:
 		wf.Op = OpCreate
-		wf.Body, err = evalContent(fb.Create.Body, fb.Create.Source, ctx, inv, "create")
+		wf.Body, err = evalContent(fb.Create.Body, fb.Create.Source, ctx, env, "create")
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +403,7 @@ func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, inv *inv
 			return nil, errors.New("region cannot be used on a JSON file (no comment syntax); use merge instead")
 		}
 		wf.Comment = fb.Region.Comment
-		wf.Body, err = evalContent(fb.Region.Body, fb.Region.Source, ctx, inv, "region")
+		wf.Body, err = evalContent(fb.Region.Body, fb.Region.Source, ctx, env, "region")
 		if err != nil {
 			return nil, err
 		}
@@ -242,8 +430,8 @@ func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, inv *inv
 }
 
 // evalContent resolves a body/source pair into the text to write. source is
-// read relative to the project root and may not escape it.
-func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, inv *invocation.InvocationState, op string) (string, error) {
+// read relative to env.baseDir and confined to env.confineRoot.
+func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, env workspaceEvalEnv, op string) (string, error) {
 	hasBody, hasSource := attrSet(body), attrSet(source)
 	switch {
 	case hasBody && hasSource:
@@ -258,18 +446,20 @@ func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, inv *invocat
 	if err != nil {
 		return "", err
 	}
-	root := inv.ProjectRoot()
-	tplPath, err := zfs.NewPathBuilder(root, zfs.ConfinedRelative()).Build(rel)
+	tplPath, err := resolveWorkspaceSourcePath(env, rel, op+".source", "directories are not supported; declare explicit files with source = \"<file>\" or fs::read(\"<file>\")")
 	if err != nil {
-		if errors.Is(err, zfs.ErrAbsolutePath) || errors.Is(err, zfs.ErrPathEscape) || errors.Is(err, zfs.ErrEmptyPath) {
-			return "", fmt.Errorf("%s.source %q: must be a relative path inside the project root %s", op, rel, root)
-		}
-		return "", fmt.Errorf("%s.source %q: %w", op, rel, err)
+		return "", err
 	}
 	abs := tplPath.Real()
 	b, err := tplPath.Read()
 	if err != nil {
 		return "", fmt.Errorf("%s.source %q: %w", op, rel, err)
+	}
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("%s.source %q: file is not valid UTF-8", op, rel)
+	}
+	if bytes.IndexByte(b, 0) >= 0 {
+		return "", fmt.Errorf("%s.source %q: file contains NUL byte", op, rel)
 	}
 	// The file is an HCL template, not a verbatim copy, so it can reach
 	// workspace.* the same way an inline body can. A literal ${ or %{ that is
@@ -290,6 +480,39 @@ func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, inv *invocat
 		return "", fmt.Errorf("%s.source %q did not render to text", op, rel)
 	}
 	return v.AsString(), nil
+}
+
+func resolveWorkspaceSourcePath(env workspaceEvalEnv, raw, field, dirErrMsg string) (zfs.Path, error) {
+	if strings.TrimSpace(raw) == "" {
+		return zfs.Path{}, fmt.Errorf("%s %q: must be a relative path inside the %s %s", field, raw, env.rootLabel, env.confineRoot)
+	}
+	if strings.ContainsRune(raw, '\x00') {
+		return zfs.Path{}, fmt.Errorf("%s %q: contains NUL byte", field, raw)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) ||
+		trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return zfs.Path{}, fmt.Errorf("%s %q: must be a relative path inside the %s %s", field, raw, env.rootLabel, env.confineRoot)
+	}
+	joined := filepath.Clean(filepath.Join(env.baseDir, raw))
+	p, err := zfs.NewPathBuilder(env.confineRoot, zfs.Confine()).Check(joined)
+	if err != nil {
+		if errors.Is(err, zfs.ErrAbsolutePath) || errors.Is(err, zfs.ErrPathEscape) || errors.Is(err, zfs.ErrEmptyPath) {
+			return zfs.Path{}, fmt.Errorf("%s %q: must be a relative path inside the %s %s", field, raw, env.rootLabel, env.confineRoot)
+		}
+		return zfs.Path{}, fmt.Errorf("%s %q: %w", field, raw, err)
+	}
+	info, err := p.Stat()
+	if err != nil {
+		return zfs.Path{}, fmt.Errorf("%s %q: %w", field, raw, err)
+	}
+	if info.IsDir() {
+		return zfs.Path{}, fmt.Errorf("%s %q: %s", field, raw, dirErrMsg)
+	}
+	if !info.Mode().IsRegular() {
+		return zfs.Path{}, fmt.Errorf("%s %q: must be a regular file", field, raw)
+	}
+	return p, nil
 }
 
 // attrSet reports whether an optional hcl.Expression attribute was actually
@@ -347,9 +570,11 @@ func mergeFormat(declared, path string) (zdoc.Format, error) {
 // running — and it withholds it LOUDLY, via stub functions that explain
 // themselves, because the silent alternative (a port that does not match the
 // one alpha later draws) produces a file that looks right and is wrong.
-func workspaceCtx(inv *invocation.InvocationState) *hcl.EvalContext {
+func workspaceCtx(env workspaceEvalEnv) *hcl.EvalContext {
+	inv := env.inv
 	fns := map[string]function.Function{
-		"os::env":   osEnvFunc(false),
+		"os::env":   osEnvFuncWithKind(env.confined, "remote workspace fragments"),
+		"fs::read":  fsReadFunc(env),
 		"fs::tmp":   staticStrFunc(inv.TmpDir),
 		"fs::state": staticStrFunc(inv.StateDir),
 		"fs::bin":   confinedWorkspaceBinFunc(inv),
@@ -359,18 +584,50 @@ func workspaceCtx(inv *invocation.InvocationState) *hcl.EvalContext {
 	for _, name := range runtimeOnlyFuncs {
 		fns[name] = unavailableFunc(name)
 	}
+	vars := map[string]cty.Value{
+		"workspace": cty.ObjectVal(map[string]cty.Value{
+			"name": cty.StringVal(workspaceName(inv)),
+			"dir":  cty.StringVal(inv.Dir),
+			"root": cty.StringVal(inv.ProjectRoot()),
+			"hash": cty.StringVal(inv.FsHash),
+			"port": cty.NumberIntVal(int64(WorkspacePort(inv.FsHash))),
+		}),
+	}
+	if len(env.inputs) > 0 {
+		vars["inputs"] = cty.ObjectVal(env.inputs)
+	}
 	return &hcl.EvalContext{
 		Functions: fns,
-		Variables: map[string]cty.Value{
-			"workspace": cty.ObjectVal(map[string]cty.Value{
-				"name": cty.StringVal(workspaceName(inv)),
-				"dir":  cty.StringVal(inv.Dir),
-				"root": cty.StringVal(inv.ProjectRoot()),
-				"hash": cty.StringVal(inv.FsHash),
-				"port": cty.NumberIntVal(int64(WorkspacePort(inv.FsHash))),
-			}),
-		},
+		Variables: vars,
 	}
+}
+
+func fsReadFunc(env workspaceEvalEnv) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			if args[0].IsNull() {
+				return cty.NilVal, errors.New("fs::read: path must not be null")
+			}
+			rel := args[0].AsString()
+			p, err := resolveWorkspaceSourcePath(env, rel, "fs::read", "is a directory; pass a file path")
+			if err != nil {
+				return cty.NilVal, err
+			}
+			b, err := p.Read()
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("fs::read %q: %w", rel, err)
+			}
+			if !utf8.Valid(b) {
+				return cty.NilVal, fmt.Errorf("fs::read %q: file is not valid UTF-8", rel)
+			}
+			if bytes.IndexByte(b, 0) >= 0 {
+				return cty.NilVal, fmt.Errorf("fs::read %q: file contains NUL byte", rel)
+			}
+			return cty.StringVal(string(b)), nil
+		},
+	})
 }
 
 // workspaceName is inv.Workspace, falling back to the last element of
@@ -463,7 +720,7 @@ func rejectRuntimeRefs(expr hcl.Expression, field string) error {
 		case "service":
 			return fmt.Errorf(
 				"%s: a service's resolved values (like a picked port) do not exist yet when workspace files are written; declare a file{} block inside that service instead", field)
-		case "toolchain", "never":
+		case "toolchain", "never", "package", "component", "features":
 			return fmt.Errorf("%s: `%s` is not available in the top-level workspace block", field, tr.RootName())
 		}
 	}
@@ -517,7 +774,13 @@ func (r *resolver) resolveWorkspaceBranches() error {
 // set no template gets DefaultBranchTemplate; one that set an empty string
 // gets a validation error, because that is a mistake rather than a default.
 func renderBranch(expr hcl.Expression, inv *invocation.InvocationState, service, toolchain string) (zgit.Branch, error) {
-	ctx := workspaceCtx(inv)
+	ctx := workspaceCtx(workspaceEvalEnv{
+		inv:         inv,
+		baseDir:     inv.ProjectRoot(),
+		confineRoot: inv.ProjectRoot(),
+		rootLabel:   "project root",
+	})
+	ctx.Functions["fs::read"] = branchUnavailableFunc("fs::read")
 	ctx.Variables["service"] = cty.ObjectVal(map[string]cty.Value{
 		"name":      cty.StringVal(service),
 		"toolchain": cty.StringVal(toolchain),
@@ -541,6 +804,21 @@ func renderBranch(expr hcl.Expression, inv *invocation.InvocationState, service,
 		return zgit.Branch{}, fmt.Errorf("workspace.branch resolved to %q for service %q: %w", raw, service, err)
 	}
 	return br, nil
+}
+
+func branchUnavailableFunc(name string) function.Function {
+	return function.New(&function.Spec{
+		VarParam: &function.Parameter{
+			Name:             "args",
+			Type:             cty.DynamicPseudoType,
+			AllowNull:        true,
+			AllowDynamicType: true,
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func([]cty.Value, cty.Type) (cty.Value, error) {
+			return cty.NilVal, fmt.Errorf("%s is not available in workspace.branch", name)
+		},
+	})
 }
 
 func defaultBranchExpr() (hcl.Expression, error) {
