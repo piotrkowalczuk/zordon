@@ -57,7 +57,7 @@ package "mod" {
 	gitRun(t, stackUpstream, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init stack")
 
 	mustWrite(t, filepath.Join(fragUpstream, "a", invocation.AlphasfileName), `
-workspace_fragment "a" {
+workspace "a" {
   file "cfg" {
     path = "settings.json"
     merge {
@@ -68,7 +68,7 @@ workspace_fragment "a" {
 }
 `)
 	mustWrite(t, filepath.Join(fragUpstream, "b", invocation.AlphasfileName), `
-workspace_fragment "b" {
+workspace "b" {
   file "cfg" {
     path = "settings.json"
     merge {
@@ -138,5 +138,56 @@ workspace {
 	}
 	if zfs.Exists(filepath.Join(proj, alphasfile.LockFileName)) {
 		t.Fatal("runPlan created zordon.lock on failing run")
+	}
+}
+
+func TestRunPlan_jqExprAndSymlinkShadowing(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	mustDir(t, filepath.Join(root, "real"))
+	if err := zfs.Symlink(filepath.Join(root, "real"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(root, "mod_a", invocation.AlphasfileName), `
+workspace "mod_a" {
+  file "doc" {
+    path = "real/GUIDE.md"
+    create { body = "from a\n" }
+  }
+  file "cfg" {
+    path   = "settings"
+    format = "json"
+    expr   = jq::expr(".permissions.deny = ((.permissions.deny // []) + [\"Read(.env)\"] | unique)")
+  }
+}
+`)
+	mustWrite(t, filepath.Join(root, "mod_b", invocation.AlphasfileName), `
+workspace "mod_b" {
+  file "doc" {
+    path = "link/GUIDE.md"
+    create { body = "from b\n" }
+  }
+}
+`)
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  import "./mod_a" {}
+  import "./mod_b" {}
+}
+`)
+	t.Chdir(root)
+	var out bytes.Buffer
+	if err := runPlan(t.Context(), &out, home, zlock.NewGlobalKeychain(home), nil, alphasfile.TestConfig{}); err != nil {
+		t.Fatalf("runPlan: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		`shadowed_by = "mod_b"`,
+		`format = "json"`,
+		`expr   = jq::expr(`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("plan output missing %q:\n%s", want, got)
+		}
 	}
 }

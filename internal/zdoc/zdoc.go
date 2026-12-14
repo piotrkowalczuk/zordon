@@ -16,12 +16,14 @@ package zdoc
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math"
+	"math/big"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -29,11 +31,22 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/itchyny/gojq"
 	"gopkg.in/yaml.v3"
 )
 
 // ErrMergeConflict reports two merge patches writing to the same leaf key path.
 var ErrMergeConflict = errors.New("merge conflict")
+
+// ErrJQNotIdempotent reports a jq pipeline whose second application changes
+// the document produced by the first application.
+var ErrJQNotIdempotent = errors.New("jq expression is not idempotent")
+
+// JQStep is one compiled jq transformation step in an ApplyJQ pipeline.
+type JQStep struct {
+	Expr  string
+	Label string
+}
 
 type Format string
 
@@ -174,6 +187,14 @@ func Merge(existing []byte, patch any, f Format) ([]byte, error) {
 	return Encode(merged, f)
 }
 
+// ApplyJQ decodes existing in format f, runs each jq expression in steps
+// sequentially with no OS environment or filesystem access, verifies that
+// running the pipeline a second time yields an identical document, and encodes
+// the result back to f.
+func ApplyJQ(existing []byte, steps []JQStep, f Format) ([]byte, error) {
+	return applyJQWithTimeout(existing, steps, f, defaultJQTimeout)
+}
+
 // Region replaces the block delimited by zordon's markers for name, appending
 // it when absent. This is the text-file counterpart of Merge: it owns a
 // marked span and nothing else, which is what keeps repeated applies from
@@ -185,8 +206,8 @@ func Region(existing []byte, name, body, comment string) ([]byte, error) {
 	if strings.ContainsAny(name, "\r\n") {
 		return nil, fmt.Errorf("region name %q contains a newline", name)
 	}
-	if strings.ContainsAny(comment, "\r\n") {
-		return nil, fmt.Errorf("region comment prefix %q contains a newline", comment)
+	if strings.ContainsAny(comment, " \t\r\n") {
+		return nil, fmt.Errorf("region comment prefix %q must not contain whitespace", comment)
 	}
 	openMark := fmt.Sprintf("%s >>> zordon: %s", comment, name)
 	closeMark := fmt.Sprintf("%s <<< zordon: %s", comment, name)
@@ -214,7 +235,10 @@ func Region(existing []byte, name, body, comment string) ([]byte, error) {
 				start = i
 			}
 		case closeMark:
-			if start >= 0 && end < 0 {
+			if start < 0 {
+				return nil, fmt.Errorf("region %q has a closing marker %q without a preceding %q", name, closeMark, openMark)
+			}
+			if end < 0 {
 				end = i
 			}
 		}
@@ -251,10 +275,18 @@ func CheckMergeConflict(a, b map[string]any) error {
 // deletions. Preserving the nested object structure avoids any delimiter
 // ambiguity for keys containing dots or slashes.
 func MergeLeafValues(patch map[string]any) map[string]any {
+	return MergeLeafValuesForFormat(patch, FormatJSON)
+}
+
+// MergeLeafValuesForFormat returns a canonical deep copy of patch holding the
+// leaf values owned by that patch in the representation produced by format f
+// (for TOML, nil fields inside embedded objects/arrays are omitted because
+// TOML has no null value).
+func MergeLeafValuesForFormat(patch map[string]any, f Format) map[string]any {
 	if len(patch) == 0 {
 		return map[string]any{}
 	}
-	out, _ := extractOwnedLeaves(patch)
+	out, _ := extractOwnedLeaves(patch, f == FormatTOML)
 	if out == nil {
 		return map[string]any{}
 	}
@@ -273,7 +305,7 @@ func RemoveMergeKeys(existing []byte, owned map[string]any, f Format) (updated [
 	if err != nil {
 		return nil, nil, false, err
 	}
-	removed := removeOwnedKeys(target, owned, nil, &keptModified)
+	removed := removeOwnedKeys(target, owned, nil, &keptModified, f == FormatTOML)
 	if !removed {
 		return existing, keptModified, false, nil
 	}
@@ -286,8 +318,8 @@ func RemoveMergeKeys(existing []byte, owned map[string]any, f Format) (updated [
 
 // RemoveRegion removes the marker-delimited span for name from existing,
 // preserving all surrounding text. Returns removed=false when the region is
-// absent, and an error if the opening marker is unterminated or name/comment
-// contains a newline.
+// absent, and an error if the opening marker is unterminated, a closing marker
+// is orphaned, or name/comment is invalid.
 func RemoveRegion(existing []byte, name, comment string) (updated []byte, removed bool, err error) {
 	if comment == "" {
 		comment = "#"
@@ -295,8 +327,8 @@ func RemoveRegion(existing []byte, name, comment string) (updated []byte, remove
 	if strings.ContainsAny(name, "\r\n") {
 		return nil, false, fmt.Errorf("region name %q contains a newline", name)
 	}
-	if strings.ContainsAny(comment, "\r\n") {
-		return nil, false, fmt.Errorf("region comment prefix %q contains a newline", comment)
+	if strings.ContainsAny(comment, " \t\r\n") {
+		return nil, false, fmt.Errorf("region comment prefix %q must not contain whitespace", comment)
 	}
 	openMark := fmt.Sprintf("%s >>> zordon: %s", comment, name)
 	closeMark := fmt.Sprintf("%s <<< zordon: %s", comment, name)
@@ -310,7 +342,10 @@ func RemoveRegion(existing []byte, name, comment string) (updated []byte, remove
 				start = i
 			}
 		case closeMark:
-			if start >= 0 && end < 0 {
+			if start < 0 {
+				return nil, false, fmt.Errorf("region %q has a closing marker %q without a preceding %q", name, closeMark, openMark)
+			}
+			if end < 0 {
 				end = i
 			}
 		}
@@ -342,6 +377,186 @@ func RemoveRegion(existing []byte, name, comment string) (updated []byte, remove
 	return []byte(strings.Join(out, "\n")), true, nil
 }
 
+const defaultJQTimeout = 2 * time.Second
+
+func applyJQWithTimeout(existing []byte, steps []JQStep, f Format, timeout time.Duration) ([]byte, error) {
+	if len(steps) == 0 {
+		return existing, nil
+	}
+	target, err := Decode(existing, f)
+	if err != nil {
+		return nil, err
+	}
+	compiled := make([]*gojq.Code, len(steps))
+	for i, step := range steps {
+		q, err := gojq.Parse(step.Expr)
+		if err != nil {
+			return nil, jqStepErr(step, fmt.Errorf("parse jq expression: %w", err))
+		}
+		code, err := gojq.Compile(q, gojq.WithEnvironLoader(nil))
+		if err != nil {
+			return nil, jqStepErr(step, fmt.Errorf("compile jq expression: %w", err))
+		}
+		compiled[i] = code
+	}
+
+	input1, err := toJQValue(target)
+	if err != nil {
+		return nil, err
+	}
+	out1, err := runJQSteps(input1.(map[string]any), steps, compiled, timeout)
+	if err != nil {
+		return nil, err
+	}
+	encoded1, err := Encode(out1, f)
+	if err != nil {
+		return nil, err
+	}
+
+	decoded1, err := Decode(encoded1, f)
+	if err != nil {
+		return nil, err
+	}
+	input2, err := toJQValue(decoded1)
+	if err != nil {
+		return nil, err
+	}
+	out2, err := runJQSteps(input2.(map[string]any), steps, compiled, timeout)
+	if err != nil {
+		return nil, err
+	}
+	encoded2, err := Encode(out2, f)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(encoded1, encoded2) || !reflect.DeepEqual(normalizeValue(out1), normalizeValue(out2)) {
+		return nil, fmt.Errorf("%w: applying the expression a second time changed the output", ErrJQNotIdempotent)
+	}
+	return encoded1, nil
+}
+
+func runJQSteps(doc map[string]any, steps []JQStep, compiled []*gojq.Code, timeout time.Duration) (map[string]any, error) {
+	cur := doc
+	for i, code := range compiled {
+		step := steps[i]
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		iter := code.RunWithContext(ctx, cur)
+		v, ok := iter.Next()
+		if !ok {
+			cancel()
+			return nil, jqStepErr(step, errors.New("jq expression produced no output"))
+		}
+		if err, isErr := v.(error); isErr {
+			timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+			cancel()
+			if timedOut {
+				return nil, jqStepErr(step, fmt.Errorf("jq expression timed out after %s", timeout))
+			}
+			return nil, jqStepErr(step, err)
+		}
+		if extra, more := iter.Next(); more {
+			timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+			cancel()
+			if timedOut {
+				return nil, jqStepErr(step, fmt.Errorf("jq expression timed out after %s", timeout))
+			}
+			if err, isErr := extra.(error); isErr {
+				return nil, jqStepErr(step, err)
+			}
+			return nil, jqStepErr(step, errors.New("jq expression produced multiple outputs (must produce exactly one object)"))
+		}
+		cancel()
+		next, ok := v.(map[string]any)
+		if !ok {
+			return nil, jqStepErr(step, fmt.Errorf("jq expression must produce an object, got %T", v))
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func jqStepErr(step JQStep, err error) error {
+	if step.Label == "" {
+		return err
+	}
+	return fmt.Errorf("%s: %w", step.Label, err)
+}
+
+// toJQValue deep-copies and converts Go values decoded from JSON/YAML/TOML
+// into the exact value types accepted by gojq (nil, bool, int, float64,
+// *big.Int, string, []any, map[string]any).
+func toJQValue(v any) (any, error) {
+	switch t := v.(type) {
+	case nil, bool, int, float64, *big.Int, string:
+		return t, nil
+	case int32:
+		return int(t), nil
+	case int64:
+		if t >= math.MinInt && t <= math.MaxInt {
+			return int(t), nil
+		}
+		return big.NewInt(t), nil
+	case uint:
+		if uint64(t) <= math.MaxInt {
+			return int(t), nil
+		}
+		return new(big.Int).SetUint64(uint64(t)), nil
+	case uint32:
+		return int(t), nil
+	case uint64:
+		if t <= math.MaxInt {
+			return int(t), nil
+		}
+		return new(big.Int).SetUint64(t), nil
+	case float32:
+		return float64(t), nil
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return toJQValue(i)
+		}
+		if f, err := t.Float64(); err == nil {
+			return f, nil
+		}
+		return t.String(), nil
+	case time.Time:
+		return t.UTC().Format(time.RFC3339Nano), nil
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			ce, err := toJQValue(e)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = ce
+		}
+		return out, nil
+	case map[any]any:
+		return nil, errors.New("document contains non-string map keys")
+	case []map[string]any:
+		out := make([]any, len(t))
+		for i, m := range t {
+			cm, err := toJQValue(m)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = cm
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			ce, err := toJQValue(e)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = ce
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unsupported value type %T for jq", v)
+	}
+}
+
 func checkMergeConflict(a, b map[string]any, prefix []string) error {
 	for _, k := range slices.Sorted(maps.Keys(a)) {
 		vb, ok := b[k]
@@ -363,7 +578,7 @@ func checkMergeConflict(a, b map[string]any, prefix []string) error {
 	return nil
 }
 
-func extractOwnedLeaves(m map[string]any) (map[string]any, bool) {
+func extractOwnedLeaves(m map[string]any, stripTOMLNil bool) (map[string]any, bool) {
 	if len(m) == 0 {
 		return map[string]any{}, true
 	}
@@ -377,13 +592,17 @@ func extractOwnedLeaves(m map[string]any) (map[string]any, bool) {
 				out[k] = map[string]any{}
 				continue
 			}
-			extracted, keep := extractOwnedLeaves(sub)
+			extracted, keep := extractOwnedLeaves(sub, stripTOMLNil)
 			if keep {
 				out[k] = extracted
 			}
 			continue
 		}
-		out[k] = normalizeValue(v)
+		nv := normalizeValue(v)
+		if stripTOMLNil {
+			nv = stripNilMapEntries(nv)
+		}
+		out[k] = nv
 	}
 	if len(out) == 0 {
 		return nil, false
@@ -391,7 +610,7 @@ func extractOwnedLeaves(m map[string]any) (map[string]any, bool) {
 	return out, true
 }
 
-func removeOwnedKeys(target, owned map[string]any, prefix []string, keptModified *[]string) bool {
+func removeOwnedKeys(target, owned map[string]any, prefix []string, keptModified *[]string, stripTOMLNil bool) bool {
 	removed := false
 	for _, k := range slices.Sorted(maps.Keys(owned)) {
 		ownedVal := owned[k]
@@ -406,7 +625,7 @@ func removeOwnedKeys(target, owned map[string]any, prefix []string, keptModified
 				*keptModified = append(*keptModified, formatKeyPath(next))
 				continue
 			}
-			if removeOwnedKeys(curSub, ownedSub, next, keptModified) {
+			if removeOwnedKeys(curSub, ownedSub, next, keptModified, stripTOMLNil) {
 				removed = true
 				if len(curSub) == 0 {
 					delete(target, k)
@@ -414,7 +633,11 @@ func removeOwnedKeys(target, owned map[string]any, prefix []string, keptModified
 			}
 			continue
 		}
-		if reflect.DeepEqual(normalizeValue(curVal), normalizeValue(ownedVal)) {
+		cmpOwned := normalizeValue(ownedVal)
+		if stripTOMLNil {
+			cmpOwned = stripNilMapEntries(cmpOwned)
+		}
+		if reflect.DeepEqual(normalizeValue(curVal), cmpOwned) {
 			delete(target, k)
 			removed = true
 		} else {
@@ -422,6 +645,27 @@ func removeOwnedKeys(target, owned map[string]any, prefix []string, keptModified
 		}
 	}
 	return removed
+}
+
+func stripNilMapEntries(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			if e == nil {
+				continue
+			}
+			out[k] = stripNilMapEntries(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = stripNilMapEntries(e)
+		}
+		return out
+	}
+	return v
 }
 
 func formatKeyPath(parts []string) string {
@@ -559,7 +803,10 @@ func mergePatch(target map[string]any, patch map[string]any) (map[string]any, er
 		if _, nonStr := target[k].(map[any]any); nonStr {
 			return nil, fmt.Errorf("cannot merge into key %q: existing object has non-string map keys", k)
 		}
-		prev, _ := target[k].(map[string]any)
+		prev, prevMap := target[k].(map[string]any)
+		if !prevMap && target[k] == nil && isNullOnlyPatch(sub) {
+			continue
+		}
 		merged, err := mergePatch(prev, sub)
 		if err != nil {
 			return nil, err
@@ -567,6 +814,25 @@ func mergePatch(target map[string]any, patch map[string]any) (map[string]any, er
 		target[k] = merged
 	}
 	return target, nil
+}
+
+// isNullOnlyPatch reports whether patch is a non-empty map whose entries are
+// all RFC 7386 null deletions (or recursively null-only maps). An explicit
+// empty map {} returns false so empty-object patches still materialize {}.
+func isNullOnlyPatch(patch map[string]any) bool {
+	if len(patch) == 0 {
+		return false
+	}
+	for _, v := range patch {
+		if v == nil {
+			continue
+		}
+		sub, ok := v.(map[string]any)
+		if !ok || !isNullOnlyPatch(sub) {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeJSON turns the json.Number values UseNumber produces back into

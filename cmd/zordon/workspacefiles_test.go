@@ -960,7 +960,7 @@ func TestRunWorkspaceApply_workFileOverride(t *testing.T) {
 	mustWrite(t, filepath.Join(workMod, "zordon.mod"), `module = "github.com/acme/shared"`)
 	mustWrite(t, filepath.Join(workMod, "agentic", "rule.md"), "Keep ${VAR} literal\n")
 	mustWrite(t, filepath.Join(workMod, "agentic", "Alphasfile"), `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "rule" {
     path = "CLAUDE.md"
     region { body = fs::read("rule.md") }
@@ -1201,7 +1201,7 @@ func TestRenderWorkspaceBlock_marksShadowedCreate(t *testing.T) {
 		&alphasfile.WorkspaceFile{Owner: "agentic_core", Name: "rev", Path: ".claude/agents/reviewer.md", Op: alphasfile.OpCreate, Body: "a\n"},
 		&alphasfile.WorkspaceFile{Owner: "team_security", Name: "rev", Path: ".claude/agents/reviewer.md", Op: alphasfile.OpCreate, Body: "b\n"},
 	)
-	got := string(renderWorkspaceBlock(spec))
+	got := string(renderWorkspaceBlock(spec, nil))
 	if !strings.Contains(got, `shadowed_by = "team_security"`) {
 		t.Errorf("renderWorkspaceBlock missing shadowed_by annotation:\n%s", got)
 	}
@@ -1408,7 +1408,7 @@ func TestApplyWorkspaceWithOptions_dryRunDoesNotWriteZordonLock(t *testing.T) {
 	home := t.TempDir()
 
 	mustWrite(t, filepath.Join(upstream, "agentic", "Alphasfile"), `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "DOC.md"
     create { body = "from remote\n" }
@@ -1462,7 +1462,7 @@ func TestRunPlan_workspaceImportsReadOnlyLock(t *testing.T) {
 	home := t.TempDir()
 
 	mustWrite(t, filepath.Join(upstream, "base", "Alphasfile"), `
-workspace_fragment "base" {
+workspace "base" {
   file "rev" {
     path = ".claude/agents/reviewer.md"
     create { body = "base reviewer\n" }
@@ -1470,7 +1470,7 @@ workspace_fragment "base" {
 }
 `)
 	mustWrite(t, filepath.Join(upstream, "override", "Alphasfile"), `
-workspace_fragment "override" {
+workspace "override" {
   file "rev" {
     path = ".claude/agents/reviewer.md"
     create { body = "override reviewer\n" }
@@ -1525,7 +1525,7 @@ func TestUpdateLock_workspaceOnlyRepo(t *testing.T) {
 	home := t.TempDir()
 
 	mustWrite(t, filepath.Join(upstream, "agentic", "Alphasfile"), `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "DOC.md"
     create { body = "v1\n" }
@@ -1570,7 +1570,7 @@ workspace {
 
 	// Advance upstream and re-run updateLock; the pin must advance.
 	mustWrite(t, filepath.Join(upstream, "agentic", "Alphasfile"), `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "DOC.md"
     create { body = "v2\n" }
@@ -1848,7 +1848,7 @@ func TestPlanWorkspaceChanges_importReorderingAliasAndRename(t *testing.T) {
 	t.Run("aliased duplicate import and alias rename", func(t *testing.T) {
 		root := t.TempDir()
 		mustWrite(t, filepath.Join(root, "frag", invocation.AlphasfileName), `
-workspace_fragment "frag" {
+workspace "frag" {
   inputs = {
     label = {
       description = "Section label"
@@ -2270,7 +2270,7 @@ func TestRunWorkspaceApply_emptySpecNoDoubleOutput(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
 	mustWrite(t, filepath.Join(root, "frag", invocation.AlphasfileName), `
-workspace_fragment "frag" {
+workspace "frag" {
   file "doc" {
     path = "sub/DOC.md"
     create { body = "hello\n" }
@@ -2347,6 +2347,470 @@ func TestFormatUnifiedDiff_eofNewlines(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkspaceFilePath_deniesReservedBasenamesAtAnyDepth(t *testing.T) {
+	root := t.TempDir()
+	named := namedWorkspaceInv(root, "feature")
+	mustDir(t, named.Dir)
+	mainInv := mainWorkspaceInv(root)
+
+	denied := []string{
+		"sub/zordon.work",
+		"sub/ZORDON.WORK",
+		"team/Alphasfile",
+		"team/Alphasfile.inject",
+		"team/ALPHASFILE.EXTRA",
+		"team/zordon.mod",
+		"team/zordon.lock",
+		"services/api/.git/hooks/pre-commit",
+		"services/api/.GIT/config",
+	}
+	for _, rel := range denied {
+		if _, err := workspaceFilePath(named, nil, rel); err == nil {
+			t.Errorf("workspaceFilePath(named, %q) succeeded, want refusal", rel)
+		}
+		if _, err := workspaceFilePath(mainInv, nil, rel); err == nil {
+			t.Errorf("workspaceFilePath(main, %q) succeeded, want refusal", rel)
+		}
+	}
+	for _, okRel := range []string{"docs/guide.md", "sub/Alphasfile_notes.md"} {
+		if _, err := workspaceFilePath(named, nil, okRel); err != nil {
+			t.Errorf("workspaceFilePath(named, %q) = %v, want accepted", okRel, err)
+		}
+	}
+}
+
+func TestPlanWorkspaceChanges_jqExprEndToEnd(t *testing.T) {
+	t.Run("two-module jq pipeline with features, enabled, fs::read, tpl::render, and removal", func(t *testing.T) {
+		root := t.TempDir()
+		mustWrite(t, filepath.Join(root, "agentic_core", "settings.jq.tmpl"), `
+.env.AGENTIC_TEAM = ${enc::json(inputs.team)}
+| .env.WORKSPACE = ${enc::json(workspace.name)}
+| .permissions.deny = ((.permissions.deny // []) + ["Read(.env)"] | unique)
+| .hooks.PostToolUse = (
+    ((.hooks.PostToolUse // []) | map(select(.matcher != "Edit|Write")))
+    + [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "gofmt -w"}]}]
+  )
+`)
+		mustWrite(t, filepath.Join(root, "agentic_core", invocation.AlphasfileName), `
+workspace "agentic_core" {
+  features = {
+    hooks = { description = "Install Claude Code hooks" }
+  }
+  inputs = {
+    team = {
+      description = "Owning team"
+      type        = string
+      default     = "platform"
+    }
+  }
+  file "settings" {
+    enabled = features.hooks
+    path    = ".claude/settings.json"
+    expr    = jq::expr(tpl::render(fs::read("settings.jq.tmpl")))
+  }
+}
+`)
+		mustWrite(t, filepath.Join(root, "team_security", "sec.jq"), `
+.permissions.deny = ((.permissions.deny // []) + ["Read(.secrets/*)"] | unique)
+| .hooks.PostToolUse = (
+    ((.hooks.PostToolUse // []) | map(select(.matcher != "Bash")))
+    + [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit-bash"}]}]
+  )
+`)
+		mustWrite(t, filepath.Join(root, "team_security", invocation.AlphasfileName), `
+workspace "team_security" {
+  file "settings" {
+    path = ".claude/settings.json"
+    expr = jq::expr(fs::read("sec.jq"))
+  }
+  file "yaml_cfg" {
+    path = "cfg.yaml"
+    expr = jq::expr(".security.strict = true")
+  }
+  file "toml_cfg" {
+    path = "cfg.toml"
+    expr = jq::expr(".security.strict = true")
+  }
+}
+`)
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  import "./agentic_core" {
+    features = ["hooks"]
+    inputs   = { team = "payments" }
+  }
+  import "./team_security" {}
+}
+`)
+		ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feat"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("ws.Create: %v", err)
+		}
+		inv, err := ws.Invocation()
+		if err != nil {
+			t.Fatalf("ws.Invocation: %v", err)
+		}
+		// Seed a pre-existing user key in .claude/settings.json.
+		mustWrite(t, filepath.Join(inv.Dir, ".claude/settings.json"), `{"userSetting":"keep","permissions":{"deny":["UserRule"]}}`+"\n")
+
+		render := func() *alphasfile.WorkspaceSpec {
+			t.Helper()
+			tree, err := alphasfile.LoadTreeWith(filepath.Join(root, invocation.AlphasfileName), alphasfile.LoadOptions{LoadWorkspaceImports: true})
+			if err != nil {
+				t.Fatalf("LoadTreeWith: %v", err)
+			}
+			spec, err := alphasfile.RenderWorkspaceFromTree(tree, inv)
+			if err != nil {
+				t.Fatalf("RenderWorkspaceFromTree: %v", err)
+			}
+			return spec
+		}
+
+		apply(t, render(), inv)
+		gotJSON := readBack(t, filepath.Join(inv.Dir, ".claude/settings.json"))
+		for _, want := range []string{
+			`"userSetting": "keep"`,
+			`"UserRule"`,
+			`"Read(.env)"`,
+			`"Read(.secrets/*)"`,
+			`"AGENTIC_TEAM": "payments"`,
+			`"WORKSPACE": "feat"`,
+			`"gofmt -w"`,
+			`"audit-bash"`,
+		} {
+			if !strings.Contains(gotJSON, want) {
+				t.Errorf(".claude/settings.json missing %q:\n%s", want, gotJSON)
+			}
+		}
+		if gotYAML := readBack(t, filepath.Join(inv.Dir, "cfg.yaml")); !strings.Contains(gotYAML, "strict: true") {
+			t.Errorf("cfg.yaml = %q", gotYAML)
+		}
+		if gotTOML := readBack(t, filepath.Join(inv.Dir, "cfg.toml")); !strings.Contains(gotTOML, "strict = true") {
+			t.Errorf("cfg.toml = %q", gotTOML)
+		}
+
+		// Second apply is a clean no-op.
+		plan2, err := PlanWorkspaceChanges(render(), inv, nil)
+		if err != nil {
+			t.Fatalf("second plan: %v", err)
+		}
+		if plan2.HasChanges() {
+			t.Fatalf("second jq apply reported changes: %+v", plan2.Actions)
+		}
+
+		// Removing all imports keeps jq-modified files with clear note and drops ledger.
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		var out strings.Builder
+		if err := applyWorkspaceFiles(render(), inv, nil, discardLogger(), &out); err != nil {
+			t.Fatalf("apply after removing jq imports: %v", err)
+		}
+		if !strings.Contains(out.String(), "modified by jq; remove changes manually if needed") {
+			t.Errorf("output missing jq removal note:\n%s", out.String())
+		}
+		if !zfs.Exists(filepath.Join(inv.Dir, ".claude/settings.json")) {
+			t.Fatal(".claude/settings.json was deleted on jq import removal")
+		}
+		if zfs.Exists(filepath.Join(inv.StateDir, workspaceFilesLedgerName)) {
+			t.Fatal("workspace-files.json still exists after jq import removal")
+		}
+	})
+
+	t.Run("rejects non-idempotent jq, op mixing, and format mismatch", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+		mustWrite(t, filepath.Join(inv.Dir, "s.json"), `{"a":1}`+"\n")
+
+		_, err := PlanWorkspaceChanges(specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "bad", Path: "s.json", Op: alphasfile.OpJQ, Format: zdoc.FormatJSON, Expr: `.items += ["x"]`,
+		}), inv, nil)
+		if err == nil || !errors.Is(err, zdoc.ErrJQNotIdempotent) {
+			t.Fatalf("non-idempotent jq err = %v, want ErrJQNotIdempotent", err)
+		}
+		if got := readBack(t, filepath.Join(inv.Dir, "s.json")); got != `{"a":1}`+"\n" {
+			t.Fatalf("failed jq mutated s.json: %q", got)
+		}
+
+		_, err = PlanWorkspaceChanges(specWith(
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "j", Path: "s.json", Op: alphasfile.OpJQ, Format: zdoc.FormatJSON, Expr: `.a = 1`},
+			&alphasfile.WorkspaceFile{Owner: "modB", Name: "m", Path: "s.json", Op: alphasfile.OpMerge, Format: zdoc.FormatJSON, Data: map[string]any{"b": 2}},
+		), inv, nil)
+		if err == nil || !strings.Contains(err.Error(), "cannot share a target") {
+			t.Fatalf("jq+merge mix err = %v, want conflict", err)
+		}
+
+		_, err = PlanWorkspaceChanges(specWith(
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "j1", Path: "cfg", Op: alphasfile.OpJQ, Format: zdoc.FormatJSON, Expr: `.a = 1`},
+			&alphasfile.WorkspaceFile{Owner: "modB", Name: "j2", Path: "cfg", Op: alphasfile.OpJQ, Format: zdoc.FormatYAML, Expr: `.b = 2`},
+		), inv, nil)
+		if err == nil || !strings.Contains(err.Error(), "format conflict") {
+			t.Fatalf("jq format mismatch err = %v, want format conflict", err)
+		}
+	})
+}
+
+func TestPlanWorkspaceChanges_wave2Hardening(t *testing.T) {
+	t.Run("managed create replaced by in-workspace symlink refuses overwrite without --force", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+
+		apply(t, specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "a", Path: "a.txt", Op: alphasfile.OpCreate, Body: "v1\n",
+		}), inv)
+		mustWrite(t, filepath.Join(inv.Dir, "secret.txt"), "USER SECRET DATA\n")
+		if err := zfs.RemoveIfPresent(filepath.Join(inv.Dir, "a.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zfs.Symlink(filepath.Join(inv.Dir, "secret.txt"), filepath.Join(inv.Dir, "a.txt")); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := PlanWorkspaceChanges(specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "a", Path: "a.txt", Op: alphasfile.OpCreate, Body: "v2\n",
+		}), inv, nil)
+		if err == nil {
+			t.Fatal("PlanWorkspaceChanges overwrote symlink target secret.txt without --force, want refusal")
+		}
+		if got := readBack(t, filepath.Join(inv.Dir, "secret.txt")); got != "USER SECRET DATA\n" {
+			t.Fatalf("secret.txt mutated: %q", got)
+		}
+	})
+
+	t.Run("symlink-aliased targets compose disjoint regions cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+		mustWrite(t, filepath.Join(inv.Dir, "AGENTS.md"), "# Agents\n")
+		if err := zfs.Symlink(filepath.Join(inv.Dir, "AGENTS.md"), filepath.Join(inv.Dir, "CLAUDE.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		apply(t, specWith(
+			&alphasfile.WorkspaceFile{Owner: "f1", Name: "c", Path: "CLAUDE.md", Op: alphasfile.OpRegion, Comment: "#", Body: "from f1\n"},
+			&alphasfile.WorkspaceFile{Owner: "f2", Name: "a", Path: "AGENTS.md", Op: alphasfile.OpRegion, Comment: "#", Body: "from f2\n"},
+		), inv)
+		got := readBack(t, filepath.Join(inv.Dir, "AGENTS.md"))
+		if !strings.Contains(got, "from f1") || !strings.Contains(got, "from f2") {
+			t.Fatalf("AGENTS.md missing composed regions:\n%s", got)
+		}
+	})
+
+	t.Run("create --force preserves executable mode on pre-existing file", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+		scriptPath := filepath.Join(inv.Dir, "run.sh")
+		mustWrite(t, scriptPath, "#!/bin/sh\necho old\n")
+		mustChmod(t, scriptPath, 0o755)
+
+		plan, err := PlanWorkspaceChangesWith(specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "run", Path: "run.sh", Op: alphasfile.OpCreate, Body: "#!/bin/sh\necho new\n",
+		}), inv, nil, PlanOptions{Force: true})
+		if err != nil {
+			t.Fatalf("PlanWorkspaceChangesWith(--force): %v", err)
+		}
+		var out strings.Builder
+		if err := ExecuteWorkspacePlan(plan, discardLogger(), &out, false); err != nil {
+			t.Fatalf("ExecuteWorkspacePlan: %v", err)
+		}
+		fi, err := zfs.Lstat(scriptPath)
+		if err != nil {
+			t.Fatalf("Lstat: %v", err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Errorf("run.sh mode = %#o, want 0755", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("stale merge preserves comment-only YAML and TOML and merge->create refuses without --force", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			path   string
+			format zdoc.Format
+		}{
+			{"yaml", "config.yaml", zdoc.FormatYAML},
+			{"toml", "config.toml", zdoc.FormatTOML},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				inv := namedWorkspaceInv(root, "feature")
+				mustDir(t, inv.Dir)
+
+				apply(t, specWith(&alphasfile.WorkspaceFile{
+					Owner: "modA", Name: "cfg", Path: tc.path, Op: alphasfile.OpMerge, Format: tc.format, Data: map[string]any{"a": 1},
+				}), inv)
+				mustWrite(t, filepath.Join(inv.Dir, tc.path), "# User comment — keep!\n")
+
+				if _, err := PlanWorkspaceChanges(specWith(&alphasfile.WorkspaceFile{
+					Owner: "modA", Name: "cfg", Path: tc.path, Op: alphasfile.OpCreate, Body: "replaced\n",
+				}), inv, nil); err == nil {
+					t.Fatalf("merge->create overwrote comment-only %s without --force", tc.path)
+				}
+
+				apply(t, specWith(), inv)
+				if got := readBack(t, filepath.Join(inv.Dir, tc.path)); got != "# User comment — keep!\n" {
+					t.Fatalf("comment-only %s was lost/altered: %q", tc.path, got)
+				}
+			})
+		}
+	})
+
+	t.Run("managed file replaced by descendant dir (same-case and case-variant)", func(t *testing.T) {
+		for _, nextPath := range []string{"foo/bar.md", "FOO/bar.md"} {
+			t.Run(nextPath, func(t *testing.T) {
+				root := t.TempDir()
+				inv := namedWorkspaceInv(root, "feature")
+				mustDir(t, inv.Dir)
+
+				apply(t, specWith(&alphasfile.WorkspaceFile{
+					Owner: "modA", Name: "f", Path: "foo", Op: alphasfile.OpCreate, Body: "file\n",
+				}), inv)
+				apply(t, specWith(&alphasfile.WorkspaceFile{
+					Owner: "modA", Name: "f", Path: nextPath, Op: alphasfile.OpCreate, Body: "nested\n",
+				}), inv)
+
+				if got := readBack(t, filepath.Join(inv.Dir, filepath.FromSlash(nextPath))); got != "nested\n" {
+					t.Fatalf("%s = %q, want 'nested\\n'", nextPath, got)
+				}
+			})
+		}
+	})
+
+	t.Run("force recovers corrupt prior merge and region transitioning to create", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+
+		apply(t, specWith(
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "cfg", Path: "cfg.json", Op: alphasfile.OpMerge, Format: zdoc.FormatJSON, Data: map[string]any{"a": 1}},
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "doc", Path: "DOC.md", Op: alphasfile.OpRegion, Comment: "#", Body: "hi\n"},
+		), inv)
+		mustWrite(t, filepath.Join(inv.Dir, "cfg.json"), "// jsonc comment\n{\"a\": 1}\n")
+		mustWrite(t, filepath.Join(inv.Dir, "DOC.md"), "# >>> zordon: import:modA:doc\nbroken without close\n")
+
+		nextSpec := specWith(
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "cfg", Path: "cfg.json", Op: alphasfile.OpCreate, Body: "{}\n"},
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "doc", Path: "DOC.md", Op: alphasfile.OpCreate, Body: "fresh\n"},
+		)
+		if _, err := PlanWorkspaceChanges(nextSpec, inv, nil); err == nil {
+			t.Fatal("default plan succeeded on corrupt merge/region -> create, want error")
+		}
+		plan, err := PlanWorkspaceChangesWith(nextSpec, inv, nil, PlanOptions{Force: true})
+		if err != nil {
+			t.Fatalf("PlanWorkspaceChangesWith(--force): %v", err)
+		}
+		var out strings.Builder
+		if err := ExecuteWorkspacePlan(plan, discardLogger(), &out, false); err != nil {
+			t.Fatalf("ExecuteWorkspacePlan(--force): %v", err)
+		}
+		ledger, err := readWorkspaceFilesLedger(inv.StateDir)
+		if err != nil {
+			t.Fatalf("readWorkspaceFilesLedger: %v", err)
+		}
+		for _, ce := range ledger.Creates {
+			if !ce.PreExisted {
+				t.Errorf("forced overwrite entry %+v has PreExisted=false, want true", ce)
+			}
+		}
+	})
+
+	t.Run("entrypoint shadow preserves PreExisted on user-augmented region and does not wipe on switch", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+
+		apply(t, specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "doc", Path: "DOC.md", Op: alphasfile.OpRegion, Comment: "#", Body: "reg\n",
+		}), inv)
+		cur := readBack(t, filepath.Join(inv.Dir, "DOC.md"))
+		mustWrite(t, filepath.Join(inv.Dir, "DOC.md"), cur+"\nuser custom text\n")
+
+		// Entrypoint + modA both switch to create (entrypoint wins).
+		apply(t, specWith(
+			&alphasfile.WorkspaceFile{Owner: "modA", Name: "doc", Path: "DOC.md", Op: alphasfile.OpCreate, Body: "modA\n"},
+			&alphasfile.WorkspaceFile{Owner: "", Name: "doc", Path: "DOC.md", Op: alphasfile.OpCreate, Body: "entrypoint\n"},
+		), inv)
+		// Unshadow entrypoint -> modA takes over, keeping PreExisted=true.
+		apply(t, specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "doc", Path: "DOC.md", Op: alphasfile.OpCreate, Body: "modA\n",
+		}), inv)
+		// Remove modA -> DOC.md MUST survive because user had added custom text!
+		apply(t, specWith(), inv)
+		if !zfs.Exists(filepath.Join(inv.Dir, "DOC.md")) {
+			t.Fatal("DOC.md was deleted despite user-augmented prior region before entrypoint shadow")
+		}
+	})
+
+	t.Run("merge format switch on pure zordon-owned file succeeds", func(t *testing.T) {
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, inv.Dir)
+
+		apply(t, specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "cfg", Path: "app.conf", Op: alphasfile.OpMerge, Format: zdoc.FormatYAML, Data: map[string]any{"a": 1},
+		}), inv)
+		apply(t, specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "cfg", Path: "app.conf", Op: alphasfile.OpMerge, Format: zdoc.FormatJSON, Data: map[string]any{"a": 1},
+		}), inv)
+		if got := readBack(t, filepath.Join(inv.Dir, "app.conf")); !strings.Contains(got, `"a": 1`) {
+			t.Fatalf("yaml->json app.conf = %q", got)
+		}
+		apply(t, specWith(&alphasfile.WorkspaceFile{
+			Owner: "modA", Name: "cfg", Path: "app.conf", Op: alphasfile.OpMerge, Format: zdoc.FormatTOML, Data: map[string]any{"b": 2},
+		}), inv)
+		if got := readBack(t, filepath.Join(inv.Dir, "app.conf")); !strings.Contains(got, "b = 2") {
+			t.Fatalf("json->toml app.conf = %q", got)
+		}
+	})
+
+	t.Run("corrupt ledger payloads rejected and pruneOrphanCreatedDirs respects referenced and protected dirs", func(t *testing.T) {
+		badPayloads := map[string]string{
+			"trailing object":   `{"version":1}{"version":99}`,
+			"trailing garbage":  `{"version":1} trailing`,
+			"null json":         `null`,
+			"missing version":   `{"wrong":true}`,
+			"zero version":      `{"version":0}`,
+			"bad merge format":  `{"version":1,"merges":[{"owner":"m","path":"a.json","format":"xml","owned":{}}]}`,
+			"newline in marker": `{"version":1,"regions":[{"owner":"m","path":"a.md","marker":"bad\nmark","comment":"#"}]}`,
+			"space in comment":  `{"version":1,"regions":[{"owner":"m","path":"a.md","marker":"ok","comment":"<!-- "}]}`,
+		}
+		for hint, raw := range badPayloads {
+			t.Run(hint, func(t *testing.T) {
+				root := t.TempDir()
+				inv := namedWorkspaceInv(root, "feature")
+				mustDir(t, inv.StateDir)
+				mustWrite(t, filepath.Join(inv.StateDir, workspaceFilesLedgerName), raw)
+				if _, err := readWorkspaceFilesLedger(inv.StateDir); err == nil {
+					t.Errorf("readWorkspaceFilesLedger(%s) succeeded, want error", hint)
+				}
+			})
+		}
+
+		// pruneOrphanCreatedDirs never prunes still-referenced parent "a" or protected "svc/empty".
+		root := t.TempDir()
+		inv := namedWorkspaceInv(root, "feature")
+		mustDir(t, filepath.Join(inv.Dir, "a/b"))
+		mustDir(t, filepath.Join(inv.Dir, "svc/empty"))
+		builder := workspaceFileBuilder(inv, []string{filepath.Join(inv.Dir, "svc")})
+		l := &workspaceFilesLedger{
+			Version:     workspaceFilesLedgerVersion,
+			Creates:     []ledgerCreateEntry{{Owner: "m", Path: "a/c/keep.txt", SHA256: "abc"}},
+			CreatedDirs: []string{"a", "a/b", "svc/empty"},
+		}
+		l.pruneOrphanCreatedDirs(inv.Dir, builder)
+		if zfs.Exists(filepath.Join(inv.Dir, "a/b")) {
+			t.Error("orphan a/b was not pruned")
+		}
+		if !zfs.Exists(filepath.Join(inv.Dir, "a")) {
+			t.Error("still-referenced parent dir 'a' was pruned")
+		}
+		if !zfs.Exists(filepath.Join(inv.Dir, "svc/empty")) {
+			t.Error("protected dir 'svc/empty' was pruned")
+		}
+	})
 }
 
 func discardLogger() *zlog.Logger { return zlog.New(io.Discard, false) }

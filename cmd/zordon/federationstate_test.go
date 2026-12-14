@@ -149,7 +149,7 @@ package "mod" {
 	stackSHA2 := strings.TrimSpace(gitOutput(t, stackUpstream, "rev-parse", "HEAD"))
 
 	mustWrite(t, filepath.Join(fragUpstream, "f", invocation.AlphasfileName), `
-workspace_fragment "f" {
+workspace "f" {
   file "doc" {
     path = "DOC.md"
     create { body = "v1\n" }
@@ -162,7 +162,7 @@ workspace_fragment "f" {
 	fragSHA1 := strings.TrimSpace(gitOutput(t, fragUpstream, "rev-parse", "HEAD"))
 
 	mustWrite(t, filepath.Join(fragUpstream, "f", invocation.AlphasfileName), `
-workspace_fragment "f" {
+workspace "f" {
   file "doc" {
     path = "DOC.md"
     create { body = "v2\n" }
@@ -244,6 +244,32 @@ source "github.com/acme/svc-src" {
 	hAfterSourceChange := computeHash()
 	if hAfterSourceChange == hBase {
 		t.Fatalf("ConfigHash did not change when source pin moved: stayed %s", hBase)
+	}
+}
+
+func TestChainLevel_ConfigHash_nonStringLockSourceAttrs(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+	mustWrite(t, filepath.Join(root, alphasfile.LockFileName), `
+source "github.com/acme/svc" {
+  ref    = 123
+  commit = "1111111111111111111111111111111111111111"
+}
+`)
+	t.Chdir(root)
+	fed, err := NewFederationStateWithOptions(home, zlock.NewGlobalKeychain(home), true)
+	if err != nil {
+		t.Fatalf("NewFederationStateWithOptions: %v", err)
+	}
+	h1 := fed.Levels()[0].ConfigHash(nil)
+	h2 := fed.Levels()[0].ConfigHash(nil)
+	if h1 == "" || h1 != h2 {
+		t.Fatalf("ConfigHash = (%q, %q), want non-empty deterministic hash", h1, h2)
+	}
+	pins, ok := parseLockSourcePins([]byte("source \"github.com/acme/svc\" {\n  ref = 123\n  commit = true\n}\n"), "zordon.lock")
+	if !ok || len(pins) != 1 || pins[0].Ref != "123" || pins[0].Commit != "true" {
+		t.Fatalf("parseLockSourcePins(non-string) = (%+v, %v), want ref=123 commit=true", pins, ok)
 	}
 }
 

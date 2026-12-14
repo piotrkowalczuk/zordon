@@ -26,6 +26,7 @@ const (
 	ActionUpdate          WorkspaceActionKind = "update"
 	ActionMerge           WorkspaceActionKind = "merge"
 	ActionRegion          WorkspaceActionKind = "region"
+	ActionJQ              WorkspaceActionKind = "jq"
 	ActionRemoveRegion    WorkspaceActionKind = "remove-region"
 	ActionRemoveMerge     WorkspaceActionKind = "remove-merge"
 	ActionDelete          WorkspaceActionKind = "delete"
@@ -62,12 +63,14 @@ type PlannedAction struct {
 	KeepMode       bool
 	ExpectedSHA256 string
 	KeptModified   []string
+	KeepReason     string
 	Notes          []string
 
 	prevPaths   []string
 	nextCreates []ledgerCreateEntry
 	nextRegions []ledgerRegionEntry
 	nextMerges  []ledgerMergeEntry
+	nextJQs     []ledgerJQEntry
 }
 
 // WorkspacePlan is the validated, pre-computed changeset produced by
@@ -79,6 +82,7 @@ type WorkspacePlan struct {
 	wsDir           string
 	stateDir        string
 	activeCount     int
+	builder         zfs.PathBuilder
 	prevLedger      *workspaceFilesLedger
 	prevLedgerBytes []byte
 }
@@ -132,6 +136,7 @@ func PlanWorkspaceChangesWith(spec *alphasfile.WorkspaceSpec, inv *invocation.In
 	}
 
 	builder := workspaceFileBuilder(inv, protected)
+	plan.builder = builder
 	groups := make(map[string]*wsTargetGroup)
 	getGroup := func(canon string, target zfs.Path, rel string) *wsTargetGroup {
 		if g, ok := groups[canon]; ok {
@@ -172,6 +177,8 @@ func PlanWorkspaceChangesWith(spec *alphasfile.WorkspaceSpec, inv *invocation.In
 			}
 			re.marker = marker
 			g.regions = append(g.regions, re)
+		case alphasfile.OpJQ:
+			g.jqs = append(g.jqs, re)
 		default:
 			panic("zordon: unknown workspace file op " + string(f.Op))
 		}
@@ -201,8 +208,8 @@ func PlanWorkspaceChangesWith(spec *alphasfile.WorkspaceSpec, inv *invocation.In
 		}
 	}
 	attachLedgerGroup := func(canon string, target zfs.Path, rel string) *wsTargetGroup {
-		if existing, ok := groups[canon]; ok && len(existing.entries) > 0 && existing.relPath != rel {
-			if !sameExistingInode(target.String(), existing.target.String()) {
+		if existing, ok := groups[canon]; ok && existing.relPath != rel {
+			if !sameExistingTarget(target.Real(), existing.target.Real()) {
 				staleKey := "stale:" + rel
 				return getGroup(staleKey, target, rel)
 			}
@@ -239,6 +246,16 @@ func PlanWorkspaceChangesWith(spec *alphasfile.WorkspaceSpec, inv *invocation.In
 		g.pMerges = append(g.pMerges, me)
 		g.prevPaths = append(g.prevPaths, me.Path)
 	}
+	for _, je := range prevLedger.JQs {
+		target, rel, canon, err := resolveLedgerPath(builder, inv.Dir, je.Path)
+		if err != nil {
+			recordBlockedStale(je.Path, je.Owner, err)
+			continue
+		}
+		g := attachLedgerGroup(canon, target, rel)
+		g.pJQs = append(g.pJQs, je)
+		g.prevPaths = append(g.prevPaths, je.Path)
+	}
 
 	ordered := make([]*wsTargetGroup, 0, len(groups))
 	for _, g := range groups {
@@ -274,12 +291,16 @@ func PlanWorkspaceChangesWith(spec *alphasfile.WorkspaceSpec, inv *invocation.In
 			action, err = planMerge(g)
 		case len(g.regions) > 0:
 			action, err = planRegion(g)
+		case len(g.jqs) > 0:
+			action, err = planJQ(g)
 		case len(g.pCreates) > 0:
 			action, err = planStaleCreate(g)
 		case len(g.pRegions) > 0:
 			action, err = planStaleRegion(g)
 		case len(g.pMerges) > 0:
 			action, err = planStaleMerge(g)
+		case len(g.pJQs) > 0:
+			action, err = planStaleJQ(g)
 		default:
 			continue
 		}
@@ -306,10 +327,20 @@ func PlanWorkspaceChangesWith(spec *alphasfile.WorkspaceSpec, inv *invocation.In
 		for _, k := range keys {
 			plan.Actions = append(plan.Actions, *blockedStale[k])
 		}
-		slices.SortFunc(plan.Actions, func(a, b PlannedAction) int {
-			return strings.Compare(a.RelPath, b.RelPath)
-		})
 	}
+	// Always execute deletes before writes so replacing a managed file with a
+	// descendant directory (e.g. "foo" -> "FOO/bar.md" on case-insensitive FS)
+	// removes the file before creating the directory.
+	slices.SortFunc(plan.Actions, func(a, b PlannedAction) int {
+		aDel, bDel := a.Kind == ActionDelete, b.Kind == ActionDelete
+		if aDel != bDel {
+			if aDel {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
 
 	return plan, nil
 }
@@ -329,7 +360,7 @@ func ExecuteWorkspacePlan(plan *WorkspacePlan, log *zlog.Logger, out io.Writer, 
 
 	liveLedger := plan.prevLedger.clone()
 	persistLedger := func() error {
-		liveLedger.pruneOrphanCreatedDirs(plan.wsDir)
+		liveLedger.pruneOrphanCreatedDirs(plan.wsDir, plan.builder)
 		nextBytes, err := marshalWorkspaceFilesLedger(liveLedger)
 		if err != nil {
 			return err
@@ -347,19 +378,20 @@ func ExecuteWorkspacePlan(plan *WorkspacePlan, log *zlog.Logger, out io.Writer, 
 		switch a.Kind {
 		case ActionUnchanged:
 			unchanged++
-			liveLedger.replacePaths(a.prevPaths, a.RelPath, a.nextCreates, a.nextRegions, a.nextMerges)
+			liveLedger.replacePaths(a.prevPaths, a.RelPath, a.nextCreates, a.nextRegions, a.nextMerges, a.nextJQs)
 
 		case ActionKeepModified:
 			changed++
 			fmt.Fprintf(out, "  kept modified %s (%s)\n", a.RelPath, strings.Join(a.KeptModified, ", "))
 			log.Warn("zordon", "workspace file kept modified: %s (%s)", a.RelPath, strings.Join(a.KeptModified, ", "))
-			liveLedger.replacePaths(a.prevPaths, a.RelPath, a.nextCreates, a.nextRegions, a.nextMerges)
+			liveLedger.replacePaths(a.prevPaths, a.RelPath, a.nextCreates, a.nextRegions, a.nextMerges, a.nextJQs)
 
 		case ActionKeepPreExisting:
 			changed++
-			fmt.Fprintf(out, "  kept %s (existed before import; not deleted)\n", a.RelPath)
-			log.Info("zordon", "workspace file kept: %s (existed before import)", a.RelPath)
-			liveLedger.replacePaths(a.prevPaths, a.RelPath, nil, nil, nil)
+			reason := cmp.Or(a.KeepReason, "existed before import; not deleted")
+			fmt.Fprintf(out, "  kept %s (%s)\n", a.RelPath, reason)
+			log.Info("zordon", "workspace file kept: %s (%s)", a.RelPath, reason)
+			liveLedger.replacePaths(a.prevPaths, a.RelPath, nil, nil, nil, nil)
 
 		case ActionDelete:
 			removed, modified, err := zfs.SafeRemoveFile(a.Target, a.ExpectedSHA256)
@@ -371,7 +403,7 @@ func ExecuteWorkspacePlan(plan *WorkspacePlan, log *zlog.Logger, out io.Writer, 
 				changed++
 				fmt.Fprintf(out, "  kept modified %s (modified locally)\n", a.RelPath)
 				log.Warn("zordon", "workspace file kept modified: %s", a.Target.Real())
-				liveLedger.replacePaths(a.prevPaths, a.RelPath, nil, nil, nil)
+				liveLedger.replacePaths(a.prevPaths, a.RelPath, nil, nil, nil, nil)
 				continue
 			}
 			if removed {
@@ -389,11 +421,11 @@ func ExecuteWorkspacePlan(plan *WorkspacePlan, log *zlog.Logger, out io.Writer, 
 					}
 				}
 			}
-			liveLedger.replacePaths(a.prevPaths, a.RelPath, nil, nil, nil)
+			liveLedger.replacePaths(a.prevPaths, a.RelPath, nil, nil, nil, nil)
 
-		case ActionCreate, ActionUpdate, ActionMerge, ActionRegion, ActionRemoveRegion, ActionRemoveMerge:
+		case ActionCreate, ActionUpdate, ActionMerge, ActionRegion, ActionJQ, ActionRemoveRegion, ActionRemoveMerge:
 			abs := a.Target.Real()
-			if len(a.nextCreates) > 0 || len(a.nextRegions) > 0 || len(a.nextMerges) > 0 {
+			if len(a.nextCreates) > 0 || len(a.nextRegions) > 0 || len(a.nextMerges) > 0 || len(a.nextJQs) > 0 {
 				createdDirs, err := zfs.EnsureDirTrack(plan.wsDir, filepath.Dir(a.Target.String()))
 				if err != nil {
 					execErr = fmt.Errorf("workspace file %s: %w", a.RelPath, err)
@@ -430,7 +462,7 @@ func ExecuteWorkspacePlan(plan *WorkspacePlan, log *zlog.Logger, out io.Writer, 
 					fmt.Fprint(out, d)
 				}
 			}
-			liveLedger.replacePaths(a.prevPaths, a.RelPath, a.nextCreates, a.nextRegions, a.nextMerges)
+			liveLedger.replacePaths(a.prevPaths, a.RelPath, a.nextCreates, a.nextRegions, a.nextMerges, a.nextJQs)
 
 		default:
 			panic("zordon: unknown planned action kind " + string(a.Kind))
@@ -497,9 +529,11 @@ type wsTargetGroup struct {
 	creates   []*wsResolvedEntry
 	merges    []*wsResolvedEntry
 	regions   []*wsResolvedEntry
+	jqs       []*wsResolvedEntry
 	pCreates  []ledgerCreateEntry
 	pRegions  []ledgerRegionEntry
 	pMerges   []ledgerMergeEntry
+	pJQs      []ledgerJQEntry
 	prevPaths []string
 }
 
@@ -561,23 +595,29 @@ func checkActiveAncestorConflicts(groups map[string]*wsTargetGroup) error {
 }
 
 func validateTargetGroup(g *wsTargetGroup) ([]ShadowedFile, error) {
-	if len(g.creates) > 0 && len(g.merges) > 0 {
-		return nil, fmt.Errorf(
-			"workspace file conflict on %s: %s (create) cannot share a target with %s (merge)",
-			g.relPath, fileRefLabel(g.creates[0].file), fileRefLabel(g.merges[0].file),
-		)
+	opBuckets := []struct {
+		name    string
+		entries []*wsResolvedEntry
+	}{
+		{"create", g.creates},
+		{"merge", g.merges},
+		{"region", g.regions},
+		{"jq", g.jqs},
 	}
-	if len(g.creates) > 0 && len(g.regions) > 0 {
-		return nil, fmt.Errorf(
-			"workspace file conflict on %s: %s (create) cannot share a target with %s (region)",
-			g.relPath, fileRefLabel(g.creates[0].file), fileRefLabel(g.regions[0].file),
-		)
-	}
-	if len(g.merges) > 0 && len(g.regions) > 0 {
-		return nil, fmt.Errorf(
-			"workspace file conflict on %s: %s (merge) cannot share a target with %s (region)",
-			g.relPath, fileRefLabel(g.merges[0].file), fileRefLabel(g.regions[0].file),
-		)
+	var firstOp string
+	var firstEntry *wsResolvedEntry
+	for _, b := range opBuckets {
+		if len(b.entries) == 0 {
+			continue
+		}
+		if firstOp != "" {
+			return nil, fmt.Errorf(
+				"workspace file conflict on %s: %s (%s) cannot share a target with %s (%s)",
+				g.relPath, fileRefLabel(firstEntry.file), firstOp, fileRefLabel(b.entries[0].file), b.name,
+			)
+		}
+		firstOp = b.name
+		firstEntry = b.entries[0]
 	}
 
 	var shadowed []ShadowedFile
@@ -594,13 +634,13 @@ func validateTargetGroup(g *wsTargetGroup) ([]ShadowedFile, error) {
 		}
 	}
 
-	// Reject case-variant path collisions across ALL operations (create, merge,
-	// region) so paths like a.json and A.json never silently misroute across
-	// case-sensitive and case-insensitive filesystems.
+	// Reject case-variant path collisions (e.g. a.json vs A.json) across ALL
+	// operations while allowing distinct symlink aliases (e.g. CLAUDE.md -> AGENTS.md)
+	// to compose cleanly.
 	if len(g.entries) > 1 {
 		first := g.entries[0]
 		for _, e := range g.entries[1:] {
-			if e.relPath != first.relPath {
+			if strings.EqualFold(e.relPath, first.relPath) && e.relPath != first.relPath {
 				return nil, fmt.Errorf(
 					"workspace file case conflict: %s (%s) and %s (%s) collide on case-insensitive filesystems",
 					first.relPath, fileRefLabel(first.file), e.relPath, fileRefLabel(e.file),
@@ -642,6 +682,18 @@ func validateTargetGroup(g *wsTargetGroup) ([]ShadowedFile, error) {
 						g.relPath, fileRefLabel(g.merges[i].file), fileRefLabel(g.merges[j].file), err,
 					)
 				}
+			}
+		}
+	}
+
+	if len(g.jqs) > 1 {
+		baseFmt := g.jqs[0].file.Format
+		for i := 1; i < len(g.jqs); i++ {
+			if g.jqs[i].file.Format != baseFmt {
+				return nil, fmt.Errorf(
+					"workspace jq format conflict on %s: %s uses %s while %s uses %s",
+					g.relPath, fileRefLabel(g.jqs[0].file), baseFmt, fileRefLabel(g.jqs[i].file), g.jqs[i].file.Format,
+				)
 			}
 		}
 	}
@@ -706,12 +758,13 @@ func planCreate(g *wsTargetGroup, force bool) (PlannedAction, error) {
 	if err != nil {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(winner.file), err)
 	}
+	isSymlink := isSymlinkPath(g.target.String())
 	next := []byte(winner.file.Body)
 	var nextCreates []ledgerCreateEntry
 	var notes []string
 	switch {
 	case winner.file.Owner != "":
-		managedPure, preExisted, err := classifyPriorForCreate(g, old, existed)
+		managedPure, preExisted, err := classifyPriorForCreate(g, old, existed, isSymlink, force)
 		if err != nil {
 			return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(winner.file), err)
 		}
@@ -732,16 +785,12 @@ func planCreate(g *wsTargetGroup, force bool) (PlannedAction, error) {
 			PreExisted: preExisted,
 		}}
 	case len(g.creates) > 1:
-		// Entrypoint shadows an imported create: preserve provenance so later
-		// removing the entrypoint override cleanly unshadows the import
-		// without tripping unmanaged-file refusal or flipping PreExisted.
-		preExisted := false
-		if existed {
-			if len(g.pCreates) > 0 {
-				preExisted = g.pCreates[len(g.pCreates)-1].PreExisted
-			} else if !anyPrevRegionCreated(g.pRegions) && !anyPrevMergeCreated(g.pMerges) {
-				preExisted = true
-			}
+		// Entrypoint shadows an imported create: preserve provenance via
+		// classifyPriorForCreate so user-augmented files keep PreExisted=true
+		// while pure zordon-owned files unshadow cleanly without --force.
+		_, preExisted, err := classifyPriorForCreate(g, old, existed, isSymlink, true)
+		if err != nil {
+			return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(winner.file), err)
 		}
 		nextCreates = []ledgerCreateEntry{{
 			Owner:      "",
@@ -766,6 +815,7 @@ func planCreate(g *wsTargetGroup, force bool) (PlannedAction, error) {
 		Before:        old,
 		BeforeExisted: existed,
 		After:         next,
+		KeepMode:      existed,
 		Notes:         notes,
 		nextCreates:   nextCreates,
 	}, nil
@@ -774,23 +824,33 @@ func planCreate(g *wsTargetGroup, force bool) (PlannedAction, error) {
 // classifyPriorForCreate determines whether an existing file on disk is purely
 // zordon-owned (safe to replace without --force) and what PreExisted flag the
 // next ledger entry should carry.
-func classifyPriorForCreate(g *wsTargetGroup, old []byte, existed bool) (managedPure, preExisted bool, err error) {
+func classifyPriorForCreate(g *wsTargetGroup, old []byte, existed, isSymlink, force bool) (managedPure, preExisted bool, err error) {
 	if !existed {
 		return true, false, nil
+	}
+	if isSymlink {
+		return false, true, nil
 	}
 	if len(g.pCreates) > 0 {
 		return true, g.pCreates[len(g.pCreates)-1].PreExisted, nil
 	}
 	if len(g.pRegions) > 0 && anyPrevRegionCreated(g.pRegions) {
 		cur := old
+		anyRemoved := false
 		for _, pr := range g.pRegions {
-			updated, _, rerr := zdoc.RemoveRegion(cur, pr.Marker, pr.Comment)
+			updated, removed, rerr := zdoc.RemoveRegion(cur, pr.Marker, pr.Comment)
 			if rerr != nil {
+				if force {
+					return false, true, nil
+				}
 				return false, true, fmt.Errorf("inspect prior region %q in %s: %w", pr.Marker, g.relPath, rerr)
 			}
-			cur = updated
+			if removed {
+				anyRemoved = true
+				cur = updated
+			}
 		}
-		if strings.TrimSpace(string(cur)) == "" {
+		if anyRemoved && strings.TrimSpace(string(cur)) == "" {
 			return true, false, nil
 		}
 		return false, true, nil
@@ -798,16 +858,25 @@ func classifyPriorForCreate(g *wsTargetGroup, old []byte, existed bool) (managed
 	if len(g.pMerges) > 0 && anyPrevMergeCreated(g.pMerges) {
 		cur := old
 		var kept []string
-		for _, fm := range mergeEntriesByFormat(g.pMerges) {
-			updated, k, _, merr := zdoc.RemoveMergeKeys(cur, fm.owned, fm.format)
+		anyChanged := false
+		groups := mergeEntriesByFormat(g.pMerges)
+		for _, fm := range groups {
+			updated, k, changed, merr := zdoc.RemoveMergeKeys(cur, fm.owned, fm.format)
 			if merr != nil {
+				if force {
+					return false, true, nil
+				}
 				return false, true, fmt.Errorf("inspect prior merge keys in %s: %w", g.relPath, merr)
 			}
-			cur = updated
+			if changed {
+				anyChanged = true
+				cur = updated
+			}
 			kept = append(kept, k...)
 		}
-		if len(kept) == 0 {
-			decoded, derr := zdoc.Decode(cur, g.pMerges[0].Format)
+		lastFmt := groups[len(groups)-1].format
+		if len(kept) == 0 && (anyChanged || (allMergeOwnedEmpty(g.pMerges) && matchesEmptyEncodedDoc(cur, lastFmt))) {
+			decoded, derr := zdoc.Decode(cur, lastFmt)
 			if derr == nil && len(decoded) == 0 {
 				return true, false, nil
 			}
@@ -823,10 +892,12 @@ func planMerge(g *wsTargetGroup) (PlannedAction, error) {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(g.merges[0].file), err)
 	}
 	cur := old
-	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 {
+	startedClean := false
+	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 && len(g.pJQs) == 0 {
 		prior := g.pCreates[len(g.pCreates)-1]
-		if !prior.PreExisted && sha256Hex(old) == strings.ToLower(prior.SHA256) {
+		if prior.Owner != "" && !prior.PreExisted && sha256Hex(old) == strings.ToLower(prior.SHA256) {
 			cur = nil
+			startedClean = true
 		}
 	}
 
@@ -840,15 +911,32 @@ func planMerge(g *wsTargetGroup) (PlannedAction, error) {
 		}
 	}
 
+	activeFmt := g.merges[0].file.Format
 	var activeOwned map[string]any
 	for _, m := range g.merges {
 		if patch, ok := m.file.Data.(map[string]any); ok {
-			activeOwned = unionOwnedLeaves(activeOwned, zdoc.MergeLeafValues(patch))
+			activeOwned = unionOwnedLeaves(activeOwned, zdoc.MergeLeafValuesForFormat(patch, m.file.Format))
 		}
 	}
 	var keptModified []string
 	if existed {
 		for _, fm := range mergeEntriesByFormat(g.pMerges) {
+			if fm.format != activeFmt {
+				updated, kept, changed, err := zdoc.RemoveMergeKeys(cur, fm.owned, fm.format)
+				if err != nil {
+					return PlannedAction{}, fmt.Errorf("clean prior %s merge keys in %s: %w", fm.format, g.relPath, err)
+				}
+				if changed {
+					cur = updated
+				}
+				keptModified = append(keptModified, kept...)
+				if len(kept) == 0 && (changed || (allMergeOwnedEmpty(g.pMerges) && matchesEmptyEncodedDoc(cur, fm.format))) {
+					if decoded, derr := zdoc.Decode(cur, fm.format); derr == nil && len(decoded) == 0 {
+						cur = nil
+					}
+				}
+				continue
+			}
 			staleOwned := subtractOwnedLeaves(fm.owned, activeOwned)
 			if len(staleOwned) == 0 {
 				continue
@@ -862,7 +950,7 @@ func planMerge(g *wsTargetGroup) (PlannedAction, error) {
 		}
 	}
 	owners := make([]string, 0, len(g.merges))
-	createdFile := !existed || anyPrevMergeCreated(g.pMerges) || anyPrevRegionCreated(g.pRegions) || anyPrevCreateOwnedFile(g.pCreates)
+	createdFile := !existed || startedClean || anyPrevMergeCreated(g.pMerges) || anyPrevRegionCreated(g.pRegions)
 	var nextMerges []ledgerMergeEntry
 	for _, m := range g.merges {
 		cur, err = zdoc.Merge(cur, m.file.Data, m.file.Format)
@@ -876,7 +964,7 @@ func planMerge(g *wsTargetGroup) (PlannedAction, error) {
 				Owner:       m.file.Owner,
 				Path:        g.relPath,
 				Format:      m.file.Format,
-				Owned:       zdoc.MergeLeafValues(patch),
+				Owned:       zdoc.MergeLeafValuesForFormat(patch, m.file.Format),
 				CreatedFile: createdFile,
 			})
 		}
@@ -909,10 +997,12 @@ func planRegion(g *wsTargetGroup) (PlannedAction, error) {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(g.regions[0].file), err)
 	}
 	cur := old
-	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 {
+	startedClean := false
+	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 && len(g.pJQs) == 0 {
 		prior := g.pCreates[len(g.pCreates)-1]
-		if !prior.PreExisted && sha256Hex(old) == strings.ToLower(prior.SHA256) {
+		if prior.Owner != "" && !prior.PreExisted && sha256Hex(old) == strings.ToLower(prior.SHA256) {
 			cur = nil
+			startedClean = true
 		}
 	}
 	var keptModified []string
@@ -945,7 +1035,7 @@ func planRegion(g *wsTargetGroup) (PlannedAction, error) {
 		}
 	}
 	owners := make([]string, 0, len(g.regions))
-	createdFile := !existed || anyPrevRegionCreated(g.pRegions) || anyPrevMergeCreated(g.pMerges) || anyPrevCreateOwnedFile(g.pCreates)
+	createdFile := !existed || startedClean || anyPrevRegionCreated(g.pRegions) || anyPrevMergeCreated(g.pMerges)
 	var nextRegions []ledgerRegionEntry
 	for _, r := range g.regions {
 		cur, err = zdoc.Region(cur, r.marker, r.file.Body, r.file.Comment)
@@ -982,6 +1072,113 @@ func planRegion(g *wsTargetGroup) (PlannedAction, error) {
 		KeepMode:      true,
 		KeptModified:  keptModified,
 		nextRegions:   nextRegions,
+	}, nil
+}
+
+func planJQ(g *wsTargetGroup) (PlannedAction, error) {
+	old, existed, err := readIfPresent(g.target.String())
+	if err != nil {
+		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(g.jqs[0].file), err)
+	}
+	cur := old
+	startedClean := false
+	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 && len(g.pJQs) == 0 {
+		prior := g.pCreates[len(g.pCreates)-1]
+		if prior.Owner != "" && !prior.PreExisted && sha256Hex(old) == strings.ToLower(prior.SHA256) {
+			cur = nil
+			startedClean = true
+		}
+	}
+	if existed && len(g.pRegions) > 0 {
+		for _, pr := range g.pRegions {
+			updated, _, err := zdoc.RemoveRegion(cur, pr.Marker, pr.Comment)
+			if err != nil {
+				return PlannedAction{}, fmt.Errorf("clean prior region %q before jq in %s: %w", pr.Marker, g.relPath, err)
+			}
+			cur = updated
+		}
+	}
+	var keptModified []string
+	if existed && len(g.pMerges) > 0 {
+		for _, fm := range mergeEntriesByFormat(g.pMerges) {
+			updated, kept, changed, err := zdoc.RemoveMergeKeys(cur, fm.owned, fm.format)
+			if err != nil {
+				return PlannedAction{}, fmt.Errorf("clean prior merge keys before jq in %s: %w", g.relPath, err)
+			}
+			if changed {
+				cur = updated
+			}
+			keptModified = append(keptModified, kept...)
+		}
+	}
+	format := g.jqs[0].file.Format
+	steps := make([]zdoc.JQStep, len(g.jqs))
+	owners := make([]string, 0, len(g.jqs))
+	createdFile := !existed || startedClean || anyPrevJQCreated(g.pJQs) || anyPrevMergeCreated(g.pMerges) || anyPrevRegionCreated(g.pRegions)
+	var nextJQs []ledgerJQEntry
+	for i, j := range g.jqs {
+		steps[i] = zdoc.JQStep{
+			Expr:  j.file.Expr,
+			Label: fileRefLabel(j.file),
+		}
+		owners = append(owners, displayOwner(j.file.Owner))
+		if j.file.Owner != "" {
+			nextJQs = append(nextJQs, ledgerJQEntry{
+				Owner:       j.file.Owner,
+				Path:        g.relPath,
+				Format:      format,
+				CreatedFile: createdFile,
+			})
+		}
+	}
+	next, err := zdoc.ApplyJQ(cur, steps, format)
+	if err != nil {
+		return PlannedAction{}, fmt.Errorf("workspace jq on %s: %w", g.relPath, err)
+	}
+	kind := ActionJQ
+	if existed && bytes.Equal(old, next) {
+		if len(keptModified) > 0 {
+			kind = ActionKeepModified
+		} else {
+			kind = ActionUnchanged
+		}
+	}
+	return PlannedAction{
+		Target:        g.target,
+		RelPath:       g.relPath,
+		Kind:          kind,
+		Owners:        dedupStrings(owners),
+		Before:        old,
+		BeforeExisted: existed,
+		After:         next,
+		KeepMode:      existed,
+		KeptModified:  keptModified,
+		nextJQs:       nextJQs,
+	}, nil
+}
+
+func planStaleJQ(g *wsTargetGroup) (PlannedAction, error) {
+	owners := make([]string, 0, len(g.pJQs))
+	for _, pj := range g.pJQs {
+		owners = append(owners, displayOwner(pj.Owner))
+	}
+	if _, err := zfs.Lstat(g.target.String()); err != nil {
+		if zfs.IsMissingErr(err) {
+			return PlannedAction{
+				Target:  g.target,
+				RelPath: g.relPath,
+				Kind:    ActionUnchanged,
+				Owners:  dedupStrings(owners),
+			}, nil
+		}
+		return PlannedAction{}, fmt.Errorf("inspect %s for jq cleanup: %w", g.relPath, err)
+	}
+	return PlannedAction{
+		Target:     g.target,
+		RelPath:    g.relPath,
+		Kind:       ActionKeepPreExisting,
+		Owners:     dedupStrings(owners),
+		KeepReason: "modified by jq; remove changes manually if needed",
 	}, nil
 }
 
@@ -1164,7 +1361,8 @@ func planStaleMerge(g *wsTargetGroup) (PlannedAction, error) {
 	cur := old
 	anyChanged := false
 	var keptModified []string
-	for _, fm := range mergeEntriesByFormat(g.pMerges) {
+	groups := mergeEntriesByFormat(g.pMerges)
+	for _, fm := range groups {
 		updated, kept, changed, err := zdoc.RemoveMergeKeys(cur, fm.owned, fm.format)
 		if err != nil {
 			return PlannedAction{}, fmt.Errorf("remove merge keys from %s: %w", g.relPath, err)
@@ -1175,8 +1373,10 @@ func planStaleMerge(g *wsTargetGroup) (PlannedAction, error) {
 		}
 		keptModified = append(keptModified, kept...)
 	}
-	if len(keptModified) == 0 && anyPrevMergeCreated(g.pMerges) && isRegularFile(g.target.String()) {
-		decoded, decErr := zdoc.Decode(cur, g.pMerges[0].Format)
+	lastFmt := groups[len(groups)-1].format
+	if len(keptModified) == 0 && anyPrevMergeCreated(g.pMerges) && isRegularFile(g.target.String()) &&
+		(anyChanged || (allMergeOwnedEmpty(g.pMerges) && matchesEmptyEncodedDoc(cur, lastFmt))) {
+		decoded, decErr := zdoc.Decode(cur, lastFmt)
 		if decErr == nil && len(decoded) == 0 {
 			return PlannedAction{
 				Target:         g.target,
@@ -1236,7 +1436,8 @@ func renderWorkspacePlan(plan *WorkspacePlan, out io.Writer, showDiff bool) {
 			fmt.Fprintf(out, "  [dry-run] keep-modified %s (%s)\n", a.RelPath, strings.Join(a.KeptModified, ", "))
 		case ActionKeepPreExisting:
 			changed++
-			fmt.Fprintf(out, "  [dry-run] keep %s (existed before import; not deleted)\n", a.RelPath)
+			reason := cmp.Or(a.KeepReason, "existed before import; not deleted")
+			fmt.Fprintf(out, "  [dry-run] keep %s (%s)\n", a.RelPath, reason)
 		case ActionDelete:
 			changed++
 			fmt.Fprintf(out, "  [dry-run] delete %s\n", a.RelPath)
@@ -1299,6 +1500,11 @@ func actionVerb(kind WorkspaceActionKind, existed bool) string {
 			return "created"
 		}
 		return "updated the zordon region in"
+	case ActionJQ:
+		if !existed {
+			return "created"
+		}
+		return "updated via jq"
 	case ActionRemoveRegion:
 		return "removed zordon region from"
 	case ActionRemoveMerge:
@@ -1323,21 +1529,12 @@ func workspaceFileBuilder(inv *invocation.InvocationState, protected []string) z
 	}
 	rules = append(rules,
 		zfs.DenyFile(proj.Alphasfile(), "zordon's own "+invocation.AlphasfileName),
-		denyAlphasfileParts(proj.Root()),
 		zfs.DenyFile(filepath.Join(proj.Root(), alphasfile.LockFileName), "zordon's own "+alphasfile.LockFileName),
 		zfs.DenyFile(filepath.Join(proj.Root(), "zordon.mod"), "zordon's own zordon.mod"),
 		zfs.DenyFile(filepath.Join(proj.Root(), "zordon.work"), "zordon's own zordon.work"),
 		zfs.DenySubtree(filepath.Join(proj.Root(), ".git"), "git metadata"),
+		denyReservedWorkspacePaths(inv.Dir),
 	)
-	if filepath.Clean(inv.Dir) != proj.Root() {
-		rules = append(rules,
-			zfs.DenyFile(filepath.Join(inv.Dir, invocation.AlphasfileName), "zordon's own "+invocation.AlphasfileName),
-			denyAlphasfileParts(inv.Dir),
-			zfs.DenyFile(filepath.Join(inv.Dir, "zordon.mod"), "zordon's own zordon.mod"),
-			zfs.DenyFile(filepath.Join(inv.Dir, "zordon.work"), "zordon's own zordon.work"),
-			zfs.DenySubtree(filepath.Join(inv.Dir, ".git"), "git metadata"),
-		)
-	}
 	for _, sub := range reservedStateDirs {
 		rules = append(rules, zfs.DenySubtree(filepath.Join(inv.StateDir, sub), sub+"/, which zordon and its services own; declare a file{} block inside the service instead"))
 	}
@@ -1348,7 +1545,7 @@ func workspaceFileBuilder(inv *invocation.InvocationState, protected []string) z
 }
 
 func resolveWorkspaceFilePath(builder zfs.PathBuilder, wsDir, rel string) (zfs.Path, error) {
-	p, err := builder.Build(rel)
+	p, err := builder.BuildAllowingFileAncestor(rel)
 	if err != nil {
 		switch {
 		case errors.Is(err, zfs.ErrAbsolutePath):
@@ -1450,25 +1647,50 @@ func anyPrevRegionCreated(entries []ledgerRegionEntry) bool {
 	return false
 }
 
-func anyPrevCreateOwnedFile(entries []ledgerCreateEntry) bool {
+func anyPrevJQCreated(entries []ledgerJQEntry) bool {
 	for _, e := range entries {
-		if !e.PreExisted {
+		if e.CreatedFile {
 			return true
 		}
 	}
 	return false
 }
 
-func sameExistingInode(a, b string) bool {
-	fa, errA := zfs.Lstat(a)
+func allMergeOwnedEmpty(entries []ledgerMergeEntry) bool {
+	for _, e := range entries {
+		if len(e.Owned) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesEmptyEncodedDoc(raw []byte, f zdoc.Format) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true
+	}
+	empty, err := zdoc.Encode(map[string]any{}, f)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(empty))
+}
+
+func sameExistingTarget(a, b string) bool {
+	fa, errA := zfs.Stat(a)
 	if errA != nil {
 		return false
 	}
-	fb, errB := zfs.Lstat(b)
+	fb, errB := zfs.Stat(b)
 	if errB != nil {
 		return false
 	}
 	return zfs.SameFile(fa, fb)
+}
+
+func isSymlinkPath(path string) bool {
+	fi, err := zfs.Lstat(path)
+	return err == nil && fi.Mode()&fs.ModeSymlink != 0
 }
 
 func isRegularFile(path string) bool {
@@ -1522,7 +1744,7 @@ const (
 func inspectRegularTarget(path string) (targetFileState, error) {
 	lfi, err := zfs.Lstat(path)
 	if err != nil {
-		if zfs.IsMissingErr(err) {
+		if zfs.IsMissingErr(err) || zfs.IsNotDirErr(err) {
 			return targetMissing, nil
 		}
 		return targetMissing, err
@@ -1570,22 +1792,55 @@ func mergeEntriesByFormat(entries []ledgerMergeEntry) []groupedMerge {
 	return out
 }
 
-// denyAlphasfileParts rejects any Alphasfile.<name> sibling part file (or
-// child path beneath one) directly inside dir, case-insensitively and across
-// symlinks.
-func denyAlphasfileParts(dir string) zfs.PathStrategy {
+// denyReservedWorkspacePaths rejects Alphasfile, Alphasfile.*, zordon.mod,
+// zordon.work, zordon.lock, and .git at any subdirectory depth inside dir,
+// case-insensitively and across symlinks.
+func denyReservedWorkspacePaths(dir string) zfs.PathStrategy {
 	absDir, absErr := filepath.Abs(dir)
-	partPrefix := strings.ToLower(invocation.AlphasfileName) + "."
-	check := func(baseDir, candidate string) bool {
+	afLower := strings.ToLower(invocation.AlphasfileName)
+	afPartPrefix := afLower + "."
+	lockLower := strings.ToLower(alphasfile.LockFileName)
+	isReservedSeg := func(seg string) (string, bool) {
+		lower := strings.ToLower(seg)
+		switch {
+		case lower == afLower:
+			return "zordon's own " + invocation.AlphasfileName, true
+		case strings.HasPrefix(lower, afPartPrefix):
+			return "zordon's own " + invocation.AlphasfileName + " part", true
+		case lower == "zordon.mod":
+			return "zordon's own zordon.mod", true
+		case lower == "zordon.work":
+			return "zordon's own zordon.work", true
+		case lower == lockLower:
+			return "zordon's own " + alphasfile.LockFileName, true
+		case lower == ".git":
+			return "git metadata", true
+		default:
+			return "", false
+		}
+	}
+	checkRel := func(baseDir, candidate string) (string, bool) {
 		if candidate == "" {
-			return false
+			return "", false
 		}
-		rel, err := filepath.Rel(baseDir, candidate)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return false
+		cleanBase := filepath.Clean(baseDir)
+		cleanCand := filepath.Clean(candidate)
+		var rel string
+		if strings.HasPrefix(strings.ToLower(cleanCand), strings.ToLower(cleanBase)+string(filepath.Separator)) {
+			rel = cleanCand[len(cleanBase)+1:]
+		} else {
+			r, err := filepath.Rel(cleanBase, cleanCand)
+			if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				return "", false
+			}
+			rel = r
 		}
-		firstSeg, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
-		return strings.HasPrefix(strings.ToLower(firstSeg), partPrefix)
+		for seg := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
+			if reason, bad := isReservedSeg(seg); bad {
+				return reason, true
+			}
+		}
+		return "", false
 	}
 	return zfs.PathStrategyFunc(func(d *zfs.PathDraft) error {
 		if absErr != nil {
@@ -1598,8 +1853,11 @@ func denyAlphasfileParts(dir string) zfs.PathStrategy {
 		if err != nil {
 			return err
 		}
-		if check(absDir, d.Path()) || check(realDir, d.Real()) {
-			return fmt.Errorf("zfs: %q targets zordon's own %s part in %s: %w", d.Raw(), invocation.AlphasfileName, dir, zfs.ErrDeniedPath)
+		if reason, bad := checkRel(absDir, d.Path()); bad {
+			return fmt.Errorf("zfs: %q targets %s: %w", d.Raw(), reason, zfs.ErrDeniedPath)
+		}
+		if reason, bad := checkRel(realDir, d.Real()); bad {
+			return fmt.Errorf("zfs: %q targets %s: %w", d.Raw(), reason, zfs.ErrDeniedPath)
 		}
 		return nil
 	})

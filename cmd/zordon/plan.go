@@ -95,10 +95,11 @@ func runPlan(_ context.Context, w io.Writer, zordonHome string, kc zlock.GlobalK
 		if err != nil {
 			return err
 		}
-		if _, err := PlanWorkspaceChangesWith(spec, lv.inv, serviceSourceDirsFromMetas(metas), PlanOptions{Force: true}); err != nil {
+		wsPlan, err := PlanWorkspaceChangesWith(spec, lv.inv, serviceSourceDirsFromMetas(metas), PlanOptions{Force: true})
+		if err != nil {
 			return err
 		}
-		if _, err := buf.Write(renderWorkspaceBlock(spec)); err != nil {
+		if _, err := buf.Write(renderWorkspaceBlock(spec, wsPlan.Shadowed)); err != nil {
 			return err
 		}
 	}
@@ -109,7 +110,7 @@ func runPlan(_ context.Context, w io.Writer, zordonHome string, kc zlock.GlobalK
 // renderWorkspaceBlock writes the resolved top-level workspace block: the
 // branch template as written, and each file with its content already
 // substituted — what `zordon workspace apply` would put on disk.
-func renderWorkspaceBlock(spec *alphasfile.WorkspaceSpec) []byte {
+func renderWorkspaceBlock(spec *alphasfile.WorkspaceSpec, shadowed []ShadowedFile) []byte {
 	f := hclwrite.NewFile()
 	// Nothing declared ⇒ nothing to render. Emitting the default template into
 	// every plan would be noise in projects that never asked for a workspace
@@ -120,16 +121,23 @@ func renderWorkspaceBlock(spec *alphasfile.WorkspaceSpec) []byte {
 	body := f.Body()
 	wb := body.AppendNewBlock("workspace", nil).Body()
 	wb.SetAttributeValue("branch", cty.StringVal(spec.BranchTemplate()))
-	shadowedBy := workspaceShadowedOwners(spec.Files)
+	shadowedBy := workspaceShadowedOwners(spec.Files, shadowed)
 	for i, wf := range spec.Files {
 		fb := wb.AppendNewBlock("file", []string{wf.Name}).Body()
 		if wf.Owner != "" {
 			fb.SetAttributeValue("owner", cty.StringVal(wf.Owner))
 		}
-		if winner, shadowed := shadowedBy[i]; shadowed {
+		if winner, isShadowed := shadowedBy[i]; isShadowed {
 			fb.SetAttributeValue("shadowed_by", cty.StringVal(winner))
 		}
 		fb.SetAttributeValue("path", cty.StringVal(wf.Path))
+		if wf.Op == alphasfile.OpJQ {
+			if inferred, ok := zdoc.FormatOf(wf.Path); !ok || inferred != wf.Format {
+				fb.SetAttributeValue("format", cty.StringVal(string(wf.Format)))
+			}
+			fb.SetAttributeRaw("expr", hclwrite.TokensForFunctionCall("jq::expr", hclwrite.TokensForValue(cty.StringVal(wf.Expr))))
+			continue
+		}
 		ob := fb.AppendNewBlock(string(wf.Op), nil).Body()
 		switch wf.Op {
 		case alphasfile.OpCreate:
@@ -155,8 +163,37 @@ func renderWorkspaceBlock(spec *alphasfile.WorkspaceSpec) []byte {
 }
 
 // workspaceShadowedOwners returns a map from file slice index to winning owner
-// display label for cross-owner create declarations shadowed by a later owner.
-func workspaceShadowedOwners(files []*alphasfile.WorkspaceFile) map[int]string {
+// display label for cross-owner create declarations shadowed by a later owner,
+// honoring plan-computed shadowing (including symlink-aliased targets).
+func workspaceShadowedOwners(files []*alphasfile.WorkspaceFile, planShadowed []ShadowedFile) map[int]string {
+	type shadowKey struct {
+		owner string
+		file  string
+		path  string
+	}
+	byPlan := make(map[shadowKey]string, len(planShadowed))
+	byOwnerFile := make(map[[2]string]string, len(planShadowed))
+	for _, s := range planShadowed {
+		p := path.Clean(filepath.ToSlash(s.Path))
+		byPlan[shadowKey{owner: s.ShadowedOwner, file: s.ShadowedFile, path: p}] = s.WinnerOwner
+		byOwnerFile[[2]string{s.ShadowedOwner, s.ShadowedFile}] = s.WinnerOwner
+	}
+	shadowed := make(map[int]string)
+	if len(planShadowed) > 0 {
+		for i, wf := range files {
+			if wf == nil || wf.Op != alphasfile.OpCreate {
+				continue
+			}
+			owner := displayOwner(wf.Owner)
+			p := path.Clean(filepath.ToSlash(wf.Path))
+			if winner, ok := byPlan[shadowKey{owner: owner, file: wf.Name, path: p}]; ok {
+				shadowed[i] = winner
+			} else if winner, ok := byOwnerFile[[2]string{owner, wf.Name}]; ok {
+				shadowed[i] = winner
+			}
+		}
+		return shadowed
+	}
 	type winnerInfo struct {
 		idx   int
 		owner string
@@ -169,7 +206,6 @@ func workspaceShadowedOwners(files []*alphasfile.WorkspaceFile) map[int]string {
 		exact := path.Clean(filepath.ToSlash(wf.Path))
 		latest[exact] = winnerInfo{idx: i, owner: wf.Owner}
 	}
-	shadowed := make(map[int]string)
 	for i, wf := range files {
 		if wf == nil || wf.Op != alphasfile.OpCreate {
 			continue

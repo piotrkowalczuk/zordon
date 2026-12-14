@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/itchyny/gojq"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 
@@ -53,7 +55,7 @@ func DefaultBranchFor(workspace, service string) string {
 	return "zordon/" + workspace + "/" + service
 }
 
-// WorkspaceFileOp is which of the three ownership models a file uses.
+// WorkspaceFileOp is which of the four ownership models a file uses.
 type WorkspaceFileOp string
 
 const (
@@ -63,6 +65,8 @@ const (
 	OpMerge WorkspaceFileOp = "merge"
 	// OpRegion owns a comment-delimited span of a text file.
 	OpRegion WorkspaceFileOp = "region"
+	// OpJQ transforms a structured document via a jq expression.
+	OpJQ WorkspaceFileOp = "jq"
 )
 
 // WorkspaceFile is one resolved entry of the top-level `workspace {}` block.
@@ -75,7 +79,8 @@ type WorkspaceFile struct {
 	Op      WorkspaceFileOp
 	Body    string      // create, region
 	Data    any         // merge
-	Format  zdoc.Format // merge
+	Expr    string      // jq
+	Format  zdoc.Format // merge, jq
 	Comment string      // region
 	// Owner identifies the workspace import that produced this file
 	// ("<importPath>" or "<importPath>#<alias>"); empty for entrypoint files.
@@ -222,13 +227,21 @@ func (s *WorkspaceSpec) BranchTemplate() string {
 	return s.branchTemplate
 }
 
+type jqExprValue struct {
+	Expr string
+}
+
+var jqExprType = cty.Capsule("jq_expr", reflect.TypeFor[jqExprValue]())
+
 type workspaceEvalEnv struct {
-	inv         *invocation.InvocationState
-	baseDir     string
-	confineRoot string
-	rootLabel   string
-	confined    bool
-	inputs      map[string]cty.Value
+	inv           *invocation.InvocationState
+	baseDir       string
+	confineRoot   string
+	rootLabel     string
+	confined      bool
+	allowFeatures bool
+	features      map[string]cty.Value
+	inputs        map[string]cty.Value
 }
 
 func renderWorkspaceBlock(ws *workspaceRootBlock, src []byte, wsImports []*wsImport, inv *invocation.InvocationState) (*WorkspaceSpec, error) {
@@ -250,28 +263,34 @@ func renderWorkspaceBlock(ws *workspaceRootBlock, src []byte, wsImports []*wsImp
 	}
 	entryCtx := workspaceCtx(entryEnv)
 
-	// Emit imported fragments first (in declaration order), followed by the
+	// Emit imported workspaces first (in declaration order), followed by the
 	// entrypoint's own files, so slice order matches last-wins precedence
 	// (import A -> import B -> entrypoint).
 	for _, imp := range wsImports {
-		frag := imp.file.fragment
+		nw := imp.file.namedWorkspace
+		features, err := evalNamedWorkspaceFeatures(imp.block, nw)
+		if err != nil {
+			return nil, err
+		}
 		fragEnv := workspaceEvalEnv{
-			inv:         inv,
-			baseDir:     imp.file.dir,
-			confineRoot: imp.file.modRoot,
-			rootLabel:   "module root",
-			confined:    imp.remote,
+			inv:           inv,
+			baseDir:       imp.file.dir,
+			confineRoot:   imp.file.modRoot,
+			rootLabel:     "module root",
+			confined:      imp.remote,
+			allowFeatures: true,
+			features:      features,
 		}
 		baseFragCtx := workspaceCtx(fragEnv)
-		inputs, err := evalFragmentInputs(imp.block, frag, entryCtx, baseFragCtx)
+		inputs, err := evalNamedWorkspaceInputs(imp.block, nw, entryCtx, baseFragCtx)
 		if err != nil {
 			return nil, err
 		}
 		fragEnv.inputs = inputs
 		fragCtx := workspaceCtx(fragEnv)
 
-		fragSeen := make(map[string]bool, len(frag.Files))
-		for _, fb := range frag.Files {
+		fragSeen := make(map[string]bool, len(nw.Files))
+		for _, fb := range nw.Files {
 			if fragSeen[fb.Name] {
 				return nil, fmt.Errorf("workspace import %q: file %q: declared twice", imp.owner, fb.Name)
 			}
@@ -280,7 +299,9 @@ func renderWorkspaceBlock(ws *workspaceRootBlock, src []byte, wsImports []*wsImp
 			if err != nil {
 				return nil, fmt.Errorf("workspace import %q: file %q: %w", imp.owner, fb.Name, err)
 			}
-			spec.Files = append(spec.Files, wf)
+			if wf != nil {
+				spec.Files = append(spec.Files, wf)
+			}
 		}
 	}
 
@@ -294,12 +315,35 @@ func renderWorkspaceBlock(ws *workspaceRootBlock, src []byte, wsImports []*wsImp
 		if err != nil {
 			return nil, fmt.Errorf("workspace.file %q: %w", fb.Name, err)
 		}
-		spec.Files = append(spec.Files, wf)
+		if wf != nil {
+			spec.Files = append(spec.Files, wf)
+		}
 	}
 	return spec, nil
 }
 
-func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, callerCtx, fragCtx *hcl.EvalContext) (map[string]cty.Value, error) {
+func evalNamedWorkspaceFeatures(wi *workspaceImportBlock, nw *namedWorkspaceBlock) (map[string]cty.Value, error) {
+	enabled := map[string]bool{}
+	for _, feat := range wi.Features {
+		if enabled[feat] {
+			return nil, fmt.Errorf("%s: workspace import %q lists feature %q twice", wi.DefRange, wi.Path, feat)
+		}
+		if _, declared := nw.features[feat]; !declared {
+			return nil, fmt.Errorf("%s: feature %q is not declared by workspace %q (declared: %s)", wi.DefRange, feat, nw.Name, listOrNone(sortedKeys(nw.features)))
+		}
+		enabled[feat] = true
+	}
+	if len(nw.features) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]cty.Value, len(nw.features))
+	for name := range nw.features {
+		out[name] = cty.BoolVal(enabled[name])
+	}
+	return out, nil
+}
+
+func evalNamedWorkspaceInputs(wi *workspaceImportBlock, nw *namedWorkspaceBlock, callerCtx, fragCtx *hcl.EvalContext) (map[string]cty.Value, error) {
 	type passedArg struct {
 		val cty.Value
 		at  hcl.Range
@@ -318,10 +362,10 @@ func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, ca
 			if _, dup := passed[name]; dup {
 				return nil, fmt.Errorf("%s: workspace import %q: input %q is set twice", item.KeyExpr.Range(), wi.Path, name)
 			}
-			if _, declared := wf.inputs[name]; !declared {
-				return nil, fmt.Errorf("%s: input %q is not declared by workspace_fragment %q (declared: %s)", item.KeyExpr.Range(), name, wf.Name, listOrNone(sortedKeys(wf.inputs)))
+			if _, declared := nw.inputs[name]; !declared {
+				return nil, fmt.Errorf("%s: input %q is not declared by workspace %q (declared: %s)", item.KeyExpr.Range(), name, nw.Name, listOrNone(sortedKeys(nw.inputs)))
 			}
-			if err := rejectRuntimeRefs(item.ValueExpr, "inputs."+name); err != nil {
+			if err := rejectRuntimeRefs(item.ValueExpr, "inputs."+name, false); err != nil {
 				return nil, err
 			}
 			v, diags := item.ValueExpr.Value(callerCtx)
@@ -331,13 +375,13 @@ func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, ca
 			passed[name] = passedArg{val: v, at: item.ValueExpr.Range()}
 		}
 	}
-	if len(wf.inputs) == 0 {
+	if len(nw.inputs) == 0 {
 		return nil, nil
 	}
-	out := make(map[string]cty.Value, len(wf.inputs))
-	for _, name := range sortedKeys(wf.inputs) {
-		decl := wf.inputs[name]
-		what := fmt.Sprintf("input %q of workspace_fragment %q", name, wf.Name)
+	out := make(map[string]cty.Value, len(nw.inputs))
+	for _, name := range sortedKeys(nw.inputs) {
+		decl := nw.inputs[name]
+		what := fmt.Sprintf("input %q of workspace %q", name, nw.Name)
 		var parts []ztypes.Part
 		if p, ok := passed[name]; ok {
 			parts = []ztypes.Part{{Value: p.val, At: p.at.String()}}
@@ -347,7 +391,7 @@ func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, ca
 			return nil, fmt.Errorf("%s: %w", what, err)
 		}
 		if v.IsNull() && decl.def != nil {
-			if err := rejectRuntimeRefs(decl.def, what+" default"); err != nil {
+			if err := rejectRuntimeRefs(decl.def, what+" default", true); err != nil {
 				return nil, err
 			}
 			d, diags := decl.def.Value(fragCtx)
@@ -363,7 +407,7 @@ func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, ca
 			if p, ok := passed[name]; ok {
 				return nil, fmt.Errorf("%s: %s: the input is required and cannot be null", what, p.at)
 			}
-			return nil, fmt.Errorf("%s: workspace_fragment %q needs input %q; pass it with inputs = { %s = ... }", wi.DefRange, wf.Name, name, name)
+			return nil, fmt.Errorf("%s: workspace %q needs input %q; pass it with inputs = { %s = ... }", wi.DefRange, nw.Name, name, name)
 		}
 		out[name] = v
 	}
@@ -371,17 +415,37 @@ func evalFragmentInputs(wi *workspaceImportBlock, wf *workspaceFragmentBlock, ca
 }
 
 func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, env workspaceEvalEnv, owner string) (*WorkspaceFile, error) {
+	if fb.EnabledRange != (hcl.Range{}) {
+		if err := rejectRuntimeRefs(fb.Enabled, "enabled", env.allowFeatures); err != nil {
+			return nil, err
+		}
+		v, diags := fb.Enabled.Value(ctx)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("enabled: %s", diags.Error())
+		}
+		if v.IsNull() || !v.IsKnown() || v.Type() != cty.Bool {
+			return nil, fmt.Errorf("enabled must be a bool, got %s", valueDesc(v))
+		}
+		if !v.True() {
+			return nil, nil
+		}
+	}
+
+	hasExpr := fb.ExprRange != (hcl.Range{})
 	ops := 0
-	for _, set := range []bool{fb.Create != nil, fb.Merge != nil, fb.Region != nil} {
+	for _, set := range []bool{fb.Create != nil, fb.Merge != nil, fb.Region != nil, hasExpr} {
 		if set {
 			ops++
 		}
 	}
 	if ops != 1 {
-		return nil, fmt.Errorf("needs exactly one of create/merge/region, got %d", ops)
+		return nil, fmt.Errorf("needs exactly one of create/merge/region/expr, got %d", ops)
+	}
+	if fb.FormatRange != (hcl.Range{}) && !hasExpr {
+		return nil, errors.New("format attribute on file is only valid with expr")
 	}
 
-	path, err := evalWorkspaceStr(fb.Path, ctx, "path")
+	path, err := evalWorkspaceStr(fb.Path, ctx, "path", env.allowFeatures)
 	if err != nil {
 		return nil, err
 	}
@@ -409,10 +473,10 @@ func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, env work
 		}
 	case fb.Merge != nil:
 		wf.Op = OpMerge
-		if wf.Format, err = mergeFormat(fb.Merge.Format, path); err != nil {
+		if wf.Format, err = docFormat("merge", fb.Merge.Format, path); err != nil {
 			return nil, err
 		}
-		if err := rejectRuntimeRefs(fb.Merge.Data, "merge.data"); err != nil {
+		if err := rejectRuntimeRefs(fb.Merge.Data, "merge.data", env.allowFeatures); err != nil {
 			return nil, err
 		}
 		v, diags := fb.Merge.Data.Value(ctx)
@@ -425,6 +489,28 @@ func resolveWorkspaceFile(fb *workspaceFileBlock, ctx *hcl.EvalContext, env work
 		if _, ok := wf.Data.(map[string]any); !ok {
 			return nil, fmt.Errorf("merge.data must be an object, got %T", wf.Data)
 		}
+	case hasExpr:
+		wf.Op = OpJQ
+		formatStr := ""
+		if fb.FormatRange != (hcl.Range{}) {
+			if formatStr, err = evalWorkspaceStr(fb.Format, ctx, "format", env.allowFeatures); err != nil {
+				return nil, err
+			}
+		}
+		if wf.Format, err = docFormat("expr", formatStr, path); err != nil {
+			return nil, err
+		}
+		if err := rejectRuntimeRefs(fb.Expr, "expr", env.allowFeatures); err != nil {
+			return nil, err
+		}
+		v, diags := fb.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("expr: %s", diags.Error())
+		}
+		if v.IsNull() || !v.IsKnown() || !v.Type().Equals(jqExprType) {
+			return nil, fmt.Errorf("file.expr must be a jq::expr(...) value, got %s", valueDesc(v))
+		}
+		wf.Expr = v.EncapsulatedValue().(*jqExprValue).Expr
 	}
 	return wf, nil
 }
@@ -439,10 +525,10 @@ func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, env workspac
 	case !hasBody && !hasSource:
 		return "", fmt.Errorf("%s: needs body or source", op)
 	case hasBody:
-		return evalWorkspaceStr(body, ctx, op+".body")
+		return evalWorkspaceStr(body, ctx, op+".body", env.allowFeatures)
 	}
 
-	rel, err := evalWorkspaceStr(source, ctx, op+".source")
+	rel, err := evalWorkspaceStr(source, ctx, op+".source", env.allowFeatures)
 	if err != nil {
 		return "", err
 	}
@@ -469,7 +555,7 @@ func evalContent(body, source hcl.Expression, ctx *hcl.EvalContext, env workspac
 	if diags.HasErrors() {
 		return "", fmt.Errorf("%s.source %q: %s", op, rel, diags.Error())
 	}
-	if err := rejectRuntimeRefs(tpl, op+".source "+rel); err != nil {
+	if err := rejectRuntimeRefs(tpl, op+".source "+rel, env.allowFeatures); err != nil {
 		return "", err
 	}
 	v, diags := tpl.Value(ctx)
@@ -529,11 +615,11 @@ func attrSet(expr hcl.Expression) bool {
 	return diags.HasErrors() || !v.IsNull()
 }
 
-func evalWorkspaceStr(expr hcl.Expression, ctx *hcl.EvalContext, field string) (string, error) {
+func evalWorkspaceStr(expr hcl.Expression, ctx *hcl.EvalContext, field string, allowFeatures bool) (string, error) {
 	if expr == nil {
 		return "", nil
 	}
-	if err := rejectRuntimeRefs(expr, field); err != nil {
+	if err := rejectRuntimeRefs(expr, field, allowFeatures); err != nil {
 		return "", err
 	}
 	v, diags := expr.Value(ctx)
@@ -549,18 +635,18 @@ func evalWorkspaceStr(expr hcl.Expression, ctx *hcl.EvalContext, field string) (
 	return v.AsString(), nil
 }
 
-func mergeFormat(declared, path string) (zdoc.Format, error) {
+func docFormat(op, declared, path string) (zdoc.Format, error) {
 	if declared == "" {
 		f, ok := zdoc.FormatOf(path)
 		if !ok {
-			return "", fmt.Errorf("merge: cannot tell the format of %q; set format = one of %s", path, strings.Join(zdoc.Formats(), ", "))
+			return "", fmt.Errorf("%s: cannot tell the format of %q; set format = one of %s", op, path, strings.Join(zdoc.Formats(), ", "))
 		}
 		return f, nil
 	}
 	if slices.Contains(zdoc.Formats(), declared) {
 		return zdoc.Format(declared), nil
 	}
-	return "", fmt.Errorf("merge: unknown format %q, want one of %s", declared, strings.Join(zdoc.Formats(), ", "))
+	return "", fmt.Errorf("%s: unknown format %q, want one of %s", op, declared, strings.Join(zdoc.Formats(), ", "))
 }
 
 // workspaceCtx is the evaluation context for the top-level workspace block.
@@ -572,18 +658,6 @@ func mergeFormat(declared, path string) (zdoc.Format, error) {
 // one alpha later draws) produces a file that looks right and is wrong.
 func workspaceCtx(env workspaceEvalEnv) *hcl.EvalContext {
 	inv := env.inv
-	fns := map[string]function.Function{
-		"os::env":   osEnvFuncWithKind(env.confined, "remote workspace fragments"),
-		"fs::read":  fsReadFunc(env),
-		"fs::tmp":   staticStrFunc(inv.TmpDir),
-		"fs::state": staticStrFunc(inv.StateDir),
-		"fs::bin":   confinedWorkspaceBinFunc(inv),
-		"fs::hash":  staticStrFunc(inv.FsHash),
-	}
-	maps.Copy(fns, encodeFuncs())
-	for _, name := range runtimeOnlyFuncs {
-		fns[name] = unavailableFunc(name)
-	}
 	vars := map[string]cty.Value{
 		"workspace": cty.ObjectVal(map[string]cty.Value{
 			"name": cty.StringVal(workspaceName(inv)),
@@ -593,13 +667,106 @@ func workspaceCtx(env workspaceEvalEnv) *hcl.EvalContext {
 			"port": cty.NumberIntVal(int64(WorkspacePort(inv.FsHash))),
 		}),
 	}
+	if env.allowFeatures {
+		if len(env.features) > 0 {
+			vars["features"] = cty.ObjectVal(env.features)
+		} else {
+			vars["features"] = cty.EmptyObjectVal
+		}
+	}
 	if len(env.inputs) > 0 {
 		vars["inputs"] = cty.ObjectVal(env.inputs)
+	}
+	fns := map[string]function.Function{
+		"os::env":     osEnvFuncWithKind(env.confined, "remote workspace fragments"),
+		"fs::read":    fsReadFunc(env),
+		"fs::tmp":     staticStrFunc(inv.TmpDir),
+		"fs::state":   staticStrFunc(inv.StateDir),
+		"fs::bin":     confinedWorkspaceBinFunc(inv),
+		"fs::hash":    staticStrFunc(inv.FsHash),
+		"tpl::render": tplRenderFunc(vars, env.allowFeatures),
+		"jq::expr":    jqExprFunc(),
+	}
+	maps.Copy(fns, encodeFuncs())
+	for _, name := range runtimeOnlyFuncs {
+		fns[name] = unavailableFunc(name)
 	}
 	return &hcl.EvalContext{
 		Functions: fns,
 		Variables: vars,
 	}
+}
+
+func tplRenderFunc(baseVars map[string]cty.Value, allowFeatures bool) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "template", Type: cty.String}},
+		VarParam: &function.Parameter{
+			Name:             "vars",
+			Type:             cty.DynamicPseudoType,
+			AllowNull:        false,
+			AllowDynamicType: true,
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			if len(args) > 2 {
+				return cty.NilVal, fmt.Errorf("tpl::render takes 1 or 2 arguments (template, optional vars object), got %d", len(args))
+			}
+			if args[0].IsNull() {
+				return cty.NilVal, errors.New("tpl::render: template must not be null")
+			}
+			vars := maps.Clone(baseVars)
+			if vars == nil {
+				vars = map[string]cty.Value{}
+			}
+			if len(args) == 2 {
+				v := args[1]
+				if v.IsNull() || !v.IsKnown() || (!v.Type().IsObjectType() && !v.Type().IsMapType()) {
+					return cty.NilVal, fmt.Errorf("tpl::render: second argument must be an object or map, got %s", valueDesc(v))
+				}
+				if v.LengthInt() > 0 {
+					maps.Copy(vars, v.AsValueMap())
+				}
+			}
+			tpl, diags := hclsyntax.ParseTemplate([]byte(args[0].AsString()), "<tpl::render>", hcl.InitialPos)
+			if diags.HasErrors() {
+				return cty.NilVal, fmt.Errorf("tpl::render: %s", diags.Error())
+			}
+			if err := rejectRuntimeRefs(tpl, "tpl::render", allowFeatures); err != nil {
+				return cty.NilVal, err
+			}
+			out, diags := tpl.Value(&hcl.EvalContext{
+				Variables: vars,
+				Functions: encodeFuncs(),
+			})
+			if diags.HasErrors() {
+				return cty.NilVal, fmt.Errorf("tpl::render: %s", diags.Error())
+			}
+			if out.IsNull() || !out.IsKnown() || out.Type() != cty.String {
+				return cty.NilVal, errors.New("tpl::render: template did not render to a string")
+			}
+			return out, nil
+		},
+	})
+}
+
+func jqExprFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "expr", Type: cty.String}},
+		Type:   function.StaticReturnType(jqExprType),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			if args[0].IsNull() {
+				return cty.NilVal, errors.New("jq::expr: expression must not be null")
+			}
+			expr := strings.TrimSpace(args[0].AsString())
+			if expr == "" {
+				return cty.NilVal, errors.New("jq::expr: expression cannot be empty")
+			}
+			if _, err := gojq.Parse(expr); err != nil {
+				return cty.NilVal, fmt.Errorf("jq::expr: invalid jq expression: %w", err)
+			}
+			return cty.CapsuleVal(jqExprType, &jqExprValue{Expr: expr}), nil
+		},
+	})
 }
 
 func fsReadFunc(env workspaceEvalEnv) function.Function {
@@ -709,7 +876,7 @@ func confinedWorkspaceBinFunc(inv *invocation.InvocationState) function.Function
 // that names the alternative. HCL's own "unknown variable" message would be
 // accurate but would not explain why `service.go.api.vars.port` — legal three
 // lines away in a service block — is refused here.
-func rejectRuntimeRefs(expr hcl.Expression, field string) error {
+func rejectRuntimeRefs(expr hcl.Expression, field string, allowFeatures bool) error {
 	if expr == nil {
 		return nil
 	}
@@ -720,8 +887,12 @@ func rejectRuntimeRefs(expr hcl.Expression, field string) error {
 		case "service":
 			return fmt.Errorf(
 				"%s: a service's resolved values (like a picked port) do not exist yet when workspace files are written; declare a file{} block inside that service instead", field)
-		case "toolchain", "never", "package", "component", "features":
+		case "toolchain", "never", "package", "component":
 			return fmt.Errorf("%s: `%s` is not available in the top-level workspace block", field, tr.RootName())
+		case "features":
+			if !allowFeatures {
+				return fmt.Errorf("%s: `features` is not available in the top-level workspace block", field)
+			}
 		}
 	}
 	return nil

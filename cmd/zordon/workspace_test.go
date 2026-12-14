@@ -12,6 +12,7 @@ import (
 	"github.com/peterbourgon/ff/v4"
 	"github.com/peterbourgon/ff/v4/ffhelp"
 
+	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
@@ -1187,6 +1188,147 @@ func TestRunWorkspaceRm_refusesWhenAlphaRunning(t *testing.T) {
 			t.Fatal("workspace still exists after --force")
 		}
 	})
+}
+
+func TestRunWorkspaceCreate_failureDoesNotMutateZordonLock(t *testing.T) {
+	tmp := t.TempDir()
+	upstream := filepath.Join(tmp, "upstream")
+	proj := filepath.Join(tmp, "proj")
+	home := t.TempDir()
+
+	mustWrite(t, filepath.Join(upstream, "a", invocation.AlphasfileName), `
+workspace "a" {
+  file "cfg" {
+    path = "settings.json"
+    merge {
+      data = { shared = "from-a" }
+    }
+  }
+}
+`)
+	mustWrite(t, filepath.Join(upstream, "b", invocation.AlphasfileName), `
+workspace "b" {
+  file "cfg" {
+    path = "settings.json"
+    merge {
+      data = { shared = "from-b" }
+    }
+  }
+}
+`)
+	gitRun(t, upstream, "init", "-q", "-b", "main")
+	gitRun(t, upstream, "add", "-A")
+	gitRun(t, upstream, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "init")
+
+	const repo = "github.com/acme/create-lock-check"
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url.file://"+upstream+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://"+repo+".git")
+
+	t.Run("merge conflict leaves no workspaces dir or zordon.lock", func(t *testing.T) {
+		p := filepath.Join(proj, "conflict")
+		mustWrite(t, filepath.Join(p, invocation.AlphasfileName), `
+require "`+repo+`" { ref = "main" }
+workspace {
+  import "`+repo+`/a" {}
+  import "`+repo+`/b" {}
+}
+`)
+		t.Chdir(p)
+		var out strings.Builder
+		err := runWorkspaceCreate(t.Context(), discardLogger(), &out, []string{"badws"}, home, zlock.NewGlobalKeychain(home))
+		if err == nil {
+			t.Fatal("runWorkspaceCreate(merge conflict) succeeded, want error")
+		}
+		if zfs.Exists(filepath.Join(p, invocation.WorkspacesDirName)) {
+			t.Fatal("failed workspace create left workspaces/ directory behind")
+		}
+		if zfs.Exists(filepath.Join(p, alphasfile.LockFileName)) {
+			t.Fatal("failed workspace create mutated/created zordon.lock")
+		}
+	})
+
+	t.Run("unknown service pick leaves no zordon.lock", func(t *testing.T) {
+		p := filepath.Join(proj, "badpick")
+		mustWrite(t, filepath.Join(p, invocation.AlphasfileName), `
+require "`+repo+`" { ref = "main" }
+workspace {
+  import "`+repo+`/a" {}
+}
+`)
+		t.Chdir(p)
+		var out strings.Builder
+		err := runWorkspaceCreate(t.Context(), discardLogger(), &out, []string{"feat", "nonexistent-svc"}, home, zlock.NewGlobalKeychain(home))
+		if err == nil {
+			t.Fatal("runWorkspaceCreate(unknown pick) succeeded, want error")
+		}
+		if zfs.Exists(filepath.Join(p, alphasfile.LockFileName)) {
+			t.Fatal("failed workspace create mutated/created zordon.lock")
+		}
+	})
+}
+
+func TestRunWorkspaceApply_caseMismatchedWorkspaceFlagRejected(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  file "a" {
+    path = "A.txt"
+    create { body = "ws=${workspace.name}\n" }
+  }
+}
+`)
+	t.Chdir(root)
+	kc := zlock.NewGlobalKeychain(home)
+	var out strings.Builder
+	if err := runWorkspaceCreate(t.Context(), discardLogger(), &out, []string{"Feat"}, home, kc); err != nil {
+		t.Fatalf("runWorkspaceCreate(Feat): %v", err)
+	}
+	err := runWorkspaceApply(discardLogger(), &out, mustWorkspaceName(t, "feat"), false, false, false, home, kc)
+	if err == nil {
+		t.Fatal("runWorkspaceApply(--workspace=feat) on Feat succeeded, want error")
+	}
+	if got := readBack(t, filepath.Join(root, invocation.WorkspacesDirName, "Feat", "A.txt")); got != "ws=Feat\n" {
+		t.Fatalf("workspaces/Feat/A.txt = %q, want 'ws=Feat\\n'", got)
+	}
+}
+
+func TestRunWorkspaceRm_refusesWhenZordonLockHeld(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "busy"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("ws.Create: %v", err)
+	}
+	inv, err := ws.Invocation()
+	if err != nil {
+		t.Fatalf("ws.Invocation: %v", err)
+	}
+	kc := zlock.NewGlobalKeychain(home)
+	unlock, err := kc.ForWorkspace(inv.StateDir).TryLockZordon()
+	if err != nil {
+		t.Fatalf("TryLockZordon: %v", err)
+	}
+	t.Chdir(root)
+
+	if err := runWorkspaceRm(discardLogger(), []string{"busy"}, false, kc); err == nil {
+		unlock()
+		t.Fatal("runWorkspaceRm succeeded while zordon.lock is held, want error")
+	}
+	if !ws.Exists() {
+		unlock()
+		t.Fatal("workspace removed while zordon.lock was held")
+	}
+	unlock()
+
+	if err := runWorkspaceRm(discardLogger(), []string{"busy"}, false, kc); err != nil {
+		t.Fatalf("runWorkspaceRm after unlock: %v", err)
+	}
+	if ws.Exists() {
+		t.Fatal("workspace still exists after unlocked rm")
+	}
 }
 
 func gitRun(t *testing.T, dir string, args ...string) {

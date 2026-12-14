@@ -1,0 +1,7 @@
+.env.AGENTIC_TEAM = ${enc::json(inputs.team)}
+| .env.WORKSPACE = ${enc::json(workspace.name)}
+| .permissions.deny = ((.permissions.deny // []) + ["Read(.env)"] | unique)
+| .hooks.PostToolUse = (
+    ((.hooks.PostToolUse // []) | map(select(.matcher != "Edit|Write")))
+    + [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "gofmt -w"}]}]
+  )

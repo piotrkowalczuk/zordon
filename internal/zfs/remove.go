@@ -13,6 +13,77 @@ import (
 	"syscall"
 )
 
+// IsNotDirErr reports whether err indicates traversal through a non-directory
+// path component (ENOTDIR).
+func IsNotDirErr(err error) bool {
+	return errors.Is(err, syscall.ENOTDIR)
+}
+
+// BuildAllowingFileAncestor resolves rel like PathBuilder.Build, except when
+// resolution fails with ENOTDIR solely because an in-base ancestor component
+// is currently a regular file (e.g. replacing managed file "foo" with
+// "foo/bar.md" in one plan). Every strategy on b still runs on the full path.
+func (b PathBuilder) BuildAllowingFileAncestor(rel string) (Path, error) {
+	p, err := b.Build(rel)
+	if err == nil || !errors.Is(err, syscall.ENOTDIR) {
+		return p, err
+	}
+	if b.baseErr != nil || b.base == "" || !filepath.IsLocal(rel) {
+		return Path{}, err
+	}
+	clean := filepath.Clean(rel)
+	if clean == "." {
+		return Path{}, err
+	}
+	segs := strings.Split(filepath.ToSlash(clean), "/")
+	fileIdx := -1
+	for i := 0; i < len(segs)-1; i++ {
+		prefix := filepath.Join(append([]string{b.base}, segs[:i+1]...)...)
+		fi, lerr := os.Lstat(prefix)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				break
+			}
+			return Path{}, err
+		}
+		if fi.IsDir() {
+			continue
+		}
+		if fi.Mode().IsRegular() {
+			fileIdx = i
+			break
+		}
+		return Path{}, err
+	}
+	if fileIdx < 0 {
+		return Path{}, err
+	}
+	ancRel := filepath.Join(segs[:fileIdx+1]...)
+	ancPath, aerr := b.Build(ancRel)
+	if aerr != nil {
+		return Path{}, aerr
+	}
+	realBase, rbErr := evalExistingAbs(b.base)
+	if rbErr != nil {
+		return Path{}, rbErr
+	}
+	tail := filepath.Join(segs[fileIdx+1:]...)
+	d := &PathDraft{
+		base:     b.base,
+		joinBase: true,
+		realBase: realBase,
+	}
+	d.SetRaw(rel)
+	d.real = filepath.Join(ancPath.Real(), tail)
+	if serr := b.strategies.Apply(d); serr != nil {
+		return Path{}, serr
+	}
+	if d.path == "" {
+		return Path{}, fmt.Errorf("zfs: %w", ErrEmptyPath)
+	}
+	return Path{lexical: d.path, real: d.real}, nil
+}
+
 // SafeRemoveFile deletes target only when it is a regular file (not a symlink
 // or directory) whose content SHA-256 matches expectedSHA256. Missing files
 // return (false, false, nil); non-regular or modified files are left intact

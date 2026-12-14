@@ -226,7 +226,7 @@ workspace {
 		"tools/zordon.mod":       `module = "github.com/acme/localtools"`,
 		"tools/shared/header.md": `# ${inputs.team} (${workspace.name})`,
 		"tools/agentic/Alphasfile": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   inputs = {
     team = {
       description = "Owning team."
@@ -261,7 +261,7 @@ workspace_fragment "agentic" {
 }
 `,
 		"tools/agentic/Alphasfile.extra": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "ignore" {
     path = ".gitignore"
     region { body = ".claude/hooks/" }
@@ -315,7 +315,7 @@ func TestRenderWorkspaceWith_remoteFragmentAndLockRetention(t *testing.T) {
 	infra, infraHead := infraRepo(t)
 	toolsRepoPath := gitRepo(t, map[string]string{
 		"tools/agentic/Alphasfile": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   inputs = {
     project = {
       description = "Project name."
@@ -459,7 +459,7 @@ func TestRenderWorkspaceWith_workOverrideAndConfinement(t *testing.T) {
 		"zordon.mod":       `module = "github.com/acme/tools"`,
 		"shared/header.md": "# from work (${workspace.name})\n",
 		"tools/ok/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "CLAUDE.md"
     create { source = "../../shared/header.md" }
@@ -471,7 +471,7 @@ workspace_fragment "ok" {
 }
 `,
 		"tools/escape_src/Alphasfile": `
-workspace_fragment "escape_src" {
+workspace "escape_src" {
   file "bad" {
     path = "BAD.md"
     create { source = "../../../secret.txt" }
@@ -479,7 +479,7 @@ workspace_fragment "escape_src" {
 }
 `,
 		"tools/escape_read/Alphasfile": `
-workspace_fragment "escape_read" {
+workspace "escape_read" {
   file "bad" {
     path = "BAD.md"
     create { body = fs::read("../../../secret.txt") }
@@ -487,7 +487,7 @@ workspace_fragment "escape_read" {
 }
 `,
 		"tools/escape_sym/Alphasfile": `
-workspace_fragment "escape_sym" {
+workspace "escape_sym" {
   file "bad" {
     path = "BAD.md"
     create { body = fs::read("leak.txt") }
@@ -547,7 +547,7 @@ func TestRenderWorkspaceWith_remoteSourceConfinement(t *testing.T) {
 	}{
 		"source parent escape": {
 			frag: `
-workspace_fragment "bad" {
+workspace "bad" {
   file "f" {
     path = "OUT.md"
     create { source = "../../../escape.txt" }
@@ -556,7 +556,7 @@ workspace_fragment "bad" {
 		},
 		"fs::read parent escape": {
 			frag: `
-workspace_fragment "bad" {
+workspace "bad" {
   file "f" {
     path = "OUT.md"
     create { body = fs::read("../../../escape.txt") }
@@ -565,7 +565,7 @@ workspace_fragment "bad" {
 		},
 		"source absolute": {
 			frag: `
-workspace_fragment "bad" {
+workspace "bad" {
   file "f" {
     path = "OUT.md"
     create { source = "/etc/passwd" }
@@ -574,7 +574,7 @@ workspace_fragment "bad" {
 		},
 		"fs::read tilde": {
 			frag: `
-workspace_fragment "bad" {
+workspace "bad" {
   file "f" {
     path = "OUT.md"
     create { body = fs::read("~/secret") }
@@ -611,7 +611,7 @@ workspace {
 
 func TestRenderWorkspaceWith_inputs(t *testing.T) {
 	const frag = `
-workspace_fragment "cfg" {
+workspace "cfg" {
   inputs = {
     name = {
       description = "Required name."
@@ -723,7 +723,7 @@ func TestRenderWorkspaceWith_osEnvConfinement(t *testing.T) {
 
 	repo := gitRepo(t, map[string]string{
 		"tools/ok/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   inputs = {
     val = {
       description = "Passed from entrypoint."
@@ -737,7 +737,7 @@ workspace_fragment "ok" {
 }
 `,
 		"tools/env_body/Alphasfile": `
-workspace_fragment "env_body" {
+workspace "env_body" {
   file "f" {
     path = "OUT.md"
     create { body = os::env("ZORDON_TEST_WS_SECRET") }
@@ -745,7 +745,7 @@ workspace_fragment "env_body" {
 }
 `,
 		"tools/env_default/Alphasfile": `
-workspace_fragment "env_default" {
+workspace "env_default" {
   inputs = {
     s = {
       description = "Sneaky default."
@@ -760,7 +760,7 @@ workspace_fragment "env_default" {
 }
 `,
 		"tools/env_tpl/Alphasfile": `
-workspace_fragment "env_tpl" {
+workspace "env_tpl" {
   file "f" {
     path = "OUT.md"
     create { source = "leak.tpl" }
@@ -821,7 +821,7 @@ workspace {
 	writeTree(t, workDir, map[string]string{
 		"zordon.mod": `module = "github.com/acme/tools"`,
 		"tools/env_body/Alphasfile": `
-workspace_fragment "env_body" {
+workspace "env_body" {
   file "f" {
     path = "OUT.md"
     create { body = os::env("ZORDON_TEST_WS_SECRET") }
@@ -862,9 +862,9 @@ func TestRenderWorkspaceWith_missingFragmentErrors(t *testing.T) {
 			sub:  "tools/empty_dir",
 			want: []string{"github.com/acme/tools", "main", head[:12], "tools/empty_dir", "has no Alphasfile"},
 		},
-		"Alphasfile without workspace_fragment": {
+		"Alphasfile without named workspace": {
 			sub:  "tools/no_block",
-			want: []string{"github.com/acme/tools", "main", head[:12], "tools/no_block", "no workspace_fragment block"},
+			want: []string{"github.com/acme/tools", "main", head[:12], "tools/no_block", "no named workspace block"},
 		},
 	}
 
@@ -917,7 +917,7 @@ workspace {
 
 func TestRenderWorkspaceWith_isolationAndValidation(t *testing.T) {
 	const validFrag = `
-workspace_fragment "agentic" {
+workspace "agentic" {
   inputs = {
     suffix = {
       description = "Filename suffix."
@@ -940,7 +940,7 @@ workspace_fragment "agentic" {
 				"frag/Alphasfile": validFrag,
 				"Alphasfile":      `import "./frag" {}`,
 			},
-			wantErr: `declares workspace_fragment "agentic", not a package`,
+			wantErr: `declares workspace "agentic", not a package`,
 		},
 		"workspace import of package rejected": {
 			files: map[string]string{
@@ -951,7 +951,7 @@ workspace {
 }
 `,
 			},
-			wantErr: `declares package "db", not a workspace_fragment`,
+			wantErr: `declares package "db", not a named workspace`,
 		},
 		"workspace_fragment as entrypoint rejected": {
 			files: map[string]string{
@@ -962,7 +962,7 @@ workspace {
 		"nested import inside workspace_fragment rejected": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "nested" {
+workspace "nested" {
   import "./other" {}
   file "f" {
     path = "A.md"
@@ -976,7 +976,7 @@ workspace {
 }
 `,
 			},
-			wantErr: `nested import "./other" inside workspace_fragment "nested" is not supported`,
+			wantErr: `nested import "./other" inside workspace "nested" is not supported`,
 		},
 		"duplicate workspace import without alias rejected": {
 			files: map[string]string{
@@ -1005,8 +1005,8 @@ workspace {
 		"two workspace_fragment blocks in one file rejected": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "a" {}
-workspace_fragment "b" {}
+workspace "a" {}
+workspace "b" {}
 `,
 				"Alphasfile": `
 workspace {
@@ -1014,12 +1014,12 @@ workspace {
 }
 `,
 			},
-			wantErr: `a file holds one workspace_fragment block`,
+			wantErr: `a file holds one named workspace block`,
 		},
 		"service outside workspace_fragment rejected": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "a" {}
+workspace "a" {}
 service "go" "s" {
   git { url = "github.com/x/s" }
 }
@@ -1030,7 +1030,7 @@ workspace {
 }
 `,
 			},
-			wantErr: `outside workspace_fragment "a"`,
+			wantErr: `outside workspace "a"`,
 		},
 		"invalid alias rejected": {
 			files: map[string]string{
@@ -1093,7 +1093,7 @@ func TestLoadTreeWith_lazyWorkspaceImportsPreservesLock(t *testing.T) {
 	infra, _ := infraRepo(t)
 	toolsRepoPath := gitRepo(t, map[string]string{
 		"tools/agentic/Alphasfile": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "hello" }
@@ -1167,7 +1167,7 @@ func TestRenderWorkspace_ownerNormalization(t *testing.T) {
 	sharedDir := filepath.Join(base, "shared", "agentic")
 	writeTree(t, sharedDir, map[string]string{
 		"Alphasfile": `
-workspace_fragment "shared" {
+workspace "shared" {
   file "s" {
     path = "SHARED.md"
     create { body = "shared" }
@@ -1178,7 +1178,7 @@ workspace_fragment "shared" {
 	proj := filepath.Join(base, "proj")
 	af := writeTree(t, proj, map[string]string{
 		"agentic_core/Alphasfile": `
-workspace_fragment "agentic_core" {
+workspace "agentic_core" {
   file "c" {
     path = "CORE.md"
     create { body = "core" }
@@ -1262,7 +1262,7 @@ workspace {
 func TestLoadTreeWith_readOnlyLockDoesNotWriteOrModifyLock(t *testing.T) {
 	toolsRepoPath := gitRepo(t, map[string]string{
 		"tools/agentic/Alphasfile": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "v1" }
@@ -1311,7 +1311,7 @@ workspace {
 	}
 	before := readFile(t, lockPath)
 	commitFile(t, toolsRepoPath, "tools/agentic/Alphasfile", `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "v2" }
@@ -1336,7 +1336,7 @@ func TestLoadTreeWith_workspaceImportDoesNotAffectNestedPackageRequireOverride(t
 	shared := gitRepo(t, map[string]string{
 		"pkgs/db/Alphasfile": pkgDB,
 		"tools/agentic/Alphasfile": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "v1" }
@@ -1348,7 +1348,7 @@ workspace_fragment "agentic" {
 	v1 := gitOut(t, shared, "rev-parse", "HEAD")
 
 	v2 := commitFile(t, shared, "tools/agentic/Alphasfile", `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "v2" }
@@ -1464,7 +1464,7 @@ func TestRenderWorkspace_fragmentParts(t *testing.T) {
 		dir := t.TempDir()
 		af := writeTree(t, dir, map[string]string{
 			"frag/Alphasfile": `
-workspace_fragment "kit" {
+workspace "kit" {
   inputs = {
     org = {
       description = "Org name."
@@ -1478,7 +1478,7 @@ workspace_fragment "kit" {
 }
 `,
 			"frag/Alphasfile.extra": `
-workspace_fragment "kit" {
+workspace "kit" {
   inputs = {
     team = {
       description = "Team name."
@@ -1520,39 +1520,31 @@ workspace {
 	}{
 		"part missing workspace_fragment": {
 			files: map[string]string{
-				"frag/Alphasfile":       `workspace_fragment "kit" {}`,
+				"frag/Alphasfile":       `workspace "kit" {}`,
 				"frag/Alphasfile.extra": `component "c" {}`,
 				"Alphasfile":            "workspace {\n  import \"./frag\" {}\n}\n",
 			},
 			wantErr: "must open it with",
 		},
-		"part with mismatched fragment name": {
+		"part with mismatched workspace name": {
 			files: map[string]string{
-				"frag/Alphasfile":       `workspace_fragment "kit" {}`,
-				"frag/Alphasfile.extra": `workspace_fragment "other" {}`,
+				"frag/Alphasfile":       `workspace "kit" {}`,
+				"frag/Alphasfile.extra": `workspace "other" {}`,
 				"Alphasfile":            "workspace {\n  import \"./frag\" {}\n}\n",
 			},
-			wantErr: "opens the same workspace_fragment",
+			wantErr: "opens the same workspace",
 		},
-		"entrypoint part declaring workspace_fragment": {
+		"entrypoint part declaring named workspace": {
 			files: map[string]string{
 				"Alphasfile":       `component "c" {}`,
-				"Alphasfile.extra": `workspace_fragment "kit" {}`,
+				"Alphasfile.extra": `workspace "kit" {}`,
 			},
-			wantErr: "lives in a directory of its own",
-		},
-		"package part declaring workspace_fragment": {
-			files: map[string]string{
-				"pkg/Alphasfile":       pkgDB,
-				"pkg/Alphasfile.extra": `workspace_fragment "kit" {}`,
-				"Alphasfile":           `import "./pkg" {}`,
-			},
-			wantErr: "lives in a directory of its own",
+			wantErr: "lives in a module directory of its own",
 		},
 		"duplicate input across fragment parts": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "kit" {
+workspace "kit" {
   inputs = {
     x = {
       description = "One."
@@ -1562,7 +1554,7 @@ workspace_fragment "kit" {
 }
 `,
 				"frag/Alphasfile.extra": `
-workspace_fragment "kit" {
+workspace "kit" {
   inputs = {
     x = {
       description = "Two."
@@ -1594,7 +1586,7 @@ workspace_fragment "kit" {
 
 func TestLoadTreeWith_equivalentPathDuplicatesRejected(t *testing.T) {
 	const fragSrc = `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "hi" }
@@ -1628,7 +1620,7 @@ workspace {
 `,
 			})
 			_, err := LoadTreeWith(af, LoadOptions{LoadWorkspaceImports: true})
-			if err == nil || !strings.Contains(err.Error(), "resolves to the same fragment directory") {
+			if err == nil || !strings.Contains(err.Error(), "resolves to the same directory") {
 				t.Errorf("error = %v, want duplicate resolved directory error", err)
 			}
 		})
@@ -1649,7 +1641,7 @@ workspace {
 }
 `,
 	})
-	if _, err := LoadTreeWith(afWork, LoadOptions{Search: []string{workDir}, LoadWorkspaceImports: true}); err == nil || !strings.Contains(err.Error(), "resolves to the same fragment directory") {
+	if _, err := LoadTreeWith(afWork, LoadOptions{Search: []string{workDir}, LoadWorkspaceImports: true}); err == nil || !strings.Contains(err.Error(), "resolves to the same directory") {
 		t.Errorf("zordon.work + local duplicate error = %v, want duplicate resolved directory error", err)
 	}
 
@@ -1669,7 +1661,7 @@ workspace {
 
 func TestLoadTreeWith_workspaceImportAliasAndFileNameValidation(t *testing.T) {
 	const validFrag = `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "ok" }
@@ -1711,7 +1703,7 @@ workspace_fragment "ok" {
 			dir := t.TempDir()
 			af := writeTree(t, dir, map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file ` + rawLabel + ` {
     path = "CLAUDE.md"
     create { body = "ok" }
@@ -1732,7 +1724,7 @@ func TestRenderWorkspaceWith_inputDefaultUniqueConstraint(t *testing.T) {
 	dir := t.TempDir()
 	af := writeTree(t, dir, map[string]string{
 		"frag/Alphasfile": `
-workspace_fragment "cfg" {
+workspace "cfg" {
   inputs = {
     routes = {
       description = "Routes with unique host."
@@ -1766,7 +1758,7 @@ func TestLoadTreeWith_preserveWorkspaceLocksAndTreePinsSeparation(t *testing.T) 
 	infra, _ := infraRepo(t)
 	tools := gitRepo(t, map[string]string{
 		"tools/agentic/Alphasfile": `
-workspace_fragment "agentic" {
+workspace "agentic" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "v1" }
@@ -1846,7 +1838,7 @@ func TestRenderWorkspaceFromTree_panicsWhenWorkspaceImportsNotLoaded(t *testing.
 	dir := t.TempDir()
 	af := writeTree(t, dir, map[string]string{
 		"frag/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "CLAUDE.md"
     create { body = "ok" }
@@ -1880,7 +1872,7 @@ func TestRenderWorkspaceWith_symlinkEscapesAllSurfaces(t *testing.T) {
 	outside := t.TempDir()
 	writeFile(t, filepath.Join(outside, "secret.txt"), "top-secret\n")
 	writeFile(t, filepath.Join(outside, "Alphasfile"), `
-workspace_fragment "escaped" {
+workspace "escaped" {
   file "f" {
     path = "LEAK.md"
     create { body = "escaped" }
@@ -1888,7 +1880,7 @@ workspace_fragment "escaped" {
 }
 `)
 	writeFile(t, filepath.Join(outside, "part.hcl"), `
-workspace_fragment "ok" {
+workspace "ok" {
   file "pwn" {
     path = "PWN.md"
     create { body = "from-outside" }
@@ -1900,7 +1892,7 @@ workspace_fragment "ok" {
 	writeTree(t, workDir, map[string]string{
 		"zordon.mod": `module = "github.com/acme/tools"`,
 		"tools/ok_part/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "DOC.md"
     create { body = "ok" }
@@ -1908,7 +1900,7 @@ workspace_fragment "ok" {
 }
 `,
 		"tools/ok_src/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "DOC.md"
     create { source = "leak.tpl" }
@@ -1916,7 +1908,7 @@ workspace_fragment "ok" {
 }
 `,
 		"tools/ok_parent/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "DOC.md"
     create { body = fs::read("sub/secret.txt") }
@@ -1924,7 +1916,7 @@ workspace_fragment "ok" {
 }
 `,
 		"tools/ok_dangling/Alphasfile": `
-workspace_fragment "ok" {
+workspace "ok" {
   file "doc" {
     path = "DOC.md"
     create { body = fs::read("dangling.txt") }
@@ -2056,18 +2048,18 @@ func TestRenderWorkspaceWith_osEnvConfinement_allSurfaces(t *testing.T) {
 	t.Setenv("ZORDON_TEST_WS_SECRET", "top-secret-value")
 
 	repo := gitRepo(t, map[string]string{
-		"tools/part_body/Alphasfile": `workspace_fragment "p" {}`,
+		"tools/part_body/Alphasfile": `workspace "p" {}`,
 		"tools/part_body/Alphasfile.extra": `
-workspace_fragment "p" {
+workspace "p" {
   file "f" {
     path = "OUT.md"
     create { body = os::env("ZORDON_TEST_WS_SECRET") }
   }
 }
 `,
-		"tools/part_default/Alphasfile": `workspace_fragment "p" {}`,
+		"tools/part_default/Alphasfile": `workspace "p" {}`,
 		"tools/part_default/Alphasfile.extra": `
-workspace_fragment "p" {
+workspace "p" {
   inputs = {
     s = {
       description = "Secret."
@@ -2082,7 +2074,7 @@ workspace_fragment "p" {
 }
 `,
 		"tools/file_path/Alphasfile": `
-workspace_fragment "p" {
+workspace "p" {
   file "f" {
     path = "${os::env("ZORDON_TEST_WS_SECRET")}.md"
     create { body = "x" }
@@ -2090,7 +2082,7 @@ workspace_fragment "p" {
 }
 `,
 		"tools/merge_data/Alphasfile": `
-workspace_fragment "p" {
+workspace "p" {
   file "f" {
     path = "out.json"
     merge {
@@ -2102,7 +2094,7 @@ workspace_fragment "p" {
 }
 `,
 		"tools/region_body/Alphasfile": `
-workspace_fragment "p" {
+workspace "p" {
   file "f" {
     path = "CLAUDE.md"
     region { body = os::env("ZORDON_TEST_WS_SECRET") }
@@ -2110,7 +2102,7 @@ workspace_fragment "p" {
 }
 `,
 		"tools/region_source/Alphasfile": `
-workspace_fragment "p" {
+workspace "p" {
   file "f" {
     path = "CLAUDE.md"
     region { source = "leak.tpl" }
@@ -2154,7 +2146,7 @@ workspace {
 	writeTree(t, workDir, map[string]string{
 		"zordon.mod": `module = "github.com/acme/tools"`,
 		"tools/work_default/Alphasfile": `
-workspace_fragment "p" {
+workspace "p" {
   inputs = {
     s = {
       description = "Secret."
@@ -2169,7 +2161,7 @@ workspace_fragment "p" {
 }
 `,
 		"tools/work_source/Alphasfile": `
-workspace_fragment "p" {
+workspace "p" {
   file "f" {
     path = "OUT.md"
     create { source = "leak.tpl" }
@@ -2204,7 +2196,7 @@ func TestRenderWorkspaceWith_runtimeRefsRejected_allExpressions(t *testing.T) {
 		"fragment input default self": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   inputs = {
     x = {
       description = "Bad."
@@ -2225,7 +2217,7 @@ workspace_fragment "f" {
 		"fragment create.source template service": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   file "a" {
     path = "A.md"
     create { source = "t.tpl" }
@@ -2240,7 +2232,7 @@ workspace_fragment "f" {
 		"fragment region.source template net::pickport": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   file "a" {
     path = "A.md"
     region { source = "t.tpl" }
@@ -2255,7 +2247,7 @@ workspace_fragment "f" {
 		"fragment file.path package": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   file "a" {
     path = "${package.db.outputs.url}.md"
     create { body = "x" }
@@ -2266,10 +2258,10 @@ workspace_fragment "f" {
 			},
 			want: "`package` is not available",
 		},
-		"fragment merge.data features": {
+		"fragment merge.data undeclared feature": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   file "a" {
     path = "a.json"
     merge {
@@ -2282,12 +2274,12 @@ workspace_fragment "f" {
 `,
 				"Alphasfile": "workspace {\n  import \"./frag\" {}\n}\n",
 			},
-			want: "`features` is not available",
+			want: `does not have an attribute named "tls"`,
 		},
 		"entrypoint import inputs component": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   inputs = {
     x = {
       description = "X."
@@ -2315,7 +2307,7 @@ workspace {
 		"entrypoint import inputs toolchain": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   inputs = {
     x = {
       description = "X."
@@ -2343,7 +2335,7 @@ workspace {
 		"entrypoint import inputs never": {
 			files: map[string]string{
 				"frag/Alphasfile": `
-workspace_fragment "f" {
+workspace "f" {
   inputs = {
     x = {
       description = "X."
@@ -2386,8 +2378,8 @@ func TestRenderWorkspaceWith_missingAndWrappedDiagnostics(t *testing.T) {
 	repo := gitRepo(t, map[string]string{
 		"tools/regular_file":          "not a dir\n",
 		"tools/pkg_dir/Alphasfile":    pkgDB,
-		"tools/bad_part/Alphasfile":   `workspace_fragment "ok" {}`,
-		"tools/bad_part/Alphasfile.x": `workspace_fragment "wrong" {}`,
+		"tools/bad_part/Alphasfile":   `workspace "ok" {}`,
+		"tools/bad_part/Alphasfile.x": `workspace "wrong" {}`,
 	})
 	head := gitOut(t, repo, "rev-parse", "HEAD")
 
@@ -2409,7 +2401,7 @@ func TestRenderWorkspaceWith_missingAndWrappedDiagnostics(t *testing.T) {
 		"bad part wrapped with caller location and module": {
 			ref:  "main",
 			sub:  "tools/bad_part",
-			want: []string{"Alphasfile:", `workspace import "github.com/acme/tools/tools/bad_part"`, "github.com/acme/tools", "main", head[:12], "opens the same workspace_fragment"},
+			want: []string{"Alphasfile:", `workspace import "github.com/acme/tools/tools/bad_part"`, "github.com/acme/tools", "main", head[:12], "opens the same workspace"},
 		},
 		"nonexistent ref": {
 			ref:  "v999-does-not-exist",
@@ -2464,6 +2456,803 @@ workspace {
 			}
 		}
 	})
+}
+
+func TestRenderWorkspace_colocatedPackageAndNamedWorkspace(t *testing.T) {
+	t.Run("same file package and workspace stay isolated", func(t *testing.T) {
+		dir := t.TempDir()
+		modSrc := `
+package "payments" {
+  component "payments" {
+    service "go" "api" {
+      git { url = "github.com/x/payments" }
+    }
+  }
+}
+
+workspace "payments" {
+  file "guide" {
+    path = "CLAUDE.md"
+    create { body = "payments workspace ${workspace.name}" }
+  }
+}
+`
+		// Stack-only import loads package services, zero workspace files.
+		afStack := writeTree(t, dir, map[string]string{
+			"payments/Alphasfile": modSrc,
+			"Alphasfile":          `import "./payments" {}`,
+		})
+		tree, err := LoadTreeWith(afStack, LoadOptions{LoadWorkspaceImports: true})
+		if err != nil {
+			t.Fatalf("LoadTreeWith stack only: %v", err)
+		}
+		metas, err := ParseServicesFromTree(tree)
+		if err != nil {
+			t.Fatalf("ParseServicesFromTree: %v", err)
+		}
+		if len(metas) != 1 || metas[0].Name != "payments/payments/api" {
+			t.Errorf("metas = %+v, want payments/payments/api", metas)
+		}
+		spec, err := RenderWorkspaceFromTree(tree, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspaceFromTree: %v", err)
+		}
+		if len(spec.Files) != 0 {
+			t.Errorf("stack import alone produced %d workspace files, want 0", len(spec.Files))
+		}
+
+		// Workspace-only import loads workspace files, zero stack services.
+		afWS := writeTree(t, dir, map[string]string{
+			"Alphasfile": `
+workspace {
+  import "./payments" {}
+}
+`,
+		})
+		treeWS, err := LoadTreeWith(afWS, LoadOptions{LoadWorkspaceImports: true})
+		if err != nil {
+			t.Fatalf("LoadTreeWith ws only: %v", err)
+		}
+		metasWS, err := ParseServicesFromTree(treeWS)
+		if err != nil {
+			t.Fatalf("ParseServicesFromTree ws only: %v", err)
+		}
+		if len(metasWS) != 0 {
+			t.Errorf("workspace import alone loaded %d services, want 0", len(metasWS))
+		}
+		specWS, err := RenderWorkspaceFromTree(treeWS, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspaceFromTree ws only: %v", err)
+		}
+		if got := onlyFile(t, specWS).Body; got != "payments workspace feature" {
+			t.Errorf("Body = %q, want %q", got, "payments workspace feature")
+		}
+
+		// Importing both stack package and workspace in the same entrypoint works cleanly.
+		afBoth := writeTree(t, dir, map[string]string{
+			"Alphasfile": `
+import "./payments" {}
+
+workspace {
+  import "./payments" {}
+}
+`,
+		})
+		treeBoth, err := LoadTreeWith(afBoth, LoadOptions{LoadWorkspaceImports: true})
+		if err != nil {
+			t.Fatalf("LoadTreeWith both: %v", err)
+		}
+		metasBoth, err := ParseServicesFromTree(treeBoth)
+		if err != nil {
+			t.Fatalf("ParseServicesFromTree both: %v", err)
+		}
+		if len(metasBoth) != 1 {
+			t.Errorf("got %d services, want 1", len(metasBoth))
+		}
+		specBoth, err := RenderWorkspaceFromTree(treeBoth, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspaceFromTree both: %v", err)
+		}
+		if len(specBoth.Files) != 1 {
+			t.Errorf("got %d workspace files, want 1", len(specBoth.Files))
+		}
+	})
+
+	t.Run("split via Alphasfile.workspace part", func(t *testing.T) {
+		dir := t.TempDir()
+		af := writeTree(t, dir, map[string]string{
+			"payments/Alphasfile": `
+package "payments" {
+  component "payments" {
+    service "go" "api" {
+      git { url = "github.com/x/payments" }
+    }
+  }
+}
+`,
+			"payments/Alphasfile.workspace": `
+workspace "payments" {
+  file "guide" {
+    path = "CLAUDE.md"
+    create { body = "from part ${workspace.name}" }
+  }
+}
+`,
+			"Alphasfile": `
+import "./payments" {}
+
+workspace {
+  import "./payments" {}
+}
+`,
+		})
+		tree, err := LoadTreeWith(af, LoadOptions{LoadWorkspaceImports: true})
+		if err != nil {
+			t.Fatalf("LoadTreeWith split part: %v", err)
+		}
+		metas, err := ParseServicesFromTree(tree)
+		if err != nil {
+			t.Fatalf("ParseServicesFromTree: %v", err)
+		}
+		if len(metas) != 1 || metas[0].Name != "payments/payments/api" {
+			t.Errorf("metas = %+v", metas)
+		}
+		spec, err := RenderWorkspaceFromTree(tree, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspaceFromTree: %v", err)
+		}
+		if got := onlyFile(t, spec).Body; got != "from part feature" {
+			t.Errorf("Body = %q, want %q", got, "from part feature")
+		}
+	})
+
+	t.Run("invalid workspace block headers rejected", func(t *testing.T) {
+		cases := map[string]struct {
+			src     string
+			wantErr string
+		}{
+			"more than one label": {
+				src:     `workspace "a" "b" {}`,
+				wantErr: "takes at most one label",
+			},
+			"internal tag rejected directly": {
+				src:     `workspace_named "a" {}`,
+				wantErr: `unsupported block type "workspace_named"`,
+			},
+			"removed workspace_fragment keyword rejected": {
+				src:     `workspace_fragment "a" {}`,
+				wantErr: "workspace_fragment",
+			},
+		}
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				dir := t.TempDir()
+				af := writeTree(t, dir, map[string]string{"Alphasfile": c.src})
+				_, err := LoadTreeWith(af, LoadOptions{LoadWorkspaceImports: true})
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Errorf("error = %v, want it to contain %q", err, c.wantErr)
+				}
+			})
+		}
+	})
+}
+
+func TestRenderWorkspace_featuresAndEnabled(t *testing.T) {
+	const modSrc = `
+workspace "agentic" {
+  features = {
+    hooks = {
+      description = "Installs Claude hooks."
+    }
+    strict = {
+      description = "Enables strict checks."
+    }
+  }
+  inputs = {
+    mode = {
+      description = "Derived mode."
+      type        = string
+      default     = features.strict ? "strict" : "relaxed"
+    }
+  }
+
+  file "base" {
+    path = "BASE.md"
+    create { body = "mode=${inputs.mode} hooks=${features.hooks}" }
+  }
+
+  file "hook" {
+    enabled = features.hooks
+    path    = ".claude/hooks/run.sh"
+    create { body = fs::read("hooks/run.sh") }
+  }
+
+  file "disabled_missing" {
+    enabled = features.strict
+    path    = "NEVER.md"
+    create { body = fs::read("does-not-exist.txt") }
+  }
+
+  file "disabled_bad_jq" {
+    enabled = features.hooks && features.strict
+    path    = "bad.json"
+    expr    = jq::expr(".broken = [")
+  }
+}
+`
+	t.Run("enables selected features and skips disabled files without evaluating them", func(t *testing.T) {
+		dir := t.TempDir()
+		af := writeTree(t, dir, map[string]string{
+			"agentic/Alphasfile":   modSrc,
+			"agentic/hooks/run.sh": "#!/bin/sh\necho ok\n",
+			"Alphasfile": `
+workspace {
+  import "./agentic" {
+    features = ["hooks"]
+  }
+  file "entry_disabled" {
+    enabled = false
+    path    = "SKIP.md"
+    create { body = fs::read("also-does-not-exist.txt") }
+  }
+  file "entry_enabled" {
+    enabled = workspace.name == "feature"
+    path    = "ENTRY.md"
+    create { body = "kept" }
+  }
+}
+`,
+		})
+		spec, err := RenderWorkspace(af, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspace: %v", err)
+		}
+		if len(spec.Files) != 3 {
+			t.Fatalf("got %d files, want 3: %+v", len(spec.Files), spec.Files)
+		}
+		if spec.Files[0].Name != "base" || spec.Files[0].Body != "mode=relaxed hooks=true" {
+			t.Errorf("file[0] = %+v", spec.Files[0])
+		}
+		if spec.Files[1].Name != "hook" || spec.Files[1].Body != "#!/bin/sh\necho ok\n" {
+			t.Errorf("file[1] = %+v", spec.Files[1])
+		}
+		if spec.Files[2].Name != "entry_enabled" || spec.Files[2].Body != "kept" {
+			t.Errorf("file[2] = %+v", spec.Files[2])
+		}
+	})
+
+	errCases := map[string]struct {
+		files   map[string]string
+		wantErr string
+	}{
+		"unknown feature": {
+			files: map[string]string{
+				"agentic/Alphasfile": modSrc,
+				"Alphasfile": `
+workspace {
+  import "./agentic" {
+    features = ["bogus"]
+  }
+}
+`,
+			},
+			wantErr: `feature "bogus" is not declared by workspace "agentic" (declared: hooks, strict)`,
+		},
+		"duplicate feature": {
+			files: map[string]string{
+				"agentic/Alphasfile": modSrc,
+				"Alphasfile": `
+workspace {
+  import "./agentic" {
+    features = ["hooks", "hooks"]
+  }
+}
+`,
+			},
+			wantErr: `lists feature "hooks" twice`,
+		},
+		"feature missing description": {
+			files: map[string]string{
+				"agentic/Alphasfile": `
+workspace "agentic" {
+  features = {
+    hooks = {}
+  }
+}
+`,
+				"Alphasfile": "workspace {\n  import \"./agentic\" {}\n}\n",
+			},
+			wantErr: "needs a description",
+		},
+		"non-bool enabled": {
+			files: map[string]string{
+				"Alphasfile": `
+workspace {
+  file "f" {
+    enabled = "yes"
+    path    = "X.md"
+    create { body = "x" }
+  }
+}
+`,
+			},
+			wantErr: "enabled must be a bool",
+		},
+	}
+
+	for hint, c := range errCases {
+		t.Run(hint, func(t *testing.T) {
+			dir := t.TempDir()
+			af := writeTree(t, dir, c.files)
+			_, err := RenderWorkspace(af, wsFeatureInv(dir))
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("error = %v, want it to contain %q", err, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestRenderWorkspace_tplRender(t *testing.T) {
+	t.Run("1-arg inherits scope and 2-arg overlays vars with enc functions", func(t *testing.T) {
+		dir := t.TempDir()
+		af := writeTree(t, dir, map[string]string{
+			"agentic/header.tmpl": `team=${inputs.team} ws=${workspace.name} feat=${features.hooks} json=${enc::json({ team = inputs.team })}`,
+			"agentic/custom.tmpl": `team=${team} extra=${extra} ws=${workspace.name}`,
+			"agentic/Alphasfile": `
+workspace "agentic" {
+  features = {
+    hooks = { description = "Hooks." }
+  }
+  inputs = {
+    team = {
+      description = "Team name."
+      type        = string
+    }
+  }
+  file "one_arg" {
+    path = "ONE.md"
+    create { body = tpl::render(fs::read("header.tmpl")) }
+  }
+  file "two_arg" {
+    path = "TWO.md"
+    create {
+      body = tpl::render(fs::read("custom.tmpl"), {
+        team  = "override"
+        extra = 42
+      })
+    }
+  }
+}
+`,
+			"Alphasfile": `
+workspace {
+  import "./agentic" {
+    features = ["hooks"]
+    inputs = {
+      team = "platform"
+    }
+  }
+}
+`,
+		})
+		spec, err := RenderWorkspace(af, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspace: %v", err)
+		}
+		if len(spec.Files) != 2 {
+			t.Fatalf("got %d files, want 2", len(spec.Files))
+		}
+		if !strings.Contains(spec.Files[0].Body, "team=platform ws=feature feat=true json=") || !strings.Contains(spec.Files[0].Body, `"team": "platform"`) {
+			t.Errorf("1-arg body = %q", spec.Files[0].Body)
+		}
+		if got, want := spec.Files[1].Body, "team=override extra=42 ws=feature"; got != want {
+			t.Errorf("2-arg body = %q, want %q", got, want)
+		}
+	})
+
+	errCases := map[string]struct {
+		expr  string
+		extra map[string]string
+		want  string
+	}{
+		"blocks os::env inside template": {
+			expr:  `tpl::render(fs::read("bad.tmpl"))`,
+			extra: map[string]string{"bad.tmpl": `${os::env("HOME")}`},
+			want:  `Call to unknown function`,
+		},
+		"blocks fs::read inside template": {
+			expr:  `tpl::render(fs::read("bad.tmpl"))`,
+			extra: map[string]string{"bad.tmpl": `${fs::read("a.txt")}`},
+			want:  `Call to unknown function`,
+		},
+		"blocks recursive tpl::render": {
+			expr:  `tpl::render(fs::read("bad.tmpl"))`,
+			extra: map[string]string{"bad.tmpl": `${tpl::render("hi")}`},
+			want:  `Call to unknown function`,
+		},
+		"blocks jq::expr inside template": {
+			expr:  `tpl::render(fs::read("bad.tmpl"))`,
+			extra: map[string]string{"bad.tmpl": `${jq::expr(".")}`},
+			want:  `Call to unknown function`,
+		},
+		"blocks runtime service ref inside template": {
+			expr:  `tpl::render(fs::read("bad.tmpl"))`,
+			extra: map[string]string{"bad.tmpl": `${service.go.api.vars.port}`},
+			want:  "do not exist yet",
+		},
+		"rejects non-object vars": {
+			expr: `tpl::render("hi", "not-an-object")`,
+			want: "second argument must be an object or map",
+		},
+		"rejects more than 2 args": {
+			expr: `tpl::render("hi", {}, {})`,
+			want: "takes 1 or 2 arguments",
+		},
+	}
+
+	for hint, c := range errCases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := renderWorkspace(t, `
+workspace {
+  file "f" {
+    path = "OUT.md"
+    create { body = `+c.expr+` }
+  }
+}
+`, c.extra)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error = %v, want it to contain %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestRenderWorkspace_jqExpr(t *testing.T) {
+	t.Run("valid inline, fs::read, tpl::render, and explicit format", func(t *testing.T) {
+		dir := t.TempDir()
+		af := writeTree(t, dir, map[string]string{
+			"agentic/patch.jq":      `.permissions.deny = ((.permissions.deny // []) + ["Bash(rm -rf *)"]) | unique`,
+			"agentic/patch.jq.tmpl": `.env.TEAM = ${enc::json(inputs.team)} | .env.WS = ${enc::json(workspace.name)}`,
+			"agentic/Alphasfile": `
+workspace "agentic" {
+  inputs = {
+    team = {
+      description = "Team."
+      type        = string
+    }
+  }
+  file "inline" {
+    path = ".claude/settings.json"
+    expr = jq::expr(".env.TEAM = ${enc::json(inputs.team)}")
+  }
+  file "from_file" {
+    path = ".claude/perms.json"
+    expr = jq::expr(fs::read("patch.jq"))
+  }
+  file "from_tpl" {
+    path   = ".myconfig"
+    format = "yaml"
+    expr   = jq::expr(tpl::render(fs::read("patch.jq.tmpl")))
+  }
+}
+`,
+			"Alphasfile": `
+workspace {
+  import "./agentic" {
+    inputs = { team = "platform" }
+  }
+}
+`,
+		})
+		spec, err := RenderWorkspace(af, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspace: %v", err)
+		}
+		if len(spec.Files) != 3 {
+			t.Fatalf("got %d files, want 3", len(spec.Files))
+		}
+		if f := spec.Files[0]; f.Op != OpJQ || f.Format != "json" || !strings.Contains(f.Expr, `"platform"`) {
+			t.Errorf("inline jq file = %+v", f)
+		}
+		if f := spec.Files[1]; f.Op != OpJQ || f.Format != "json" || !strings.Contains(f.Expr, ".permissions.deny") {
+			t.Errorf("fs::read jq file = %+v", f)
+		}
+		if f := spec.Files[2]; f.Op != OpJQ || f.Format != "yaml" || !strings.Contains(f.Expr, `"feature"`) {
+			t.Errorf("tpl::render jq file = %+v", f)
+		}
+	})
+
+	errCases := map[string]struct {
+		block string
+		want  string
+	}{
+		"plain string rejected": {
+			block: `
+file "f" {
+  path = "a.json"
+  expr = ".a = 1"
+}`,
+			want: "file.expr must be a jq::expr(...) value",
+		},
+		"2 args to jq::expr rejected": {
+			block: `
+file "f" {
+  path = "a.json"
+  expr = jq::expr(".a = 1", { x = 1 })
+}`,
+			want: "Too many function arguments",
+		},
+		"invalid jq syntax rejected": {
+			block: `
+file "f" {
+  path = "a.json"
+  expr = jq::expr(".a = [")
+}`,
+			want: "invalid jq expression",
+		},
+		"empty jq expression rejected": {
+			block: `
+file "f" {
+  path = "a.json"
+  expr = jq::expr("   ")
+}`,
+			want: "expression cannot be empty",
+		},
+		"mutual exclusion with create": {
+			block: `
+file "f" {
+  path = "a.json"
+  expr = jq::expr(".a = 1")
+  create { body = "{}" }
+}`,
+			want: "needs exactly one of create/merge/region/expr",
+		},
+		"mutual exclusion with merge": {
+			block: `
+file "f" {
+  path = "a.json"
+  expr = jq::expr(".a = 1")
+  merge { data = { a = 1 } }
+}`,
+			want: "needs exactly one of create/merge/region/expr",
+		},
+		"format on create rejected": {
+			block: `
+file "f" {
+  path   = "a.json"
+  format = "json"
+  create { body = "{}" }
+}`,
+			want: "format attribute on file is only valid with expr",
+		},
+		"unknown format on expr": {
+			block: `
+file "f" {
+  path   = "a.json"
+  format = "xml"
+  expr   = jq::expr(".a = 1")
+}`,
+			want: "unknown format",
+		},
+		"ambiguous extension without format on expr": {
+			block: `
+file "f" {
+  path = ".myconfig"
+  expr = jq::expr(".a = 1")
+}`,
+			want: "cannot tell the format",
+		},
+	}
+
+	for hint, c := range errCases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := renderWorkspace(t, "workspace {\n"+c.block+"\n}\n", nil)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error = %v, want it to contain %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestLoadTreeWith_monorepoSubpathUpdateAdvancesAllPins(t *testing.T) {
+	const monoRepo = "github.com/acme/mono"
+	mono := gitRepo(t, map[string]string{
+		"pkgs/web/Alphasfile": pkgDB,
+		"tools/agentic/Alphasfile": `
+workspace "agentic" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "v1" }
+  }
+}
+`,
+	})
+	v1 := gitOut(t, mono, "rev-parse", "HEAD")
+
+	dir := t.TempDir()
+	af := writeTree(t, dir, map[string]string{
+		"Alphasfile": `
+require "github.com/acme/mono/pkgs/web" { ref = "main" }
+require "github.com/acme/mono/tools/agentic" { ref = "main" }
+
+import "github.com/acme/mono/pkgs/web" {}
+
+workspace {
+  import "github.com/acme/mono/tools/agentic" {}
+}
+`,
+	})
+
+	f1 := newRepoFetcher(map[string]string{monoRepo: mono})
+	opts := remoteOpts(t, dir, f1)
+	opts.LoadWorkspaceImports = true
+	if _, err := LoadTreeWith(af, opts); err != nil {
+		t.Fatalf("initial LoadTreeWith: %v", err)
+	}
+	lock1 := readFile(t, filepath.Join(dir, LockFileName))
+	if !strings.Contains(lock1, v1) {
+		t.Fatalf("initial lock missing %s:\n%s", v1, lock1)
+	}
+
+	v2 := commitFile(t, mono, "tools/agentic/Alphasfile", `
+workspace "agentic" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "v2" }
+  }
+}
+`)
+
+	f2 := newRepoFetcher(map[string]string{monoRepo: mono})
+	updateOpts := opts
+	updateOpts.Fetcher = f2
+	updateOpts.UpdateAll = true
+	tree, err := LoadTreeWith(af, updateOpts)
+	if err != nil {
+		t.Fatalf("update LoadTreeWith: %v", err)
+	}
+	if f2.resolves != 1 {
+		t.Errorf("Fetcher.Resolve called %d times, want 1 (reused across subpaths)", f2.resolves)
+	}
+	lock2 := readFile(t, filepath.Join(dir, LockFileName))
+	if strings.Contains(lock2, v1) {
+		t.Errorf("zordon.lock left stale v1 commit behind on a subpath:\n%s", lock2)
+	}
+	if strings.Count(lock2, v2) != 2 {
+		t.Errorf("zordon.lock should advance BOTH subpath pins to %s:\n%s", v2, lock2)
+	}
+	spec, err := RenderWorkspaceFromTree(tree, wsFeatureInv(dir))
+	if err != nil {
+		t.Fatalf("RenderWorkspaceFromTree: %v", err)
+	}
+	if got := onlyFile(t, spec).Body; got != "v2" {
+		t.Errorf("workspace body = %q, want v2", got)
+	}
+}
+
+func TestLoadTreeWith_workOverridePrunesStaleRefs(t *testing.T) {
+	infra, _ := infraRepo(t)
+	tools := gitRepo(t, map[string]string{
+		"tools/agentic/Alphasfile": `
+workspace "agentic" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "v1" }
+  }
+}
+`,
+	})
+	gitRun(t, tools, "tag", "v1")
+	toolsV1 := gitOut(t, tools, "rev-parse", "HEAD")
+	toolsV2 := commitFile(t, tools, "tools/agentic/NOTE", "v2")
+	gitRun(t, tools, "tag", "v2")
+
+	workDir := t.TempDir()
+	writeTree(t, workDir, map[string]string{
+		"zordon.mod": `module = "github.com/acme/tools"`,
+		"tools/agentic/Alphasfile": `
+workspace "agentic" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "from-work" }
+  }
+}
+`,
+	})
+
+	dir := t.TempDir()
+	af := writeTree(t, dir, map[string]string{
+		"Alphasfile": `
+require "github.com/acme/infra" { ref = "main" }
+require "github.com/acme/tools" { ref = "v2" }
+
+import "github.com/acme/infra/pkgs/web" {}
+
+workspace {
+  import "github.com/acme/tools/tools/agentic" {}
+}
+`,
+	})
+	writeFile(t, filepath.Join(dir, LockFileName), `
+repo "github.com/acme/tools" {
+  ref    = "v1"
+  commit = "`+toolsV1+`"
+}
+
+repo "github.com/acme/tools" {
+  ref    = "v2"
+  commit = "`+toolsV2+`"
+}
+`)
+
+	for _, loadWS := range []bool{false, true} {
+		name := "LoadWorkspaceImports=false"
+		if loadWS {
+			name = "LoadWorkspaceImports=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			subDir := t.TempDir()
+			subAF := writeTree(t, subDir, map[string]string{
+				"Alphasfile": readFile(t, af),
+			})
+			writeFile(t, filepath.Join(subDir, LockFileName), readFile(t, filepath.Join(dir, LockFileName)))
+			opts := remoteOpts(t, subDir, newRepoFetcher(map[string]string{
+				remoteRepo:              infra,
+				"github.com/acme/tools": tools,
+			}))
+			opts.Search = []string{workDir}
+			opts.LoadWorkspaceImports = loadWS
+			if _, err := LoadTreeWith(subAF, opts); err != nil {
+				t.Fatalf("LoadTreeWith: %v", err)
+			}
+			lock := readFile(t, filepath.Join(subDir, LockFileName))
+			if !strings.Contains(lock, toolsV2) {
+				t.Errorf("zordon.lock dropped active v2 pin under zordon.work:\n%s", lock)
+			}
+			if strings.Contains(lock, toolsV1) {
+				t.Errorf("zordon.lock over-preserved stale v1 pin under zordon.work:\n%s", lock)
+			}
+		})
+	}
+}
+
+func TestLoadTreeWith_caseVariantLocalDuplicateRejected(t *testing.T) {
+	dir := t.TempDir()
+	fragDir := filepath.Join(dir, "frag")
+	writeTree(t, fragDir, map[string]string{
+		"Alphasfile": `
+workspace "agentic" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "hi" }
+  }
+}
+`,
+	})
+	upper := filepath.Join(dir, "FRAG")
+	infoLower, err := zfs.Stat(fragDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoUpper, upperErr := zfs.Stat(upper)
+	if upperErr != nil || !zfs.SameFile(infoLower, infoUpper) {
+		// Case-sensitive filesystem: symlink FRAG -> frag to exercise the same-inode path.
+		if err := zfs.Symlink(fragDir, upper); err != nil {
+			t.Fatal(err)
+		}
+	}
+	af := writeTree(t, dir, map[string]string{
+		"Alphasfile": `
+workspace {
+  import "./frag" {}
+  import "./FRAG" {}
+}
+`,
+	})
+	_, err = LoadTreeWith(af, LoadOptions{LoadWorkspaceImports: true})
+	if err == nil || !strings.Contains(err.Error(), "resolves to the same directory") {
+		t.Errorf("error = %v, want duplicate directory error for ./frag vs ./FRAG", err)
+	}
 }
 
 func wsFeatureInv(root string) *invocation.InvocationState {

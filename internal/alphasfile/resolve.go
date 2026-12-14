@@ -170,6 +170,7 @@ type identitySource struct {
 	entryDirect map[string]bool
 	changes     []LockChange
 	fresh       map[repoRefKey]zgit.Commit
+	updated     map[sourceKey]bool
 }
 
 type refUse struct {
@@ -219,6 +220,7 @@ func newIdentitySource(opts LoadOptions) (*identitySource, error) {
 		scopes:      map[*treeFile]*reqScope{},
 		entryDirect: map[string]bool{},
 		fresh:       map[repoRefKey]zgit.Commit{},
+		updated:     map[sourceKey]bool{},
 	}, nil
 }
 
@@ -298,16 +300,6 @@ func (s *identitySource) preserveWorkspaceLocks(entry *treeFile) {
 		if _, locked := s.lock.repos[k]; locked {
 			s.lock.preserve[k] = true
 		}
-		if len(s.opts.Search) > 0 {
-			synImp := &importBlock{Path: wi.Path, DefRange: wi.DefRange, keyword: "workspace import"}
-			if _, ok, serr := s.search(synImp, parsed.Path()); serr == nil && ok {
-				for lk := range s.lock.repos {
-					if lk.repo == reqKey || lk.repo == repoStr {
-						s.lock.preserve[lk] = true
-					}
-				}
-			}
-		}
 	}
 }
 
@@ -354,10 +346,13 @@ func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, raw
 	id := parsed.Path()
 	if res, ok, err := s.search(imp, id); err != nil || ok {
 		if ok {
-			for k := range s.lock.repos {
-				if k.repo == reqKey || k.repo == repoStr {
-					s.lock.used[k] = true
-				}
+			activeKey, activeRef := reqKey, req.ref
+			if sc != s.entry && entryReq != nil && (len(entryKey) > len(reqKey) || !s.entryDirect[entryKey]) {
+				activeKey, activeRef = entryKey, entryReq.ref
+			}
+			k := sourceKey{repo: activeKey, ref: activeRef}
+			if _, locked := s.lock.repos[k]; locked {
+				s.lock.used[k] = true
 			}
 		}
 		return res, err
@@ -657,7 +652,7 @@ func (s *identitySource) commitFor(reqKey string, vcsRepo zgit.Repo, ref zgit.Re
 	k := sourceKey{repo: reqKey, ref: ref}
 	fk := repoRefKey{repo: vcsRepo, ref: ref}
 	commit, locked := s.lock.repos[k]
-	if locked && (!s.updating(reqKey, vcsRepo.String()) || !s.fresh[fk].IsZero()) {
+	if locked && (!s.updating(reqKey, vcsRepo.String()) || s.updated[k]) {
 		s.lock.used[k] = true
 		return commit, nil
 	}
@@ -690,6 +685,7 @@ func (s *identitySource) commitFor(reqKey string, vcsRepo zgit.Repo, ref zgit.Re
 	}
 	s.lock.repos[k] = commit
 	s.lock.used[k] = true
+	s.updated[k] = true
 	return commit, nil
 }
 

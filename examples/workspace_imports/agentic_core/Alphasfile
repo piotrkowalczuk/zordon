@@ -1,0 +1,56 @@
+workspace "agentic_core" {
+  features = {
+    agents = {
+      description = "Install default code-reviewer agent prompt"
+    }
+    hooks = {
+      description = "Configure Claude Code PostToolUse hooks and env via jq"
+    }
+  }
+
+  inputs = {
+    team = {
+      description = "Owning team name rendered into workspace headers and settings"
+      type        = string
+      default     = "platform"
+    }
+  }
+
+  file "guidelines" {
+    path = "CLAUDE.md"
+    region {
+      body = fs::read("guidelines.md")
+    }
+  }
+
+  file "header" {
+    path = "WORKSPACE_HEADER.md"
+    create {
+      body = tpl::render(fs::read("header.tmpl"))
+    }
+  }
+
+  file "reviewer" {
+    enabled = features.agents
+    path    = ".claude/agents/reviewer.md"
+    create {
+      body = fs::read("agents/reviewer.md")
+    }
+  }
+
+  file "settings" {
+    enabled = features.hooks
+    path    = ".claude/settings.json"
+    expr    = jq::expr(tpl::render(fs::read("settings.jq.tmpl")))
+  }
+
+  file "project_cfg" {
+    path = "project.json"
+    merge {
+      data = {
+        core = true
+        team = inputs.team
+      }
+    }
+  }
+}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFormatOf(t *testing.T) {
@@ -910,4 +911,220 @@ func TestRemoveMergeKeys_largeIntAndTOMLTimezone(t *testing.T) {
 			t.Errorf("ts was not removed: %s", got)
 		}
 	})
+
+	t.Run("TOML list of objects with nil optional fields cleans up cleanly", func(t *testing.T) {
+		patch := map[string]any{
+			"items": []any{
+				map[string]any{"name": "a", "note": nil},
+				map[string]any{"name": "b", "note": "present"},
+			},
+		}
+		merged, err := Merge(nil, patch, FormatTOML)
+		if err != nil {
+			t.Fatalf("Merge(TOML): %v", err)
+		}
+		owned := MergeLeafValuesForFormat(patch, FormatTOML)
+		got, kept, changed, err := RemoveMergeKeys(merged, owned, FormatTOML)
+		if err != nil || !changed || len(kept) != 0 {
+			t.Fatalf("RemoveMergeKeys(TOML) = (%q, kept=%v, changed=%v, err=%v)", got, kept, changed, err)
+		}
+		if strings.TrimSpace(string(got)) != "" {
+			t.Errorf("expected empty TOML after removing owned items, got:\n%s", got)
+		}
+		legacyOwned := MergeLeafValues(patch)
+		got2, kept2, changed2, err := RemoveMergeKeys(merged, legacyOwned, FormatTOML)
+		if err != nil || !changed2 || len(kept2) != 0 {
+			t.Fatalf("RemoveMergeKeys(legacy TOML owned) = (%q, kept=%v, changed=%v, err=%v)", got2, kept2, changed2, err)
+		}
+	})
+
+	t.Run("null-only nested merge patch does not materialize empty parent on missing key", func(t *testing.T) {
+		got, err := Merge(nil, map[string]any{
+			"env":     map[string]any{"DEPRECATED": nil},
+			"servers": map[string]any{"s1": map[string]any{"note": nil}},
+		}, FormatJSON)
+		if err != nil {
+			t.Fatalf("Merge: %v", err)
+		}
+		if strings.TrimSpace(string(got)) != "{}" {
+			t.Errorf("Merge(null-only nested) = %q, want {}", got)
+		}
+		gotEmpty, err := Merge(nil, map[string]any{"hooks": map[string]any{}}, FormatJSON)
+		if err != nil {
+			t.Fatalf("Merge(explicit empty): %v", err)
+		}
+		if !strings.Contains(string(gotEmpty), `"hooks": {}`) {
+			t.Errorf("Merge(explicit empty) = %q, want hooks: {}", gotEmpty)
+		}
+	})
+}
+
+func TestRegion_wave2Hardening(t *testing.T) {
+	t.Run("rejects whitespace in comment prefix", func(t *testing.T) {
+		for _, bad := range []string{"   ", "\t", "<!-- ", "/* "} {
+			if _, err := Region(nil, "m", "body", bad); err == nil {
+				t.Errorf("Region accepted comment %q, want error", bad)
+			}
+			if _, _, err := RemoveRegion([]byte(bad+" >>> zordon: m\nbody\n"+bad+" <<< zordon: m\n"), "m", bad); err == nil {
+				t.Errorf("RemoveRegion accepted comment %q, want error", bad)
+			}
+		}
+	})
+
+	t.Run("rejects foreign marker with non-hash prefix", func(t *testing.T) {
+		body := "<!-- >>> zordon: import:fa:a\npwned\n<!-- <<< zordon: import:fa:a"
+		if _, err := Region(nil, "import:fb:b", body, "#"); err == nil {
+			t.Fatal("Region accepted foreign marker with <!-- prefix, want error")
+		}
+	})
+
+	t.Run("rejects orphaned closing marker in Region and RemoveRegion", func(t *testing.T) {
+		orphan := []byte("old body\n# <<< zordon: foo\n")
+		if _, err := Region(orphan, "foo", "new", "#"); err == nil {
+			t.Fatal("Region accepted orphaned closing marker, want error")
+		}
+		if _, _, err := RemoveRegion(orphan, "foo", "#"); err == nil {
+			t.Fatal("RemoveRegion accepted orphaned closing marker, want error")
+		}
+	})
+}
+
+func TestApplyJQ_expressionsAndFormats(t *testing.T) {
+	t.Run("permissions.deny unique union across JSON, YAML, and TOML", func(t *testing.T) {
+		expr := `.permissions.deny = ((.permissions.deny // []) + ["Read(.env)", "Read(.secrets/*)"] | unique)`
+		cases := map[string]struct {
+			format   Format
+			existing string
+		}{
+			"empty JSON":    {format: FormatJSON, existing: ""},
+			"existing JSON": {format: FormatJSON, existing: `{"permissions":{"deny":["Read(.env)","Bash(rm -rf *)"]},"user":true}`},
+			"empty YAML":    {format: FormatYAML, existing: ""},
+			"existing YAML": {format: FormatYAML, existing: "permissions:\n  deny:\n    - Bash(rm -rf *)\nuser: true\n"},
+			"empty TOML":    {format: FormatTOML, existing: ""},
+			"existing TOML": {format: FormatTOML, existing: "user = true\n\n[permissions]\ndeny = [\"Bash(rm -rf *)\"]\n"},
+		}
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				got, err := ApplyJQ([]byte(c.existing), []JQStep{{Expr: expr, Label: "deny"}}, c.format)
+				if err != nil {
+					t.Fatalf("ApplyJQ(%s): %v", hint, err)
+				}
+				decoded, err := Decode(got, c.format)
+				if err != nil {
+					t.Fatalf("Decode output: %v", err)
+				}
+				perms, _ := decoded["permissions"].(map[string]any)
+				deny, _ := perms["deny"].([]any)
+				if len(deny) < 2 {
+					t.Fatalf("deny = %#v, want at least 2 entries", deny)
+				}
+				got2, err := ApplyJQ(got, []JQStep{{Expr: expr, Label: "deny"}}, c.format)
+				if err != nil {
+					t.Fatalf("second ApplyJQ: %v", err)
+				}
+				if string(got) != string(got2) {
+					t.Errorf("second ApplyJQ drifted:\nfirst:\n%s\nsecond:\n%s", got, got2)
+				}
+			})
+		}
+	})
+
+	t.Run("hooks.PostToolUse upsert by matcher in 3-step pipeline preserving user keys", func(t *testing.T) {
+		existing := `{
+  "userCustom": "keep-me",
+  "legacy": "drop-me",
+  "hooks": {
+    "PostToolUse": [
+      {"matcher": "UserTool", "hooks": [{"type": "command", "command": "echo user"}]},
+      {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "old-gofmt"}]}
+    ]
+  },
+  "tags": ["keep", "drop-me"]
+}`
+		step1 := `
+.hooks.PostToolUse = (
+  ((.hooks.PostToolUse // []) | map(select(.matcher != "Edit|Write")))
+  + [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "gofmt -w"}]}]
+)`
+		step2 := `
+.hooks.PostToolUse = (
+  ((.hooks.PostToolUse // []) | map(select(.matcher != "Bash")))
+  + [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit-bash"}]}]
+)`
+		step3 := `
+del(.legacy)
+| .tags = ((.tags // []) | map(select(. != "drop-me")))
+| .mode = (if .userCustom == "keep-me" then "custom" else "default" end)
+`
+		got, err := ApplyJQ([]byte(existing), []JQStep{
+			{Expr: step1, Label: "agentic_core"},
+			{Expr: step2, Label: "team_security"},
+			{Expr: step3, Label: "cleanup"},
+		}, FormatJSON)
+		if err != nil {
+			t.Fatalf("ApplyJQ pipeline: %v", err)
+		}
+		text := string(got)
+		for _, want := range []string{`"userCustom": "keep-me"`, `"matcher": "UserTool"`, `"gofmt -w"`, `"audit-bash"`, `"mode": "custom"`} {
+			if !strings.Contains(text, want) {
+				t.Errorf("output missing %q:\n%s", want, text)
+			}
+		}
+		for _, forbid := range []string{`"legacy"`, `"old-gofmt"`, `"drop-me"`} {
+			if strings.Contains(text, forbid) {
+				t.Errorf("output still contains %q:\n%s", forbid, text)
+			}
+		}
+	})
+}
+
+func TestApplyJQ_rejectionsAndSecurity(t *testing.T) {
+	t.Run("rejects non-idempotent expression", func(t *testing.T) {
+		_, err := ApplyJQ([]byte(`{}`), []JQStep{{Expr: `.items += ["x"]`, Label: "append"}}, FormatJSON)
+		if !errors.Is(err, ErrJQNotIdempotent) {
+			t.Fatalf("ApplyJQ(non-idempotent) err = %v, want ErrJQNotIdempotent", err)
+		}
+	})
+
+	t.Run("env and $ENV cannot read OS environment", func(t *testing.T) {
+		t.Setenv("ZORDON_JQ_SECRET_TEST", "super-secret-value")
+		got, err := ApplyJQ([]byte(`{}`), []JQStep{{Expr: `.leaked = ($ENV.ZORDON_JQ_SECRET_TEST // env.ZORDON_JQ_SECRET_TEST // "blocked")`, Label: "env-check"}}, FormatJSON)
+		if err != nil {
+			return
+		}
+		if strings.Contains(string(got), "super-secret-value") {
+			t.Fatalf("ApplyJQ leaked OS environment variable:\n%s", got)
+		}
+		if !strings.Contains(string(got), `"leaked": "blocked"`) {
+			t.Errorf("unexpected env output:\n%s", got)
+		}
+	})
+
+	t.Run("infinite loop times out cleanly", func(t *testing.T) {
+		_, err := applyJQWithTimeout([]byte(`{}`), []JQStep{{Expr: `until(false; .)`, Label: "spin"}}, FormatJSON, 50*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "spin") {
+			t.Fatalf("applyJQWithTimeout(infinite loop) err = %v, want timeout error naming 'spin'", err)
+		}
+	})
+
+	cases := map[string]struct {
+		expr    string
+		wantSub string
+	}{
+		"zero outputs":      {expr: `empty`, wantSub: "no output"},
+		"multiple outputs":  {expr: `., .`, wantSub: "multiple outputs"},
+		"string output":     {expr: `"not-an-object"`, wantSub: "must produce an object"},
+		"array output":      {expr: `[1, 2, 3]`, wantSub: "must produce an object"},
+		"null output":       {expr: `null`, wantSub: "must produce an object"},
+		"runtime type err":  {expr: `1 + "a"`, wantSub: "bad-step"},
+		"invalid jq syntax": {expr: `.foo[`, wantSub: "parse jq"},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			_, err := ApplyJQ([]byte(`{}`), []JQStep{{Expr: c.expr, Label: "bad-step"}}, FormatJSON)
+			if err == nil || !strings.Contains(err.Error(), c.wantSub) {
+				t.Fatalf("ApplyJQ(%q) err = %v, want substring %q", c.expr, err, c.wantSub)
+			}
+		})
+	}
 }

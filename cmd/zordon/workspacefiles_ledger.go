@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ type workspaceFilesLedger struct {
 	Creates     []ledgerCreateEntry `json:"creates,omitempty"`
 	Regions     []ledgerRegionEntry `json:"regions,omitempty"`
 	Merges      []ledgerMergeEntry  `json:"merges,omitempty"`
+	JQs         []ledgerJQEntry     `json:"jqs,omitempty"`
 	CreatedDirs []string            `json:"created_dirs,omitempty"`
 }
 
@@ -52,6 +54,13 @@ type ledgerMergeEntry struct {
 	CreatedFile bool           `json:"created_file,omitempty"`
 }
 
+type ledgerJQEntry struct {
+	Owner       string      `json:"owner"`
+	Path        string      `json:"path"`
+	Format      zdoc.Format `json:"format"`
+	CreatedFile bool        `json:"created_file,omitempty"`
+}
+
 func readWorkspaceFilesLedger(stateDir string) (*workspaceFilesLedger, error) {
 	ledger, _, err := readWorkspaceFilesLedgerRaw(stateDir)
 	return ledger, err
@@ -70,60 +79,96 @@ func readWorkspaceFilesLedgerRaw(stateDir string) (*workspaceFilesLedger, []byte
 		}
 		return nil, nil, fmt.Errorf("read %s: %w", workspaceFilesLedgerName, err)
 	}
-	if len(bytes.TrimSpace(b)) == 0 {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
 		return empty, b, nil
 	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil, fmt.Errorf("decode %s: unexpected null JSON value (remove %s to reset workspace file tracking)", workspaceFilesLedgerName, p)
+	}
 	var ledger workspaceFilesLedger
-	dec := json.NewDecoder(bytes.NewReader(b))
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	if err := dec.Decode(&ledger); err != nil {
 		return nil, nil, fmt.Errorf("decode %s: %w (remove %s to reset workspace file tracking)", workspaceFilesLedgerName, err, p)
 	}
-	if ledger.Version < 0 {
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, nil, fmt.Errorf("decode %s: unexpected trailing JSON content (remove %s to reset workspace file tracking)", workspaceFilesLedgerName, p)
+		}
+		return nil, nil, fmt.Errorf("decode %s: unexpected trailing JSON content: %w (remove %s to reset workspace file tracking)", workspaceFilesLedgerName, err, p)
+	}
+	if ledger.Version <= 0 {
 		return nil, nil, fmt.Errorf("%s: invalid ledger version %d (remove %s to reset workspace file tracking)",
 			workspaceFilesLedgerName, ledger.Version, p)
-	}
-	if ledger.Version == 0 {
-		ledger.Version = workspaceFilesLedgerVersion
 	}
 	if ledger.Version > workspaceFilesLedgerVersion {
 		return nil, nil, fmt.Errorf("%s: unsupported ledger version %d (supported up to %d); upgrade zordon to manage this workspace's files",
 			workspaceFilesLedgerName, ledger.Version, workspaceFilesLedgerVersion)
 	}
-	if err := validateLedgerPaths(&ledger, p); err != nil {
+	if err := validateLedgerEntries(&ledger, p); err != nil {
 		return nil, nil, err
 	}
 	for i := range ledger.Merges {
-		ledger.Merges[i].Owned = zdoc.MergeLeafValues(ledger.Merges[i].Owned)
+		ledger.Merges[i].Owned = zdoc.MergeLeafValuesForFormat(ledger.Merges[i].Owned, ledger.Merges[i].Format)
 	}
 	return &ledger, b, nil
 }
 
-func validateLedgerPaths(ledger *workspaceFilesLedger, ledgerPath string) error {
-	check := func(kind, raw string) error {
+func validateLedgerEntries(ledger *workspaceFilesLedger, ledgerPath string) error {
+	checkPath := func(kind, raw string) error {
 		if !filepath.IsLocal(raw) || filepath.Clean(raw) == "." {
 			return fmt.Errorf("%s: invalid %s path %q (remove %s to reset workspace file tracking)",
 				workspaceFilesLedgerName, kind, raw, ledgerPath)
 		}
 		return nil
 	}
+	checkFormat := func(kind string, f zdoc.Format) error {
+		switch f {
+		case zdoc.FormatJSON, zdoc.FormatYAML, zdoc.FormatTOML:
+			return nil
+		default:
+			return fmt.Errorf("%s: invalid %s format %q (remove %s to reset workspace file tracking)",
+				workspaceFilesLedgerName, kind, f, ledgerPath)
+		}
+	}
 	for _, e := range ledger.Creates {
-		if err := check("create", e.Path); err != nil {
+		if err := checkPath("create", e.Path); err != nil {
 			return err
 		}
 	}
 	for _, e := range ledger.Regions {
-		if err := check("region", e.Path); err != nil {
+		if err := checkPath("region", e.Path); err != nil {
 			return err
+		}
+		if strings.ContainsAny(e.Marker, "\r\n") {
+			return fmt.Errorf("%s: invalid region marker %q (remove %s to reset workspace file tracking)",
+				workspaceFilesLedgerName, e.Marker, ledgerPath)
+		}
+		if e.Comment != "" && strings.ContainsAny(e.Comment, " \t\r\n") {
+			return fmt.Errorf("%s: invalid region comment %q (remove %s to reset workspace file tracking)",
+				workspaceFilesLedgerName, e.Comment, ledgerPath)
 		}
 	}
 	for _, e := range ledger.Merges {
-		if err := check("merge", e.Path); err != nil {
+		if err := checkPath("merge", e.Path); err != nil {
+			return err
+		}
+		if err := checkFormat("merge", e.Format); err != nil {
+			return err
+		}
+	}
+	for _, e := range ledger.JQs {
+		if err := checkPath("jq", e.Path); err != nil {
+			return err
+		}
+		if err := checkFormat("jq", e.Format); err != nil {
 			return err
 		}
 	}
 	for _, d := range ledger.CreatedDirs {
-		if err := check("created_dir", d); err != nil {
+		if err := checkPath("created_dir", d); err != nil {
 			return err
 		}
 	}
@@ -163,7 +208,7 @@ func writeWorkspaceFilesLedger(stateDir string, ledger *workspaceFilesLedger) er
 }
 
 func (l *workspaceFilesLedger) isEmpty() bool {
-	return len(l.Creates) == 0 && len(l.Regions) == 0 && len(l.Merges) == 0 && len(l.CreatedDirs) == 0
+	return len(l.Creates) == 0 && len(l.Regions) == 0 && len(l.Merges) == 0 && len(l.JQs) == 0 && len(l.CreatedDirs) == 0
 }
 
 func (l *workspaceFilesLedger) clone() *workspaceFilesLedger {
@@ -175,10 +220,11 @@ func (l *workspaceFilesLedger) clone() *workspaceFilesLedger {
 		Creates:     slices.Clone(l.Creates),
 		Regions:     slices.Clone(l.Regions),
 		Merges:      make([]ledgerMergeEntry, len(l.Merges)),
+		JQs:         slices.Clone(l.JQs),
 		CreatedDirs: slices.Clone(l.CreatedDirs),
 	}
 	for i, m := range l.Merges {
-		m.Owned = zdoc.MergeLeafValues(m.Owned)
+		m.Owned = zdoc.MergeLeafValuesForFormat(m.Owned, m.Format)
 		out.Merges[i] = m
 	}
 	return out
@@ -218,7 +264,7 @@ func (l *workspaceFilesLedger) ownedDirsMap() map[string]bool {
 	return out
 }
 
-func (l *workspaceFilesLedger) replacePaths(oldPaths []string, relPath string, creates []ledgerCreateEntry, regions []ledgerRegionEntry, merges []ledgerMergeEntry) {
+func (l *workspaceFilesLedger) replacePaths(oldPaths []string, relPath string, creates []ledgerCreateEntry, regions []ledgerRegionEntry, merges []ledgerMergeEntry, jqs []ledgerJQEntry) {
 	evict := make(map[string]bool, len(oldPaths)+1)
 	evict[relPath] = true
 	for _, p := range oldPaths {
@@ -229,16 +275,18 @@ func (l *workspaceFilesLedger) replacePaths(oldPaths []string, relPath string, c
 	l.Creates = slices.DeleteFunc(l.Creates, func(e ledgerCreateEntry) bool { return evict[e.Path] })
 	l.Regions = slices.DeleteFunc(l.Regions, func(e ledgerRegionEntry) bool { return evict[e.Path] })
 	l.Merges = slices.DeleteFunc(l.Merges, func(e ledgerMergeEntry) bool { return evict[e.Path] })
+	l.JQs = slices.DeleteFunc(l.JQs, func(e ledgerJQEntry) bool { return evict[e.Path] })
 	l.Creates = append(l.Creates, creates...)
 	l.Regions = append(l.Regions, regions...)
 	l.Merges = append(l.Merges, merges...)
+	l.JQs = append(l.JQs, jqs...)
 }
 
 // pruneOrphanCreatedDirs tries to remove any empty tracked directories that no
-// longer have tracked files beneath them, and drops any remaining such
-// directories (which now hold user content) from CreatedDirs so the ledger can
-// reach an empty state cleanly without deadlocking.
-func (l *workspaceFilesLedger) pruneOrphanCreatedDirs(wsDir string) {
+// longer have tracked files beneath them (respecting workspace deny rules and
+// never pruning still-referenced parent directories), and drops all unreferenced
+// directories from CreatedDirs so the ledger can reach an empty state cleanly.
+func (l *workspaceFilesLedger) pruneOrphanCreatedDirs(wsDir string, builder zfs.PathBuilder) {
 	if len(l.CreatedDirs) == 0 {
 		return
 	}
@@ -263,6 +311,9 @@ func (l *workspaceFilesLedger) pruneOrphanCreatedDirs(wsDir string) {
 	for _, e := range l.Merges {
 		markAncestors(e.Path)
 	}
+	for _, e := range l.JQs {
+		markAncestors(e.Path)
+	}
 
 	// Process unreferenced dirs deepest-first so child dirs are pruned before parents.
 	var orphans []string
@@ -281,9 +332,19 @@ func (l *workspaceFilesLedger) pruneOrphanCreatedDirs(wsDir string) {
 		}
 		return strings.Compare(b, a)
 	})
-	owned := l.ownedDirsMap()
+	// Build owned strictly from unreferenced orphans allowed by builder so we
+	// never prune still-referenced parent directories or newly protected trees.
+	owned := make(map[string]bool, len(orphans))
 	for _, d := range orphans {
-		if wsDir != "" {
+		if builder.Base() != "" {
+			if _, err := builder.Build(d); err != nil {
+				continue
+			}
+		}
+		owned[d] = true
+	}
+	for _, d := range orphans {
+		if wsDir != "" && owned[d] {
 			full := filepath.Join(wsDir, filepath.FromSlash(d))
 			if pruned, err := zfs.PruneOwnedEmptyParents(wsDir, full, owned); err == nil {
 				for _, p := range pruned {
@@ -304,6 +365,9 @@ func (l *workspaceFilesLedger) sort() {
 		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Marker, b.Marker), strings.Compare(a.Owner, b.Owner))
 	})
 	slices.SortFunc(l.Merges, func(a, b ledgerMergeEntry) int {
+		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Owner, b.Owner))
+	})
+	slices.SortFunc(l.JQs, func(a, b ledgerJQEntry) int {
 		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Owner, b.Owner))
 	})
 	slices.Sort(l.CreatedDirs)

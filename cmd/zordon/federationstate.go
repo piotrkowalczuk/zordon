@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/buildquota"
@@ -193,12 +194,20 @@ func parseLockSourcePins(raw []byte, filename string) ([]alphasfile.LockPin, boo
 		var ref, commit string
 		if attr, ok := blk.Body.Attributes["ref"]; ok {
 			if v, d := attr.Expr.Value(nil); !d.HasErrors() && !v.IsNull() {
-				ref = v.AsString()
+				s, ok := ctyScalarToString(v)
+				if !ok {
+					return nil, false
+				}
+				ref = s
 			}
 		}
 		if attr, ok := blk.Body.Attributes["commit"]; ok {
 			if v, d := attr.Expr.Value(nil); !d.HasErrors() && !v.IsNull() {
-				commit = v.AsString()
+				s, ok := ctyScalarToString(v)
+				if !ok {
+					return nil, false
+				}
+				commit = s
 			}
 		}
 		out = append(out, alphasfile.LockPin{Repo: blk.Labels[0], Ref: ref, Commit: commit})
@@ -213,6 +222,25 @@ func parseLockSourcePins(raw []byte, filename string) ([]alphasfile.LockPin, boo
 		return strings.Compare(a.Commit, b.Commit)
 	})
 	return out, true
+}
+
+func ctyScalarToString(v cty.Value) (string, bool) {
+	if !v.IsKnown() || v.IsNull() {
+		return "", false
+	}
+	switch v.Type() {
+	case cty.String:
+		return v.AsString(), true
+	case cty.Number:
+		return v.AsBigFloat().Text('f', -1), true
+	case cty.Bool:
+		if v.True() {
+			return "true", true
+		}
+		return "false", true
+	default:
+		return "", false
+	}
 }
 
 // adoptedBlock rebuilds the BlockComputedState of a running alpha from the

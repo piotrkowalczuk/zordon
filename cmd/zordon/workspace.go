@@ -83,7 +83,10 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 		return err
 	}
 	af := ws.Project().Alphasfile()
-	tree, err := loadWorkspaceTree(af, zordonHome, kc, false)
+	// Prevalidate manifest, workspace files, and checkout plan with
+	// ReadOnlyLock BEFORE creating directories or mutating zordon.lock so a
+	// failed create leaves neither a stray workspaces/ dir nor a mutated lock.
+	tree, err := loadWorkspaceTree(af, zordonHome, kc, true)
 	if err != nil {
 		return err
 	}
@@ -101,13 +104,26 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	if err != nil {
 		return err
 	}
+	if _, err := PlanWorkspaceChanges(spec, inv, protected); err != nil {
+		return err
+	}
 
 	if err := ws.Create(); err != nil {
 		return err
 	}
 	log.Info("zordon", "created workspace %q", name.Name())
 
+	var unlockWS zlock.UnlockFunc
+	releaseLock := func() {
+		if unlockWS != nil {
+			unlockWS()
+			unlockWS = nil
+		}
+	}
+	defer releaseLock()
+
 	rollback := func(attempted []checkoutItem) {
+		releaseLock()
 		cleanupWorktrees(ctx, log, attempted)
 		if rmErr := ws.Remove(); rmErr != nil {
 			log.Warn("zordon", "rollback workspace %q failed: %v", name.Name(), rmErr)
@@ -117,7 +133,8 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	// Generated files land BEFORE the checkouts: an agent or a dev container
 	// reads them the moment the directory exists, and while src/ is still
 	// absent nothing can accidentally be written into a service's git tree.
-	var unlockWS zlock.UnlockFunc
+	// Hold zordon.lock across both file execution and service checkouts so
+	// concurrent `workspace rm` or `workspace apply` cannot race mid-create.
 	if kc.IsSet() {
 		var lockErr error
 		unlockWS, lockErr = kc.ForWorkspace(inv.StateDir).TryLockZordon()
@@ -129,9 +146,6 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	filePlan, execErr := PlanWorkspaceChanges(spec, inv, protected)
 	if execErr == nil {
 		execErr = ExecuteWorkspacePlan(filePlan, log, out, false)
-	}
-	if unlockWS != nil {
-		unlockWS()
 	}
 	if execErr != nil {
 		rollback(nil)
@@ -147,6 +161,10 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 		}
 	} else if attempted, _, err := executeCheckoutPlan(ctx, log, checkoutItems); err != nil {
 		rollback(attempted)
+		return err
+	}
+	if _, err := loadWorkspaceTree(af, zordonHome, kc, false); err != nil {
+		rollback(checkoutItems)
 		return err
 	}
 	fmt.Fprintf(out, "workspace ready. Bring it up with:\n  cd %s && zordon start\n", ws.Dir())
@@ -195,6 +213,9 @@ func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.Workspac
 		}
 		if dir.Missing() {
 			return fmt.Errorf("no such workspace %q; create it with: zordon workspace create %s", ws.Name().Name(), ws.Name().Name())
+		}
+		if err := verifyWorkspaceDirExactCase(ws); err != nil {
+			return err
 		}
 	}
 	spec, plan, err := applyWorkspaceWithOptions(log, out, ws, dryRun, showDiff, force, zordonHome, kc)
@@ -322,6 +343,9 @@ func runWorkspaceRm(log *zlog.Logger, args []string, force bool, kc zlock.Global
 	if dir.Missing() {
 		return fmt.Errorf("no such workspace %q", name.Name())
 	}
+	if err := verifyWorkspaceDirExactCase(ws); err != nil {
+		return err
+	}
 	inv, err := ws.Invocation()
 	if err != nil {
 		return err
@@ -338,12 +362,42 @@ func runWorkspaceRm(log *zlog.Logger, args []string, force bool, kc zlock.Global
 		}
 		log.Warn("zordon", "removing workspace %q while its alpha is still running (--force)", name.Name())
 	}
+	if kc.IsSet() {
+		unlock, lockErr := kc.ForWorkspace(inv.StateDir).TryLockZordon()
+		if lockErr != nil {
+			if !force {
+				return fmt.Errorf("workspace %q is currently locked by another zordon operation (%w); wait for it to finish or pass --force", name.Name(), lockErr)
+			}
+			log.Warn("zordon", "removing workspace %q while locked by another zordon operation (--force): %v", name.Name(), lockErr)
+		} else {
+			unlock()
+		}
+	}
 	if err := ws.Remove(); err != nil {
 		return err
 	}
 	log.Info("zordon", "removed %s", dir.String())
 	log.Info("zordon", "note: run `git worktree prune` in affected primaries to drop stale registrations")
 	return nil
+}
+
+func verifyWorkspaceDirExactCase(ws invocation.Workspace) error {
+	entries, err := zfs.ReadDir(ws.Project().WorkspacesDir())
+	if err != nil {
+		return nil
+	}
+	want := ws.Name().Name()
+	for _, e := range entries {
+		if e.Name() == want {
+			return nil
+		}
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), want) {
+			return fmt.Errorf("workspace %q does not match on-disk directory %q; pass --workspace=%s", want, e.Name(), e.Name())
+		}
+	}
+	return fmt.Errorf("no such workspace %q; create it with: zordon workspace create %s", want, want)
 }
 
 func workspaceAlphaRunning(inv *invocation.InvocationState, kc zlock.GlobalKeychain) (bool, error) {
