@@ -13,7 +13,7 @@ import type {
   ZordonWorkspace,
 } from '../types'
 
-export const PLUGIN_VERSION = '0.31.1'
+export const PLUGIN_VERSION = '0.32.0'
 
 export type Semver = {
   major: number
