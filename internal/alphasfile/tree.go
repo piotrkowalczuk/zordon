@@ -547,7 +547,7 @@ func (t *Tree) loadWorkspaceImports(entry *treeFile) error {
 			keyword:  "workspace import",
 			alias:    wi.alias,
 		}
-		res, err := t.src.resolve(entry, synImp)
+		res, err := t.src.resolveWorkspace(entry, synImp)
 		if err != nil {
 			return err
 		}

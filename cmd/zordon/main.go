@@ -240,17 +240,19 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 		// No Exec: bare `zordon workspace` prints help listing the subcommands.
 	}
 	wsCreateFlags := ff.NewFlagSet("create").SetParent(wsFlags)
+	var wsCreatePull wsPullFlag
+	wsCreateFlags.ValueLong("pull", &wsCreatePull, "move remote workspace-imported repositories to the newest commit of their ref and lock there (bare --pull or --pull=pkg)")
 	wsCreateCmd := &ff.Command{
 		Name:      "create",
-		Usage:     "zordon workspace create <name> [service[@rev] ...]",
+		Usage:     "zordon workspace create [--pull[=pkg]] <name> [service[@rev] ...]",
 		ShortHelp: "create a workspace and check out its workspaceable services",
-		Flags:     wsCreateFlags,
+		Flags:     withoutEnvFlags(wsCreateFlags, "pull"),
 		Exec: func(ctx context.Context, args []string) error {
 			zordonHome, kc, err := homeAndKeychain()
 			if err != nil {
 				return err
 			}
-			return runWorkspaceCreate(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, args, zordonHome, kc)
+			return runWorkspaceCreate(ctx, zlog.New(stdio.Stderr, *agent), stdio.Stdout, args, wsCreatePull.pkg, zordonHome, kc)
 		},
 	}
 	wsListFlags := ff.NewFlagSet("list").SetParent(wsFlags)
@@ -354,11 +356,13 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 	wsApplyDryRun := wsApplyFlags.BoolLong("dry-run", "show planned workspace file changes without writing or deleting anything")
 	wsApplyDiff := wsApplyFlags.BoolLong("diff", "print unified diffs of planned file changes")
 	wsApplyForce := wsApplyFlags.Bool('f', "force", "overwrite pre-existing unmanaged files declared by workspace imports")
+	var wsApplyPull wsPullFlag
+	wsApplyFlags.ValueLong("pull", &wsApplyPull, "move remote workspace-imported repositories to the newest commit of their ref and lock there (bare --pull or --pull=pkg)")
 	wsApplyCmd := &ff.Command{
 		Name:      "apply",
-		Usage:     "zordon workspace apply [--workspace <name>] [--dry-run] [--diff] [--force]",
+		Usage:     "zordon workspace apply [--workspace <name>] [--dry-run] [--diff] [--force] [--pull[=pkg]]",
 		ShortHelp: "write the declared workspace files into an existing workspace",
-		Flags:     withoutEnvFlags(wsApplyFlags, "workspace", "dry-run", "diff", "force"),
+		Flags:     withoutEnvFlags(wsApplyFlags, "workspace", "dry-run", "diff", "force", "pull"),
 		Exec: func(ctx context.Context, args []string) error {
 			if len(args) > 0 {
 				return fmt.Errorf("unexpected argument %q; pass --workspace=%s", args[0], args[0])
@@ -367,7 +371,7 @@ func buildRootCommand(stdio commandIO) (*ff.Command, *bool) {
 			if err != nil {
 				return err
 			}
-			return runWorkspaceApply(zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsApplyWorkspace, *wsApplyDryRun, *wsApplyDiff, *wsApplyForce, zordonHome, kc)
+			return runWorkspaceApply(zlog.New(stdio.Stderr, *agent), stdio.Stdout, wsApplyWorkspace, *wsApplyDryRun, *wsApplyDiff, *wsApplyForce, wsApplyPull.pkg, zordonHome, kc)
 		},
 	}
 	wsServiceCmd.Subcommands = []*ff.Command{wsServiceAddCmd, wsServiceRmCmd}

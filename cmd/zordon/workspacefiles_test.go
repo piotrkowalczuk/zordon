@@ -987,7 +987,7 @@ workspace {
 	kc := zlock.NewGlobalKeychain(home)
 
 	var dryOut strings.Builder
-	if err := runWorkspaceApply(discardLogger(), &dryOut, ws.Name(), true, true, false, home, kc); err != nil {
+	if err := runWorkspaceApply(discardLogger(), &dryOut, ws.Name(), true, true, false, false, home, kc); err != nil {
 		t.Fatalf("runWorkspaceApply --dry-run: %v", err)
 	}
 	if !strings.Contains(dryOut.String(), "[dry-run] region CLAUDE.md") {
@@ -998,7 +998,7 @@ workspace {
 	}
 
 	var applyOut strings.Builder
-	if err := runWorkspaceApply(discardLogger(), &applyOut, ws.Name(), false, false, false, home, kc); err != nil {
+	if err := runWorkspaceApply(discardLogger(), &applyOut, ws.Name(), false, false, false, false, home, kc); err != nil {
 		t.Fatalf("runWorkspaceApply: %v", err)
 	}
 	got := readBack(t, filepath.Join(ws.Dir(), "CLAUDE.md"))
@@ -1141,7 +1141,7 @@ workspace {
 		t.Fatalf("LockAlpha: %v", err)
 	}
 	t.Chdir(root)
-	if _, _, err := applyWorkspaceWithOptions(discardLogger(), io.Discard, ws, false, false, false, home, kc); err != nil {
+	if _, _, err := applyWorkspaceWithOptions(discardLogger(), io.Discard, ws, false, false, false, false, home, kc); err != nil {
 		unlockAlpha()
 		t.Fatalf("applyWorkspaceWithOptions blocked by alpha.lock: %v", err)
 	}
@@ -1154,7 +1154,7 @@ workspace {
 	}
 	defer unlockZordon()
 
-	_, _, err = applyWorkspaceWithOptions(discardLogger(), io.Discard, ws, false, false, false, home, kc)
+	_, _, err = applyWorkspaceWithOptions(discardLogger(), io.Discard, ws, false, false, false, false, home, kc)
 	if !errors.Is(err, zlock.ErrLocked) {
 		t.Fatalf("applyWorkspaceWithOptions while zordon.lock held = %v, want ErrLocked", err)
 	}
@@ -1187,7 +1187,7 @@ service "go" "app" {
 	}
 
 	// workspace apply and plan must still fail naming the missing fragment.
-	if err := runWorkspaceApply(discardLogger(), io.Discard, ws.Name(), false, false, false, home, kc); err == nil || !strings.Contains(err.Error(), "does_not_exist") {
+	if err := runWorkspaceApply(discardLogger(), io.Discard, ws.Name(), false, false, false, false, home, kc); err == nil || !strings.Contains(err.Error(), "does_not_exist") {
 		t.Fatalf("runWorkspaceApply = %v, want missing fragment error", err)
 	}
 	var planBuf strings.Builder
@@ -1441,7 +1441,7 @@ workspace {
 	kc := zlock.NewGlobalKeychain(home)
 
 	var out strings.Builder
-	if _, _, err := applyWorkspaceWithOptions(discardLogger(), &out, ws, true, true, false, home, kc); err != nil {
+	if _, _, err := applyWorkspaceWithOptions(discardLogger(), &out, ws, true, true, false, false, home, kc); err != nil {
 		t.Fatalf("dry-run applyWorkspaceWithOptions: %v", err)
 	}
 	if !strings.Contains(out.String(), "[dry-run] create DOC.md") {
@@ -2290,7 +2290,7 @@ workspace {
 
 	kc := zlock.NewGlobalKeychain(home)
 	var out1 bytes.Buffer
-	if err := runWorkspaceApply(discardLogger(), &out1, invocation.WorkspaceName{}, false, false, false, home, kc); err != nil {
+	if err := runWorkspaceApply(discardLogger(), &out1, invocation.WorkspaceName{}, false, false, false, false, home, kc); err != nil {
 		t.Fatalf("first runWorkspaceApply: %v", err)
 	}
 	// Manually remove the created file, then clear workspace {}.
@@ -2300,7 +2300,7 @@ workspace {
 	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
 
 	var out2 bytes.Buffer
-	if err := runWorkspaceApply(discardLogger(), &out2, invocation.WorkspaceName{}, false, false, false, home, kc); err != nil {
+	if err := runWorkspaceApply(discardLogger(), &out2, invocation.WorkspaceName{}, false, false, false, false, home, kc); err != nil {
 		t.Fatalf("second runWorkspaceApply: %v", err)
 	}
 	got := out2.String()
@@ -2811,6 +2811,151 @@ func TestPlanWorkspaceChanges_wave2Hardening(t *testing.T) {
 			t.Error("protected dir 'svc/empty' was pruned")
 		}
 	})
+}
+
+func TestRunWorkspaceApply_pullUpdatesWorkspaceRepoOnly(t *testing.T) {
+	tmp := t.TempDir()
+	stackUpstream := filepath.Join(tmp, "stack-repo")
+	wsUpstream := filepath.Join(tmp, "ws-repo")
+	proj := filepath.Join(tmp, "proj")
+	home := t.TempDir()
+
+	mustWrite(t, filepath.Join(stackUpstream, "mod", invocation.AlphasfileName), `
+package "mod" {
+  component "c" {
+    service "go" "svc" {
+      package = "example.com/svc@v0.0.0"
+    }
+  }
+}
+`)
+	gitRun(t, stackUpstream, "init", "-q", "-b", "main")
+	gitRun(t, stackUpstream, "add", "-A")
+	gitRun(t, stackUpstream, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "stack v1")
+	stackC1 := strings.TrimSpace(gitOutput(t, stackUpstream, "rev-parse", "HEAD"))
+
+	mustWrite(t, filepath.Join(stackUpstream, "mod", invocation.AlphasfileName), `
+package "mod" {
+  component "c" {
+    service "go" "svc" {
+      package = "example.com/svc@v0.0.1"
+    }
+  }
+}
+`)
+	gitRun(t, stackUpstream, "add", "-A")
+	gitRun(t, stackUpstream, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "stack v2")
+	stackC2 := strings.TrimSpace(gitOutput(t, stackUpstream, "rev-parse", "HEAD"))
+
+	mustWrite(t, filepath.Join(wsUpstream, "agentic", invocation.AlphasfileName), `
+workspace "agentic" {
+  file "doc" {
+    path = "DOC.md"
+    create { body = "v1\n" }
+  }
+}
+`)
+	gitRun(t, wsUpstream, "init", "-q", "-b", "main")
+	gitRun(t, wsUpstream, "add", "-A")
+	gitRun(t, wsUpstream, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "ws v1")
+	wsC1 := strings.TrimSpace(gitOutput(t, wsUpstream, "rev-parse", "HEAD"))
+
+	mustWrite(t, filepath.Join(wsUpstream, "agentic", invocation.AlphasfileName), `
+workspace "agentic" {
+  file "doc" {
+    path = "DOC.md"
+    create { body = "v2\n" }
+  }
+}
+`)
+	gitRun(t, wsUpstream, "add", "-A")
+	gitRun(t, wsUpstream, "-c", "user.email=a@b", "-c", "user.name=z", "commit", "-q", "-m", "ws v2")
+	wsC2 := strings.TrimSpace(gitOutput(t, wsUpstream, "rev-parse", "HEAD"))
+
+	const stackRepo = "github.com/acme/apply-pull-stack"
+	const wsRepo = "github.com/acme/apply-pull-ws"
+	t.Setenv("GIT_CONFIG_COUNT", "2")
+	t.Setenv("GIT_CONFIG_KEY_0", "url.file://"+stackUpstream+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://"+stackRepo+".git")
+	t.Setenv("GIT_CONFIG_KEY_1", "url.file://"+wsUpstream+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_1", "https://"+wsRepo+".git")
+
+	mustWrite(t, filepath.Join(proj, invocation.AlphasfileName), `
+require "`+stackRepo+`" { ref = "main" }
+require "`+wsRepo+`" { ref = "main" }
+
+import "`+stackRepo+`/mod" {}
+
+workspace {
+  import "`+wsRepo+`/agentic" {}
+}
+`)
+	lockPath := filepath.Join(proj, alphasfile.LockFileName)
+	initialLock := `
+repo "` + stackRepo + `" {
+  ref    = "main"
+  commit = "` + stackC1 + `"
+}
+
+repo "` + wsRepo + `" {
+  ref    = "main"
+  commit = "` + wsC1 + `"
+}
+`
+	mustWrite(t, lockPath, initialLock)
+
+	ws := invocation.NewProject(proj).Workspace(mustWorkspaceName(t, "feat"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("ws.Create: %v", err)
+	}
+	t.Chdir(proj)
+	kc := zlock.NewGlobalKeychain(home)
+
+	// First apply without --pull uses locked C1.
+	var out1 strings.Builder
+	if err := runWorkspaceApply(discardLogger(), &out1, ws.Name(), false, false, false, false, home, kc); err != nil {
+		t.Fatalf("initial runWorkspaceApply: %v", err)
+	}
+	if got := readBack(t, filepath.Join(ws.Dir(), "DOC.md")); got != "v1\n" {
+		t.Fatalf("DOC.md after initial apply = %q, want 'v1\\n'", got)
+	}
+
+	// apply --pull --dry-run --diff previews C2 diff + lock move without mutating disk or zordon.lock.
+	var dryOut strings.Builder
+	if err := runWorkspaceApply(discardLogger(), &dryOut, ws.Name(), true, true, false, true, home, kc); err != nil {
+		t.Fatalf("dry-run apply --pull: %v", err)
+	}
+	dryText := dryOut.String()
+	for _, want := range []string{"[dry-run] " + wsRepo + "@main:", "->", "+v2"} {
+		if !strings.Contains(dryText, want) {
+			t.Errorf("dry-run --pull output missing %q:\n%s", want, dryText)
+		}
+	}
+	if got := readBack(t, filepath.Join(ws.Dir(), "DOC.md")); got != "v1\n" {
+		t.Fatalf("dry-run mutated DOC.md to %q", got)
+	}
+	if lock := readBack(t, lockPath); lock != initialLock {
+		t.Fatalf("dry-run mutated zordon.lock:\n%s", lock)
+	}
+
+	// Real apply --pull advances ONLY wsRepo to C2, keeps stackRepo at C1, writes v2, and prints lock change.
+	var pullOut strings.Builder
+	if err := runWorkspaceApply(discardLogger(), &pullOut, ws.Name(), false, false, false, true, home, kc); err != nil {
+		t.Fatalf("apply --pull: %v", err)
+	}
+	if got := readBack(t, filepath.Join(ws.Dir(), "DOC.md")); got != "v2\n" {
+		t.Fatalf("DOC.md after apply --pull = %q, want 'v2\\n'", got)
+	}
+	afterLock := readBack(t, lockPath)
+	if !strings.Contains(afterLock, wsC2) {
+		t.Fatalf("zordon.lock missing wsRepo C2 (%s):\n%s", wsC2, afterLock)
+	}
+	if !strings.Contains(afterLock, stackC1) || strings.Contains(afterLock, stackC2) {
+		t.Fatalf("zordon.lock bumped stackRepo (want %s, not %s):\n%s", stackC1, stackC2, afterLock)
+	}
+	if !strings.Contains(pullOut.String(), wsRepo+"@main:") || !strings.Contains(pullOut.String(), "->") {
+		t.Errorf("apply --pull output missing lock change:\n%s", pullOut.String())
+	}
 }
 
 func discardLogger() *zlog.Logger { return zlog.New(io.Discard, false) }

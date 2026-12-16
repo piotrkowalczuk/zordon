@@ -560,6 +560,15 @@ workspace {
 	if got := readBack(t, filepath.Join(ws.Dir(), "DOC.md")); got != "managed\n" {
 		t.Fatalf("DOC.md after apply --force = %q, want 'managed\\n'", got)
 	}
+
+	// MCP workspace apply --pull=pkg --dry-run is accepted and succeeds cleanly.
+	res, _, err = runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "workspace", []string{"apply", "--workspace", "feature", "--pull=pkg", "--dry-run"})
+	if err != nil {
+		t.Fatalf("runCommandTool --pull=pkg protocol error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("workspace apply --pull=pkg --dry-run failed: %s", mcpResultText(res))
+	}
 }
 
 func mcpResultText(res *mcp.CallToolResult) string {

@@ -68,6 +68,10 @@ type LoadOptions struct {
 	// like start/status), while already-pinned workspace-only repos in
 	// zordon.lock are still marked used so rewriting the lock never prunes them.
 	LoadWorkspaceImports bool
+	// UpdateWorkspaceImports re-resolves remote repositories imported inside
+	// workspace {} to the newest commit of their required ref (advancing their
+	// lock entries) without bumping unrelated stack-only package pins.
+	UpdateWorkspaceImports bool
 	// ReadOnlyLock reads existing pins from LockPath as normal, but never
 	// creates or rewrites zordon.lock (used by --dry-run previews).
 	ReadOnlyLock bool
@@ -155,6 +159,7 @@ func (r resolved) describeTarget() string {
 type importSource interface {
 	visit(f *treeFile) error
 	resolve(importer *treeFile, imp *importBlock) (resolved, error)
+	resolveWorkspace(importer *treeFile, imp *importBlock) (resolved, error)
 	modRootFor(dir string) (string, error)
 	shouldLoadWorkspaceImports() bool
 	preserveWorkspaceLocks(entry *treeFile)
@@ -304,16 +309,24 @@ func (s *identitySource) preserveWorkspaceLocks(entry *treeFile) {
 }
 
 func (s *identitySource) resolve(importer *treeFile, imp *importBlock) (resolved, error) {
+	return s.resolveWith(importer, imp, false)
+}
+
+func (s *identitySource) resolveWorkspace(importer *treeFile, imp *importBlock) (resolved, error) {
+	return s.resolveWith(importer, imp, s.opts.UpdateWorkspaceImports)
+}
+
+func (s *identitySource) resolveWith(importer *treeFile, imp *importBlock, forceUpdate bool) (resolved, error) {
 	if imp.Git != nil {
 		return resolved{}, fmt.Errorf("%s: %s %q: remote imports (git {}) are not supported yet; name the repository in the path instead, such as github.com/owner/repo/dir, and pin it with require", imp.DefRange, imp.keyword, imp.Path)
 	}
 	if isLocalPath(imp.Path) {
 		return s.resolveLocal(importer, imp)
 	}
-	return s.resolveRemote(importer, imp, imp.Path)
+	return s.resolveRemote(importer, imp, imp.Path, forceUpdate)
 }
 
-func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, rawPath string) (resolved, error) {
+func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, rawPath string, forceUpdate bool) (resolved, error) {
 	parsed, err := zgit.ParseIdentity(rawPath)
 	if err != nil {
 		return resolved{}, fmt.Errorf("%s: %s %q is neither a local path (those start with ./, ../, / or ~/) nor a remote identity such as github.com/owner/repo/dir: %w", imp.DefRange, imp.keyword, imp.Path, err)
@@ -370,7 +383,7 @@ func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, raw
 			s.refs[reqKey] = refUse{ref: ref, at: at}
 		}
 	}
-	commit, err := s.commitFor(reqKey, repo, ref, imp)
+	commit, err := s.commitFor(reqKey, repo, ref, imp, forceUpdate)
 	if err != nil {
 		return resolved{}, err
 	}
@@ -429,7 +442,7 @@ func (s *identitySource) resolveLocal(importer *treeFile, imp *importBlock) (res
 		reqKey, _ := matchRequire(sc.reqs, own, sub)
 		entryKey, _ := matchRequire(s.entry.reqs, own, sub)
 		if (reqKey != "" && reqKey != own) || (entryKey != "" && entryKey != own) {
-			return s.resolveRemote(importer, imp, own+"/"+sub)
+			return s.resolveRemote(importer, imp, own+"/"+sub, false)
 		}
 	}
 	return resolved{
@@ -648,11 +661,12 @@ func requireMap(blocks []*requireBlock) (map[string]*parsedRequire, error) {
 	return out, nil
 }
 
-func (s *identitySource) commitFor(reqKey string, vcsRepo zgit.Repo, ref zgit.Ref, imp *importBlock) (zgit.Commit, error) {
+func (s *identitySource) commitFor(reqKey string, vcsRepo zgit.Repo, ref zgit.Ref, imp *importBlock, forceUpdate bool) (zgit.Commit, error) {
 	k := sourceKey{repo: reqKey, ref: ref}
 	fk := repoRefKey{repo: vcsRepo, ref: ref}
 	commit, locked := s.lock.repos[k]
-	if locked && (!s.updating(reqKey, vcsRepo.String()) || s.updated[k]) {
+	shouldUpdate := forceUpdate || s.updating(reqKey, vcsRepo.String())
+	if locked && (!shouldUpdate || s.updated[k]) {
 		s.lock.used[k] = true
 		return commit, nil
 	}

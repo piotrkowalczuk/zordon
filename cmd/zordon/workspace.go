@@ -54,7 +54,7 @@ func runWorkspaceList(out io.Writer) error {
 	return nil
 }
 
-func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, args []string, zordonHome string, kc zlock.GlobalKeychain) error {
+func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, args []string, pull bool, zordonHome string, kc zlock.GlobalKeychain) error {
 	if len(args) < 1 {
 		return errors.New("usage: zordon workspace create <name> [service[@rev] ...]")
 	}
@@ -86,7 +86,7 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	// Prevalidate manifest, workspace files, and checkout plan with
 	// ReadOnlyLock BEFORE creating directories or mutating zordon.lock so a
 	// failed create leaves neither a stray workspaces/ dir nor a mutated lock.
-	tree, err := loadWorkspaceTree(af, zordonHome, kc, true)
+	tree, err := loadWorkspaceTree(af, zordonHome, kc, true, pull)
 	if err != nil {
 		return err
 	}
@@ -163,9 +163,16 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 		rollback(attempted)
 		return err
 	}
-	if _, err := loadWorkspaceTree(af, zordonHome, kc, false); err != nil {
-		rollback(checkoutItems)
-		return err
+	if len(tree.LockChanges()) > 0 {
+		lockedTree, err := loadWorkspaceTree(af, zordonHome, kc, false, pull)
+		if err != nil {
+			rollback(checkoutItems)
+			return err
+		}
+		if changes := lockedTree.LockChanges(); len(changes) > 0 {
+			formatWorkspaceLockChanges(out, changes, false)
+			logLockChanges(log, changes)
+		}
 	}
 	fmt.Fprintf(out, "workspace ready. Bring it up with:\n  cd %s && zordon start\n", ws.Dir())
 	return nil
@@ -197,7 +204,7 @@ func applyTarget(flag invocation.WorkspaceName, cwd string) (invocation.Workspac
 // runWorkspaceApply re-renders the declared files for an existing workspace.
 // It is also the only way the project root ("main") ever gets them: main is
 // never created, so it has no create step to hang them off.
-func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.WorkspaceName, dryRun, showDiff, force bool, zordonHome string, kc zlock.GlobalKeychain) error {
+func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.WorkspaceName, dryRun, showDiff, force, pull bool, zordonHome string, kc zlock.GlobalKeychain) error {
 	cwd, err := zfs.Getwd()
 	if err != nil {
 		return err
@@ -218,7 +225,7 @@ func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.Workspac
 			return err
 		}
 	}
-	spec, plan, err := applyWorkspaceWithOptions(log, out, ws, dryRun, showDiff, force, zordonHome, kc)
+	spec, plan, err := applyWorkspaceWithOptions(log, out, ws, dryRun, showDiff, force, pull, zordonHome, kc)
 	if err != nil {
 		return err
 	}
@@ -241,11 +248,11 @@ func renderWorkspaceFor(ws invocation.Workspace) (*alphasfile.WorkspaceSpec, err
 
 // applyWorkspaceTo renders and writes the declared files for ws.
 func applyWorkspaceTo(log *zlog.Logger, out io.Writer, ws invocation.Workspace, zordonHome string, kc zlock.GlobalKeychain) (*alphasfile.WorkspaceSpec, error) {
-	spec, _, err := applyWorkspaceWithOptions(log, out, ws, false, false, false, zordonHome, kc)
+	spec, _, err := applyWorkspaceWithOptions(log, out, ws, false, false, false, false, zordonHome, kc)
 	return spec, err
 }
 
-func applyWorkspaceWithOptions(log *zlog.Logger, out io.Writer, ws invocation.Workspace, dryRun, showDiff, force bool, zordonHome string, kc zlock.GlobalKeychain) (*alphasfile.WorkspaceSpec, *WorkspacePlan, error) {
+func applyWorkspaceWithOptions(log *zlog.Logger, out io.Writer, ws invocation.Workspace, dryRun, showDiff, force, pull bool, zordonHome string, kc zlock.GlobalKeychain) (*alphasfile.WorkspaceSpec, *WorkspacePlan, error) {
 	inv, err := ws.Invocation()
 	if err != nil {
 		return nil, nil, err
@@ -258,7 +265,9 @@ func applyWorkspaceWithOptions(log *zlog.Logger, out io.Writer, ws invocation.Wo
 		defer unlock()
 	}
 	af := ws.Project().Alphasfile()
-	tree, err := loadWorkspaceTree(af, zordonHome, kc, dryRun)
+	// Always prevalidate with ReadOnlyLock first so a failed plan (conflict,
+	// unmanaged file refusal, non-idempotent jq) never mutates zordon.lock.
+	tree, err := loadWorkspaceTree(af, zordonHome, kc, true, pull)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -275,22 +284,50 @@ func applyWorkspaceWithOptions(log *zlog.Logger, out io.Writer, ws invocation.Wo
 		return nil, nil, err
 	}
 	if dryRun {
+		if changes := tree.LockChanges(); len(changes) > 0 {
+			formatWorkspaceLockChanges(out, changes, true)
+		}
 		renderWorkspacePlan(plan, out, showDiff)
 		return spec, plan, nil
 	}
 	if err := ExecuteWorkspacePlan(plan, log, out, showDiff); err != nil {
 		return nil, nil, err
 	}
+	if len(tree.LockChanges()) > 0 {
+		lockedTree, err := loadWorkspaceTree(af, zordonHome, kc, false, pull)
+		if err != nil {
+			return nil, nil, err
+		}
+		if changes := lockedTree.LockChanges(); len(changes) > 0 {
+			formatWorkspaceLockChanges(out, changes, false)
+			logLockChanges(log, changes)
+		}
+	}
 	return spec, plan, nil
 }
 
-func loadWorkspaceTree(afPath, zordonHome string, kc zlock.GlobalKeychain, readOnlyLock bool) (*alphasfile.Tree, error) {
+func formatWorkspaceLockChanges(out io.Writer, changes []alphasfile.LockChange, dryRun bool) {
+	prefix := ""
+	if dryRun {
+		prefix = "[dry-run] "
+	}
+	for _, c := range changes {
+		old := c.Old
+		if old == "" {
+			old = "(new)"
+		}
+		fmt.Fprintf(out, "%s%s@%s: %s -> %s\n", prefix, c.Repo, c.Ref, shortSHA(old), shortSHA(c.New))
+	}
+}
+
+func loadWorkspaceTree(afPath, zordonHome string, kc zlock.GlobalKeychain, readOnlyLock, updateWorkspaceImports bool) (*alphasfile.Tree, error) {
 	opts, err := loadOptions(zordonHome, kc, afPath, nil)
 	if err != nil {
 		return nil, err
 	}
 	opts.LoadWorkspaceImports = true
 	opts.ReadOnlyLock = readOnlyLock
+	opts.UpdateWorkspaceImports = updateWorkspaceImports
 	return alphasfile.LoadTreeWith(afPath, opts)
 }
 

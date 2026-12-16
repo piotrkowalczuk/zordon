@@ -3255,6 +3255,183 @@ workspace {
 	}
 }
 
+func TestLoadTreeWith_updateWorkspaceImportsOnlyAdvancesWorkspaceRepos(t *testing.T) {
+	t.Run("separate stack and workspace repos", func(t *testing.T) {
+		const (
+			stackRepo = "github.com/acme/stack"
+			wsRepo    = "github.com/acme/ws"
+		)
+		stackGit := gitRepo(t, map[string]string{
+			"pkgs/db/Alphasfile": pkgDB,
+		})
+		stackC1 := gitOut(t, stackGit, "rev-parse", "HEAD")
+
+		wsGit := gitRepo(t, map[string]string{
+			"tools/kit/Alphasfile": `
+workspace "kit" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "v1" }
+  }
+}
+`,
+		})
+		wsC1 := gitOut(t, wsGit, "rev-parse", "HEAD")
+
+		dir := t.TempDir()
+		af := writeTree(t, dir, map[string]string{
+			"Alphasfile": `
+require "github.com/acme/stack" { ref = "main" }
+require "github.com/acme/ws" { ref = "main" }
+
+import "github.com/acme/stack/pkgs/db" {}
+
+workspace {
+  import "github.com/acme/ws/tools/kit" {}
+}
+`,
+		})
+
+		fetcher := newRepoFetcher(map[string]string{
+			stackRepo: stackGit,
+			wsRepo:    wsGit,
+		})
+		opts := remoteOpts(t, dir, fetcher)
+		opts.LoadWorkspaceImports = true
+
+		// Initial seed: lock both repos at C1.
+		if _, err := LoadTreeWith(af, opts); err != nil {
+			t.Fatalf("seed LoadTreeWith: %v", err)
+		}
+		lockBefore := readFile(t, filepath.Join(dir, LockFileName))
+		if !strings.Contains(lockBefore, stackC1) || !strings.Contains(lockBefore, wsC1) {
+			t.Fatalf("initial lock missing C1 pins:\n%s", lockBefore)
+		}
+
+		// Advance BOTH upstream repos to C2.
+		stackC2 := commitFile(t, stackGit, "pkgs/db/NOTE", "stack v2")
+		wsC2 := commitFile(t, wsGit, "tools/kit/Alphasfile", `
+workspace "kit" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "v2" }
+  }
+}
+`)
+
+		// 1. ReadOnlyLock=true + UpdateWorkspaceImports=true:
+		// renders C2, reports wsRepo C1 -> C2 in LockChanges, leaves zordon.lock untouched.
+		dryOpts := opts
+		dryOpts.UpdateWorkspaceImports = true
+		dryOpts.ReadOnlyLock = true
+		dryTree, err := LoadTreeWith(af, dryOpts)
+		if err != nil {
+			t.Fatalf("dry-run LoadTreeWith: %v", err)
+		}
+		spec, err := RenderWorkspaceFromTree(dryTree, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspaceFromTree: %v", err)
+		}
+		if got := onlyFile(t, spec).Body; got != "v2" {
+			t.Errorf("dry-run Body = %q, want v2", got)
+		}
+		changes := dryTree.LockChanges()
+		if len(changes) != 1 || changes[0].Repo != wsRepo || changes[0].Old != wsC1 || changes[0].New != wsC2 {
+			t.Errorf("dry-run LockChanges = %+v, want only %s %s -> %s", changes, wsRepo, wsC1, wsC2)
+		}
+		if gotLock := readFile(t, filepath.Join(dir, LockFileName)); gotLock != lockBefore {
+			t.Errorf("ReadOnlyLock modified zordon.lock:\nbefore:\n%s\nafter:\n%s", lockBefore, gotLock)
+		}
+
+		// 2. ReadOnlyLock=false + UpdateWorkspaceImports=true:
+		// advances ONLY wsRepo to C2 in zordon.lock; stackRepo stays at C1.
+		applyOpts := opts
+		applyOpts.UpdateWorkspaceImports = true
+		applyOpts.ReadOnlyLock = false
+		applyTree, err := LoadTreeWith(af, applyOpts)
+		if err != nil {
+			t.Fatalf("apply LoadTreeWith: %v", err)
+		}
+		applyChanges := applyTree.LockChanges()
+		if len(applyChanges) != 1 || applyChanges[0].Repo != wsRepo || applyChanges[0].Old != wsC1 || applyChanges[0].New != wsC2 {
+			t.Errorf("apply LockChanges = %+v, want only %s %s -> %s", applyChanges, wsRepo, wsC1, wsC2)
+		}
+		lockAfter := readFile(t, filepath.Join(dir, LockFileName))
+		if !strings.Contains(lockAfter, wsC2) || strings.Contains(lockAfter, wsC1) {
+			t.Errorf("zordon.lock did not advance wsRepo to %s:\n%s", wsC2, lockAfter)
+		}
+		if !strings.Contains(lockAfter, stackC1) || strings.Contains(lockAfter, stackC2) {
+			t.Errorf("zordon.lock unexpectedly bumped stack-only repo from %s to %s:\n%s", stackC1, stackC2, lockAfter)
+		}
+	})
+
+	t.Run("shared repo imported by both package and workspace advances cleanly", func(t *testing.T) {
+		const sharedRepo = "github.com/acme/shared"
+		sharedGit := gitRepo(t, map[string]string{
+			"mod/Alphasfile": pkgDB,
+			"mod/Alphasfile.workspace": `
+workspace "db" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "shared-v1" }
+  }
+}
+`,
+		})
+		c1 := gitOut(t, sharedGit, "rev-parse", "HEAD")
+
+		dir := t.TempDir()
+		af := writeTree(t, dir, map[string]string{
+			"Alphasfile": `
+require "github.com/acme/shared" { ref = "main" }
+
+import "github.com/acme/shared/mod" {}
+
+workspace {
+  import "github.com/acme/shared/mod" {}
+}
+`,
+		})
+		opts := remoteOpts(t, dir, newRepoFetcher(map[string]string{sharedRepo: sharedGit}))
+		opts.LoadWorkspaceImports = true
+
+		if _, err := LoadTreeWith(af, opts); err != nil {
+			t.Fatalf("seed LoadTreeWith: %v", err)
+		}
+
+		c2 := commitFile(t, sharedGit, "mod/Alphasfile.workspace", `
+workspace "db" {
+  file "doc" {
+    path = "CLAUDE.md"
+    create { body = "shared-v2" }
+  }
+}
+`)
+
+		updateOpts := opts
+		updateOpts.UpdateWorkspaceImports = true
+		tree, err := LoadTreeWith(af, updateOpts)
+		if err != nil {
+			t.Fatalf("update LoadTreeWith: %v", err)
+		}
+		spec, err := RenderWorkspaceFromTree(tree, wsFeatureInv(dir))
+		if err != nil {
+			t.Fatalf("RenderWorkspaceFromTree: %v", err)
+		}
+		if got := onlyFile(t, spec).Body; got != "shared-v2" {
+			t.Errorf("shared Body = %q, want shared-v2", got)
+		}
+		changes := tree.LockChanges()
+		if len(changes) != 1 || changes[0].Repo != sharedRepo || changes[0].Old != c1 || changes[0].New != c2 {
+			t.Errorf("shared LockChanges = %+v, want %s %s -> %s", changes, sharedRepo, c1, c2)
+		}
+		lock := readFile(t, filepath.Join(dir, LockFileName))
+		if !strings.Contains(lock, c2) || strings.Contains(lock, c1) {
+			t.Errorf("zordon.lock did not advance shared repo to %s:\n%s", c2, lock)
+		}
+	})
+}
+
 func wsFeatureInv(root string) *invocation.InvocationState {
 	return &invocation.InvocationState{
 		Dir:       filepath.Join(root, "workspaces", "feature"),
