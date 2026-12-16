@@ -6,7 +6,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
 	"github.com/piotrkowalczuk/zordon/internal/buildquota"
@@ -63,6 +68,13 @@ type FederationState struct {
 // Alphasfile, and builds its InvocationState (leaf from cwd; parents rooted at
 // their own dir).
 func NewFederationState(zordonHome string, kc zlock.GlobalKeychain) (*FederationState, error) {
+	return NewFederationStateWithOptions(zordonHome, kc, false)
+}
+
+// NewFederationStateWithOptions is NewFederationState with explicit control
+// over read-only lock loading (used by `zordon plan` so it never creates or
+// modifies zordon.lock).
+func NewFederationStateWithOptions(zordonHome string, kc zlock.GlobalKeychain, readOnlyLock bool) (*FederationState, error) {
 	chain, invFile, err := discoverChain(zordonHome)
 	if err != nil {
 		return nil, err
@@ -78,6 +90,7 @@ func NewFederationState(zordonHome string, kc zlock.GlobalKeychain) (*Federation
 		if err != nil {
 			return nil, err
 		}
+		opts.ReadOnlyLock = readOnlyLock
 		tree, err := alphasfile.LoadTreeWith(afPath, opts)
 		if err != nil {
 			return nil, err
@@ -133,17 +146,101 @@ func (f *FederationState) Pull() ([]alphasfile.LockChange, error) {
 }
 
 // ConfigHash is the level's manifest identity under parentJSON: its
-// Alphasfile bytes, which carry the repository pins, and its zordon.lock,
-// which carries the source pins, so a parent whose lock moved restarts as one
-// whose Alphasfile changed does. The start that first pins a parent's sources
-// rewrites that lock after computing this, so the parent restarts once more
-// on the start after it.
+// Alphasfile bytes plus the stack-used repository pins (Tree.Pins) and service
+// source pins from zordon.lock. Workspace-only repo pins in zordon.lock are
+// deliberately excluded so updating a workspace fragment pin never triggers
+// drift/restarts on a running stack or shared federation parent.
 func (l ChainLevel) ConfigHash(parentJSON []byte) string {
-	lock, err := zfs.Read(filepath.Join(filepath.Dir(l.afPath), alphasfile.LockFileName))
-	if err != nil {
-		lock = nil
+	lockDigest := stackLockDigest(l.tree, filepath.Join(filepath.Dir(l.afPath), alphasfile.LockFileName))
+	return invocation.ConfigHash(slices.Concat(l.Bytes(), lockDigest), parentJSON)
+}
+
+func stackLockDigest(tree *alphasfile.Tree, lockPath string) []byte {
+	var b strings.Builder
+	if tree != nil {
+		for _, p := range tree.Pins() {
+			fmt.Fprintf(&b, "repo\x00%s\x00%s\x00%s\n", p.Repo, p.Ref, p.Commit)
+		}
 	}
-	return invocation.ConfigHash(slices.Concat(l.Bytes(), lock), parentJSON)
+	raw, err := zfs.Read(lockPath)
+	if err != nil {
+		return []byte(b.String())
+	}
+	sources, ok := parseLockSourcePins(raw, lockPath)
+	if !ok {
+		b.Write(raw)
+		return []byte(b.String())
+	}
+	for _, s := range sources {
+		fmt.Fprintf(&b, "source\x00%s\x00%s\x00%s\n", s.Repo, s.Ref, s.Commit)
+	}
+	return []byte(b.String())
+}
+
+func parseLockSourcePins(raw []byte, filename string) ([]alphasfile.LockPin, bool) {
+	file, diags := hclsyntax.ParseConfig(raw, filename, hcl.InitialPos)
+	if diags.HasErrors() || file == nil {
+		return nil, false
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return nil, false
+	}
+	var out []alphasfile.LockPin
+	for _, blk := range body.Blocks {
+		if blk.Type != "source" || len(blk.Labels) != 1 {
+			continue
+		}
+		var ref, commit string
+		if attr, ok := blk.Body.Attributes["ref"]; ok {
+			if v, d := attr.Expr.Value(nil); !d.HasErrors() && !v.IsNull() {
+				s, ok := ctyScalarToString(v)
+				if !ok {
+					return nil, false
+				}
+				ref = s
+			}
+		}
+		if attr, ok := blk.Body.Attributes["commit"]; ok {
+			if v, d := attr.Expr.Value(nil); !d.HasErrors() && !v.IsNull() {
+				s, ok := ctyScalarToString(v)
+				if !ok {
+					return nil, false
+				}
+				commit = s
+			}
+		}
+		out = append(out, alphasfile.LockPin{Repo: blk.Labels[0], Ref: ref, Commit: commit})
+	}
+	slices.SortFunc(out, func(a, b alphasfile.LockPin) int {
+		if c := strings.Compare(a.Repo, b.Repo); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Ref, b.Ref); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Commit, b.Commit)
+	})
+	return out, true
+}
+
+func ctyScalarToString(v cty.Value) (string, bool) {
+	if !v.IsKnown() || v.IsNull() {
+		return "", false
+	}
+	switch v.Type() {
+	case cty.String:
+		return v.AsString(), true
+	case cty.Number:
+		return v.AsBigFloat().Text('f', -1), true
+	case cty.Bool:
+		if v.True() {
+			return "true", true
+		}
+		return "false", true
+	default:
+		return "", false
+	}
 }
 
 // adoptedBlock rebuilds the BlockComputedState of a running alpha from the

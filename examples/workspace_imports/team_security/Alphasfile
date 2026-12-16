@@ -1,0 +1,64 @@
+# Co-located package + workspace in one module directory: stack `import` loads
+# only `package "team_security"`, while `workspace { import }` loads only
+# `workspace "team_security"`.
+package "team_security" {}
+
+workspace "team_security" {
+  features = {
+    strict_agents = {
+      description = "Install hardened security/audit agents and override base reviewer"
+    }
+    hooks = {
+      description = "Add security deny rules and Bash audit hook via jq pipeline"
+    }
+  }
+
+  file "security_rules" {
+    path = "CLAUDE.md"
+    region {
+      body = fs::read("security_rules.md")
+    }
+  }
+
+  file "reviewer" {
+    enabled = features.strict_agents
+    path    = ".claude/agents/reviewer.md"
+    create {
+      body = fs::read("agents/reviewer.md")
+    }
+  }
+
+  file "security" {
+    enabled = features.strict_agents
+    path    = ".claude/agents/security.md"
+    create {
+      body = fs::read("agents/security.md")
+    }
+  }
+
+  file "audit" {
+    enabled = features.strict_agents
+    path    = ".claude/agents/audit.md"
+    create {
+      body = fs::read("agents/audit.md")
+    }
+  }
+
+  file "settings" {
+    enabled = features.hooks
+    path    = ".claude/settings.json"
+    expr    = jq::expr(fs::read("settings.jq"))
+  }
+
+  file "project_cfg" {
+    path = "project.json"
+    merge {
+      data = {
+        security = {
+          auditMode = "strict"
+          policy    = "enforce"
+        }
+      }
+    }
+  }
+}

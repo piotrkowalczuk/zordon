@@ -263,6 +263,13 @@ func annotateModules(root *rootBlock) error {
 			}
 		}
 	}
+	for _, nw := range root.NamedWorkspaces {
+		for _, fb := range nw.Files {
+			if !identNameRe.MatchString(fb.Name) {
+				return fmt.Errorf("%s: workspace %q: invalid file name %q: use letters, digits, '_' or '-' and start with a letter or digit", nw.DefRange, nw.Name, fb.Name)
+			}
+		}
+	}
 	return nil
 }
 

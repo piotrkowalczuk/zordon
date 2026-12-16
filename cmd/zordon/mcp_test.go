@@ -480,6 +480,97 @@ func TestVerifyMCPFlagsUnchanged_rejectsDisallowedSubcommandFlagsPostParse(t *te
 	}
 }
 
+func TestRootCommand_workspaceApplyRejectsPositionalArg(t *testing.T) {
+	rootDir := t.TempDir()
+	home := filepath.Join(rootDir, ".zordon")
+	mustWrite(t, filepath.Join(rootDir, invocation.AlphasfileName), `
+workspace {
+  file "doc" {
+    path = "DOC.md"
+    create { body = "hello\n" }
+  }
+}
+`)
+	t.Chdir(rootDir)
+
+	root, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+	err := root.ParseAndRun(t.Context(), []string{"--home", home, "workspace", "apply", "feature"}, ff.WithEnvVarPrefix("ZORDON"))
+	if err == nil {
+		t.Fatal("workspace apply feature succeeded, want error rejecting positional arg")
+	}
+	if !strings.Contains(err.Error(), "--workspace=feature") {
+		t.Errorf("error = %q, want suggestion '--workspace=feature'", err.Error())
+	}
+	if zfs.Exists(filepath.Join(rootDir, "DOC.md")) {
+		t.Fatal("main workspace was modified despite rejecting positional arg")
+	}
+}
+
+func TestRunCommandTool_workspaceApply(t *testing.T) {
+	rootCmd, _ := buildRootCommand(commandIO{Stdout: io.Discard, Stderr: io.Discard})
+	wsCmd := findSubcommand(rootCmd, "workspace")
+	if wsCmd == nil {
+		t.Fatal("workspace subcommand not found")
+	}
+	if !strings.Contains(wsCmd.Usage, "apply") {
+		t.Errorf("workspace usage = %q, want 'apply' listed", wsCmd.Usage)
+	}
+
+	root := t.TempDir()
+	home := filepath.Join(root, ".zordon")
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), `
+workspace {
+  file "doc" {
+    path = "DOC.md"
+    create { body = "managed\n" }
+  }
+}
+`)
+	ws := invocation.NewProject(root).Workspace(mustWorkspaceName(t, "feature"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("ws.Create: %v", err)
+	}
+	mustWrite(t, filepath.Join(ws.Dir(), "DOC.md"), "preexisting\n")
+	t.Chdir(root)
+
+	// Dry-run + diff via MCP tool refuses unmanaged file without --force, works with --force.
+	res, _, err := runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "workspace", []string{"apply", "--workspace=feature", "--dry-run", "--diff", "--force"})
+	if err != nil {
+		t.Fatalf("runCommandTool dry-run protocol error: %v", err)
+	}
+	text := mcpResultText(res)
+	if res.IsError {
+		t.Fatalf("workspace apply --dry-run --diff --force failed: %s", text)
+	}
+	if !strings.Contains(text, "+managed") {
+		t.Errorf("dry-run diff output = %q, want '+managed'", text)
+	}
+	if got := readBack(t, filepath.Join(ws.Dir(), "DOC.md")); got != "preexisting\n" {
+		t.Fatalf("dry-run mutated DOC.md to %q", got)
+	}
+
+	// Real apply with --force via MCP tool writes the file.
+	res, _, err = runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "workspace", []string{"apply", "--workspace=feature", "--force"})
+	if err != nil {
+		t.Fatalf("runCommandTool force protocol error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("workspace apply --force failed: %s", mcpResultText(res))
+	}
+	if got := readBack(t, filepath.Join(ws.Dir(), "DOC.md")); got != "managed\n" {
+		t.Fatalf("DOC.md after apply --force = %q, want 'managed\\n'", got)
+	}
+
+	// MCP workspace apply --pull=pkg --dry-run is accepted and succeeds cleanly.
+	res, _, err = runCommandTool(t.Context(), home, "", 0, false, alphasfile.TestConfig{}, "workspace", []string{"apply", "--workspace", "feature", "--pull=pkg", "--dry-run"})
+	if err != nil {
+		t.Fatalf("runCommandTool --pull=pkg protocol error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("workspace apply --pull=pkg --dry-run failed: %s", mcpResultText(res))
+	}
+}
+
 func mcpResultText(res *mcp.CallToolResult) string {
 	var b strings.Builder
 	for _, c := range res.Content {

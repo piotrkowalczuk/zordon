@@ -53,3 +53,36 @@ func (p *pullFlag) Set(v string) error {
 
 // IsBoolFlag lets --pull stand alone, meaning all.
 func (p *pullFlag) IsBoolFlag() bool { return true }
+
+// wsPullFlag is `zordon workspace apply --pull` / `zordon workspace create --pull`:
+// moves remote workspace-imported repositories to the newest commit of their
+// required ref without touching unrelated stack-only package pins. Only bare
+// --pull or --pull=pkg is accepted because workspace commands do not manage
+// service git sources.
+type wsPullFlag struct {
+	pkg bool
+}
+
+func (p *wsPullFlag) String() string {
+	if p.pkg {
+		return "pkg"
+	}
+	return ""
+}
+
+// Set replaces any earlier --pull value so the last one given wins.
+func (p *wsPullFlag) Set(v string) error {
+	*p = wsPullFlag{}
+	switch strings.TrimSpace(v) {
+	case "true", "pkg":
+		p.pkg = true
+		return nil
+	case "", "false":
+		return nil
+	default:
+		return fmt.Errorf("workspace --pull only accepts --pull or --pull=pkg (services are not managed here); got %q", v)
+	}
+}
+
+// IsBoolFlag lets --pull stand alone, meaning --pull=pkg.
+func (p *wsPullFlag) IsBoolFlag() bool { return true }

@@ -280,6 +280,15 @@ func ParseServicesWith(path string, opts LoadOptions) ([]*ServiceMeta, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParseServicesFromTree(tree)
+}
+
+// ParseServicesFromTree extracts ServiceMeta records from an already-loaded
+// Tree without re-reading disk or re-resolving imports.
+func ParseServicesFromTree(tree *Tree) ([]*ServiceMeta, error) {
+	if tree == nil {
+		panic("alphasfile: ParseServicesFromTree requires a non-nil tree")
+	}
 	blocks := tree.merged().allServices()
 	out := make([]*ServiceMeta, 0, len(blocks))
 	for _, sb := range blocks {
@@ -743,9 +752,12 @@ type rootBlock struct {
 	// Requires pin the repositories remote imports name, for a file that is
 	// its own module; under a zordon.mod they belong there.
 	Requires []*requireBlock `hcl:"require,block"`
-	// Packages is set only in a package's file, which holds exactly one
-	// package block and nothing else.
+	// Packages is set only in a module's file, which may hold one package block
+	// and/or one named workspace block and nothing else.
 	Packages []*packageBlock `hcl:"package,block"`
+	// NamedWorkspaces holds top-level labeled `workspace "<name>" {}` blocks
+	// (decoded after rewriting 1-label `workspace` blocks in decodeFile).
+	NamedWorkspaces []*namedWorkspaceBlock `hcl:"workspace_named,block"`
 
 	// gohcl synthesizes a null expression for an absent optional
 	// attribute, so presence is read off the attribute's range.
@@ -1180,20 +1192,54 @@ type fileBlock struct {
 type workspaceRootBlock struct {
 	DefRange hcl.Range `hcl:",def_range"`
 
-	Branch hcl.Expression        `hcl:"branch,optional"`
-	Files  []*workspaceFileBlock `hcl:"file,block"`
+	Branch  hcl.Expression          `hcl:"branch,optional"`
+	Files   []*workspaceFileBlock   `hcl:"file,block"`
+	Imports []*workspaceImportBlock `hcl:"import,block"`
 }
 
-// workspaceFileBlock carries the target path plus exactly one operation. The
-// operation is a typed sub-block rather than an `op` attribute because the
-// three payloads are disjoint (a string, a structured patch, a marked span) —
-// the same reason build/runtime/agent are separate blocks above.
+// workspaceImportBlock pulls a named workspace into the entrypoint's
+// workspace {} block: `import "<path>" "<alias>"? { features = [...] inputs = { ... } }`.
+type workspaceImportBlock struct {
+	Path        string         `hcl:"path,label"`
+	Features    []string       `hcl:"features,optional"`
+	Inputs      hcl.Expression `hcl:"inputs,optional"`
+	InputsRange hcl.Range      `hcl:"inputs,attr_range"`
+	DefRange    hcl.Range      `hcl:",def_range"`
+
+	alias    string
+	hasAlias bool
+}
+
+// namedWorkspaceBlock exports workspace files from a module directory:
+// `workspace "<name>" { features = { ... } inputs = { ... } file "<label>" { ... } }`.
+type namedWorkspaceBlock struct {
+	Name          string                  `hcl:"name,label"`
+	DefRange      hcl.Range               `hcl:",def_range"`
+	Features      hcl.Expression          `hcl:"features,optional"`
+	FeaturesRange hcl.Range               `hcl:"features,attr_range"`
+	Inputs        hcl.Expression          `hcl:"inputs,optional"`
+	InputsRange   hcl.Range               `hcl:"inputs,attr_range"`
+	Files         []*workspaceFileBlock   `hcl:"file,block"`
+	Imports       []*workspaceImportBlock `hcl:"import,block"`
+
+	features map[string]string
+	inputs   map[string]*inputDecl
+}
+
+// workspaceFileBlock carries the target path plus exactly one operation
+// (create, merge, region, or expr = jq::expr(...)).
 type workspaceFileBlock struct {
-	Name   string         `hcl:"name,label"`
-	Path   hcl.Expression `hcl:"path"`
-	Create *createOpBlock `hcl:"create,block"`
-	Merge  *mergeOpBlock  `hcl:"merge,block"`
-	Region *regionOpBlock `hcl:"region,block"`
+	Name         string         `hcl:"name,label"`
+	Path         hcl.Expression `hcl:"path"`
+	Enabled      hcl.Expression `hcl:"enabled,optional"`
+	EnabledRange hcl.Range      `hcl:"enabled,attr_range"`
+	Expr         hcl.Expression `hcl:"expr,optional"`
+	ExprRange    hcl.Range      `hcl:"expr,attr_range"`
+	Format       hcl.Expression `hcl:"format,optional"`
+	FormatRange  hcl.Range      `hcl:"format,attr_range"`
+	Create       *createOpBlock `hcl:"create,block"`
+	Merge        *mergeOpBlock  `hcl:"merge,block"`
+	Region       *regionOpBlock `hcl:"region,block"`
 }
 
 // createOpBlock writes a whole file zordon owns. Exactly one of body/source.

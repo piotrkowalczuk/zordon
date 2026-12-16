@@ -41,15 +41,17 @@ type Tree struct {
 	scopes map[string]*scopeVis
 	active map[string]bool
 
-	packages      map[string]*pkgInstance
-	outputs       []*output
-	inputs        []*input
-	entryServices []*serviceBlock
-	offs          *offIndex
-	chain         map[string]bool
-	src           importSource
-	changes       []LockChange
-	pins          []LockPin
+	packages        map[string]*pkgInstance
+	outputs         []*output
+	inputs          []*input
+	entryServices   []*serviceBlock
+	offs            *offIndex
+	chain           map[string]bool
+	src             importSource
+	changes         []LockChange
+	pins            []LockPin
+	wsImports       []*wsImport
+	wsImportsLoaded bool
 }
 
 // ImportEdge is one imported file and the modules the stack takes from it,
@@ -110,7 +112,7 @@ func LoadTreeWith(path string, opts LoadOptions) (*Tree, error) {
 	if err := t.finish(); err != nil {
 		return nil, err
 	}
-	if src.lock.dirty && opts.LockPath != "" {
+	if src.lock.dirty && opts.LockPath != "" && !opts.ReadOnlyLock {
 		if err := src.lock.write(true); err != nil {
 			return nil, fmt.Errorf("write %s: %w", LockFileName, err)
 		}
@@ -128,10 +130,23 @@ func ParseTree(name string, src []byte) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(root.NamedWorkspaces) > 0 && len(root.Packages) == 0 {
+		return nil, fmt.Errorf("%s: workspace %q cannot be used as a stack entrypoint; place it in a module directory and import it inside workspace {}", root.NamedWorkspaces[0].DefRange, root.NamedWorkspaces[0].Name)
+	}
+	if len(root.Packages) > 0 {
+		if err := checkModuleFile(root); err != nil {
+			return nil, err
+		}
+	}
 	if imps := root.allImports(); len(imps) > 0 {
 		return nil, fmt.Errorf("%s: %q: imports need a file on disk; load this manifest with alphasfile.Open", imps[0].DefRange, imps[0].Path)
 	}
+	if root.Workspace != nil && len(root.Workspace.Imports) > 0 {
+		wi := root.Workspace.Imports[0]
+		return nil, fmt.Errorf("%s: %q: workspace imports need a file on disk; load this manifest with alphasfile.LoadTreeWith", wi.DefRange, wi.Path)
+	}
 	t := newTree(nil)
+	t.wsImportsLoaded = true
 	f := newTreeFile(abs, abs, src, root)
 	if err := t.adopt(f, nil); err != nil {
 		return nil, err
@@ -204,6 +219,13 @@ func (t *Tree) Bytes() []byte {
 	return out
 }
 
+type wsImport struct {
+	block  *workspaceImportBlock
+	owner  string
+	file   *treeFile
+	remote bool
+}
+
 type treeFile struct {
 	path     string
 	dir      string
@@ -214,9 +236,12 @@ type treeFile struct {
 	// pkg and block are set for a package's file.
 	pkg   *pkgInstance
 	block *packageBlock
+	// namedWorkspace is set for a file declaring a named `workspace "<name>"`.
+	namedWorkspace *namedWorkspaceBlock
 	// confine, repoAt and origin are set for files of a remote checkout:
 	// its root, "<repo>@<commit>", and a short form for display.
 	confine string
+	modRoot string
 	repoAt  string
 	origin  string
 	// remote is ImportEdge.Remote for this file.
@@ -362,6 +387,9 @@ func (f *treeFile) adoptBlocks() {
 			}
 		}
 	}
+	if len(f.root.NamedWorkspaces) == 1 {
+		f.namedWorkspace = f.root.NamedWorkspaces[0]
+	}
 }
 
 // adopt registers a loaded file. The entrypoint may be a package's file:
@@ -423,14 +451,21 @@ func (t *Tree) readAndDecode(path string, importer *treeFile, imp *importBlock, 
 		return nil, nil, err
 	}
 	isPackage := len(root.Packages) > 0
+	isNamedWS := len(root.NamedWorkspaces) > 0
 	switch {
 	case isPackage:
-		if err := checkPackageFile(root); err != nil {
+		if err := checkModuleFile(root); err != nil {
 			return nil, nil, err
 		}
 		if importer != nil && !wantPkg {
 			return nil, nil, fmt.Errorf("%s: %s %q: %s is a package's file; %s its directory instead", imp.DefRange, imp.keyword, imp.Path, path, imp.keyword)
 		}
+	case isNamedWS && wantPkg:
+		return nil, nil, fmt.Errorf("%s: %s %q: %s declares workspace %q, not a package; import it inside workspace {} instead", imp.DefRange, imp.keyword, imp.Path, path, root.NamedWorkspaces[0].Name)
+	case isNamedWS && importer == nil:
+		return nil, nil, fmt.Errorf("%s: workspace %q cannot be used as a stack entrypoint; place it in a module directory and import it inside workspace {}", root.NamedWorkspaces[0].DefRange, root.NamedWorkspaces[0].Name)
+	case isNamedWS:
+		return nil, nil, fmt.Errorf("%s: %s %q: %s declares workspace %q, not a package; import it inside workspace {} instead", imp.DefRange, imp.keyword, imp.Path, path, root.NamedWorkspaces[0].Name)
 	case wantPkg:
 		return nil, nil, fmt.Errorf("%s: %s %q: %s has no package block, so it is not a package; wrap its components in package \"<name>\" {}", imp.DefRange, imp.keyword, imp.Path, path)
 	}
@@ -470,7 +505,154 @@ func (t *Tree) loadDecoded(path string, b []byte, root *rootBlock, importer *tre
 			return nil, err
 		}
 	}
+	if importer == nil {
+		if root.Workspace != nil && len(root.Workspace.Imports) > 0 {
+			if t.src.shouldLoadWorkspaceImports() {
+				if err := t.loadWorkspaceImports(f); err != nil {
+					return nil, err
+				}
+				t.wsImportsLoaded = true
+			} else {
+				t.src.preserveWorkspaceLocks(f)
+			}
+		} else {
+			t.wsImportsLoaded = true
+		}
+	}
 	return f, nil
+}
+
+func (t *Tree) loadWorkspaceImports(entry *treeFile) error {
+	type seenInodeTarget struct {
+		at    hcl.Range
+		alias string
+		info  zfs.FileInfo
+	}
+	seenOwner := map[string]hcl.Range{}
+	seenTarget := map[string]hcl.Range{}
+	var seenInodes []seenInodeTarget
+	for _, wi := range entry.root.Workspace.Imports {
+		if wi.hasAlias && !moduleNameRe.MatchString(wi.alias) {
+			return fmt.Errorf("%s: workspace import %q: %q is not a valid alias", wi.DefRange, wi.Path, wi.alias)
+		}
+		owner := normalizeWorkspaceOwner(wi.Path, wi.alias)
+		if prev, dup := seenOwner[owner]; dup {
+			return fmt.Errorf("%s: workspace import %q duplicates the import at %s; use an alias to import the same workspace twice: import %q \"<alias>\" {}", wi.DefRange, wi.Path, prev, wi.Path)
+		}
+		seenOwner[owner] = wi.DefRange
+
+		synImp := &importBlock{
+			Path:     wi.Path,
+			DefRange: wi.DefRange,
+			keyword:  "workspace import",
+			alias:    wi.alias,
+		}
+		res, err := t.src.resolveWorkspace(entry, synImp)
+		if err != nil {
+			return err
+		}
+		confineRoot := res.confine
+		if confineRoot == "" {
+			confineRoot = res.modRoot
+		}
+		if confineRoot != "" && !confined(confineRoot, res.path) {
+			return fmt.Errorf("%s: workspace import %q (%s): leaves the module root %s", wi.DefRange, wi.Path, res.describeTarget(), confineRoot)
+		}
+		info, statErr := zfs.Stat(res.path)
+		if statErr != nil {
+			if zfs.IsMissingErr(statErr) {
+				return fmt.Errorf("%s: workspace import %q: %s does not exist", wi.DefRange, wi.Path, res.describeTarget())
+			}
+			return fmt.Errorf("%s: workspace import %q: %s: %w", wi.DefRange, wi.Path, res.describeTarget(), statErr)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s: workspace import %q: %s is not a directory; a workspace import names a module directory containing %s", wi.DefRange, wi.Path, res.describeTarget(), invocation.AlphasfileName)
+		}
+		realDir, err := zfs.EvalExisting(res.path)
+		if err != nil {
+			return fmt.Errorf("%s: workspace import %q: %s: %w", wi.DefRange, wi.Path, res.describeTarget(), err)
+		}
+		canonKey := realDir + "\x00" + wi.alias
+		if prev, dup := seenTarget[canonKey]; dup {
+			return fmt.Errorf("%s: workspace import %q resolves to the same directory as the import at %s; use distinct aliases to import the same workspace twice: import %q \"<alias>\" {}", wi.DefRange, wi.Path, prev, wi.Path)
+		}
+		for _, prev := range seenInodes {
+			if prev.alias == wi.alias && zfs.SameFile(prev.info, info) {
+				return fmt.Errorf("%s: workspace import %q resolves to the same directory as the import at %s; use distinct aliases to import the same workspace twice: import %q \"<alias>\" {}", wi.DefRange, wi.Path, prev.at, wi.Path)
+			}
+		}
+		seenTarget[canonKey] = wi.DefRange
+		seenInodes = append(seenInodes, seenInodeTarget{at: wi.DefRange, alias: wi.alias, info: info})
+
+		afPath := filepath.Join(res.path, invocation.AlphasfileName)
+		if confineRoot != "" && !confined(confineRoot, afPath) {
+			return fmt.Errorf("%s: workspace import %q (%s): its %s leaves the module root %s", wi.DefRange, wi.Path, res.describeTarget(), invocation.AlphasfileName, confineRoot)
+		}
+		b, err := zfs.Read(afPath)
+		if err != nil {
+			if zfs.IsMissingErr(err) {
+				return fmt.Errorf("%s: workspace import %q: %s has no %s", wi.DefRange, wi.Path, res.describeTarget(), invocation.AlphasfileName)
+			}
+			return fmt.Errorf("%s: workspace import %q: %s: %w", wi.DefRange, wi.Path, res.describeTarget(), err)
+		}
+		root, err := decodeFile(afPath, b)
+		if err != nil {
+			return fmt.Errorf("%s: workspace import %q (%s): %w", wi.DefRange, wi.Path, res.describeTarget(), err)
+		}
+		if len(root.Packages) == 0 && len(root.NamedWorkspaces) == 0 {
+			return fmt.Errorf("%s: workspace import %q: %s has no named workspace block", wi.DefRange, wi.Path, res.describeTarget())
+		}
+		if err := checkModuleFile(root); err != nil {
+			return fmt.Errorf("%s: workspace import %q (%s): %w", wi.DefRange, wi.Path, res.describeTarget(), err)
+		}
+
+		fragFile := newTreeFile(afPath, res.identity+"/"+invocation.AlphasfileName, b, root)
+		fragFile.confine, fragFile.repoAt, fragFile.origin = res.confine, res.repoAt, res.origin
+		switch {
+		case res.modRoot != "":
+			fragFile.modRoot = res.modRoot
+		case res.confine != "":
+			fragFile.modRoot = res.confine
+		default:
+			modRoot, err := t.src.modRootFor(fragFile.dir)
+			if err != nil {
+				return err
+			}
+			if modRoot != "" {
+				fragFile.modRoot = modRoot
+			} else {
+				fragFile.modRoot = fragFile.dir
+			}
+		}
+		if err := t.loadParts(fragFile); err != nil {
+			return fmt.Errorf("%s: workspace import %q (%s): %w", wi.DefRange, wi.Path, res.describeTarget(), err)
+		}
+		if len(fragFile.root.NamedWorkspaces) == 0 {
+			if len(fragFile.root.Packages) > 0 {
+				return fmt.Errorf("%s: workspace import %q: %s declares package %q, not a named workspace", wi.DefRange, wi.Path, res.describeTarget(), fragFile.root.Packages[0].Name)
+			}
+			return fmt.Errorf("%s: workspace import %q: %s has no named workspace block", wi.DefRange, wi.Path, res.describeTarget())
+		}
+		if err := checkModuleFile(fragFile.root); err != nil {
+			return fmt.Errorf("%s: workspace import %q (%s): %w", wi.DefRange, wi.Path, res.describeTarget(), err)
+		}
+
+		t.wsImports = append(t.wsImports, &wsImport{
+			block:  wi,
+			owner:  owner,
+			file:   fragFile,
+			remote: !isLocalPath(wi.Path) || isRemoteConfined(fragFile),
+		})
+	}
+	return nil
+}
+
+func normalizeWorkspaceOwner(rawPath, alias string) string {
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(rawPath)))
+	if alias != "" {
+		return cleaned + "#" + alias
+	}
+	return cleaned
 }
 
 func (t *Tree) follow(f *treeFile, scope string, blocks []*importBlock) error {
@@ -489,7 +671,14 @@ func (t *Tree) follow(f *treeFile, scope string, blocks []*importBlock) error {
 		if err != nil {
 			return err
 		}
-		if info, statErr := zfs.Stat(res.path); statErr == nil && info.IsDir() {
+		info, statErr := zfs.Stat(res.path)
+		if statErr != nil {
+			if zfs.IsMissingErr(statErr) {
+				return fmt.Errorf("%s: %s %q: %s does not exist", ib.DefRange, ib.keyword, ib.Path, res.describeTarget())
+			}
+			return fmt.Errorf("%s: %s %q: %w", ib.DefRange, ib.keyword, ib.Path, statErr)
+		}
+		if info.IsDir() {
 			if err := t.followPackage(f, scope, ib, res); err != nil {
 				return err
 			}
@@ -1152,6 +1341,21 @@ func decodeFile(name string, src []byte) (*rootBlock, error) {
 	}
 	aliases := map[int]string{}
 	if body, ok := file.Body.(*hclsyntax.Body); ok {
+		for _, blk := range body.Blocks {
+			if blk.Type == "workspace_named" {
+				return nil, fmt.Errorf("alphasfile decode: %s: unsupported block type %q", blk.DefRange(), blk.Type)
+			}
+			if blk.Type != "workspace" {
+				continue
+			}
+			switch len(blk.Labels) {
+			case 0:
+			case 1:
+				blk.Type = "workspace_named"
+			default:
+				return nil, fmt.Errorf("alphasfile decode: %s: workspace takes at most one label, got %d", blk.DefRange(), len(blk.Labels))
+			}
+		}
 		liftAliases(body, aliases)
 	}
 	var root rootBlock
@@ -1161,11 +1365,26 @@ func decodeFile(name string, src []byte) (*rootBlock, error) {
 	for _, ib := range root.allImports() {
 		ib.alias = aliases[ib.DefRange.Start.Byte]
 	}
+	if root.Workspace != nil {
+		for _, wi := range root.Workspace.Imports {
+			wi.alias, wi.hasAlias = aliases[wi.DefRange.Start.Byte]
+		}
+	}
+	for _, nw := range root.NamedWorkspaces {
+		for _, wi := range nw.Imports {
+			wi.alias, wi.hasAlias = aliases[wi.DefRange.Start.Byte]
+		}
+	}
 	if err := annotateModules(&root); err != nil {
 		return nil, err
 	}
 	for _, pb := range root.Packages {
 		if err := pb.decodeAPI(); err != nil {
+			return nil, err
+		}
+	}
+	for _, nw := range root.NamedWorkspaces {
+		if err := nw.decodeAPI(); err != nil {
 			return nil, err
 		}
 	}
@@ -1183,19 +1402,39 @@ func liftAliases(body *hclsyntax.Body, aliases map[int]string) {
 				blk.Labels = blk.Labels[:1]
 				blk.LabelRanges = blk.LabelRanges[:1]
 			}
-		case "component", "package":
+		case "component", "package", "workspace", "workspace_named":
 			liftAliases(blk.Body, aliases)
 		}
 	}
 }
 
-// checkPackageFile enforces that a package's file is one package block and
-// nothing else, so nothing that decides for the stack around it fits in.
-func checkPackageFile(root *rootBlock) error {
+// checkModuleFile enforces that a module file holds at most one package block
+// and/or at most one named workspace block, and nothing outside them.
+func checkModuleFile(root *rootBlock) error {
 	if len(root.Packages) > 1 {
 		return fmt.Errorf("%s: a file holds one package block; %q is already declared at %s", root.Packages[1].DefRange, root.Packages[0].Name, root.Packages[0].DefRange)
 	}
-	outside := fmt.Sprintf("outside package %q; a package's file holds only its package block", root.Packages[0].Name)
+	if len(root.NamedWorkspaces) > 1 {
+		return fmt.Errorf("%s: a file holds one named workspace block; %q is already declared at %s", root.NamedWorkspaces[1].DefRange, root.NamedWorkspaces[0].Name, root.NamedWorkspaces[0].DefRange)
+	}
+	if len(root.NamedWorkspaces) == 1 {
+		nw := root.NamedWorkspaces[0]
+		if !moduleNameRe.MatchString(nw.Name) {
+			return fmt.Errorf("%s: invalid workspace name %q: use letters, digits, '_' or '-' and start with a letter", nw.DefRange, nw.Name)
+		}
+		if len(nw.Imports) > 0 {
+			return fmt.Errorf("%s: nested import %q inside workspace %q is not supported", nw.Imports[0].DefRange, nw.Imports[0].Path, nw.Name)
+		}
+	}
+	var outside string
+	switch {
+	case len(root.Packages) == 1 && len(root.NamedWorkspaces) == 1:
+		outside = fmt.Sprintf("outside package %q / workspace %q; a module file holds only its package and/or named workspace blocks", root.Packages[0].Name, root.NamedWorkspaces[0].Name)
+	case len(root.Packages) == 1:
+		outside = fmt.Sprintf("outside package %q; a package's file holds only its package block", root.Packages[0].Name)
+	default:
+		outside = fmt.Sprintf("outside workspace %q; a named workspace file holds only its workspace block", root.NamedWorkspaces[0].Name)
+	}
 	switch {
 	case len(root.Services) > 0:
 		return fmt.Errorf("%s: service %s", root.Services[0].DefRange, outside)

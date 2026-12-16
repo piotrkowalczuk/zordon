@@ -1,0 +1,36 @@
+sysenv = ["HOME", "USER", "PATH", "LANG", "LC_ALL", "TZ", "TERM", "TMPDIR"]
+
+# Compose workspace files from two local workspace modules plus entrypoint files.
+# Demonstrates all four workspace file operations:
+#   - `create` (last-wins in import order, with `tpl::render(fs::read(...))`)
+#   - `region` (namespaced markers per import, unnamespaced for entrypoint)
+#   - `merge`  (disjoint RFC 7386 keys across owners)
+#   - `expr = jq::expr(...)` (idempotent jq pipelines composing hooks & deny lists)
+workspace {
+  import "./agentic_core" {
+    features = ["agents", "hooks"]
+    inputs = {
+      team = "payments"
+    }
+  }
+
+  import "./team_security" {
+    features = ["strict_agents", "hooks"]
+  }
+
+  file "guide" {
+    path = "CLAUDE.md"
+    region {
+      body = "Project-specific notes for workspace ${workspace.name}."
+    }
+  }
+
+  file "project_meta" {
+    path = "project.json"
+    merge {
+      data = {
+        workspace = workspace.name
+      }
+    }
+  }
+}

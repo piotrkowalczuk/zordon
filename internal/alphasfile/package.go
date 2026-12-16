@@ -3,6 +3,7 @@ package alphasfile
 import (
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -68,11 +69,11 @@ func (pb *packageBlock) decodeAPI() error {
 
 // declItems iterates `<attr> = { <name> = { <field> = <expr> ... } ... }`,
 // checking names and that each entry is an object with a description.
-func declItems(expr hcl.Expression, at hcl.Range, what, example, pkg string, each func(name string, at hcl.Range, fields map[string]hcl.Expression) error) error {
+func declItems(expr hcl.Expression, at hcl.Range, what, example, kind, owner string, nameRe *regexp.Regexp, each func(name string, at hcl.Range, fields map[string]hcl.Expression) error) error {
 	if at == (hcl.Range{}) {
 		return nil
 	}
-	shape := fmt.Sprintf("%ss of package %q map each name to { description = \"...\", ... }, such as %s", what, pkg, example)
+	shape := fmt.Sprintf("%ss of %s %q map each name to { description = \"...\", ... }, such as %s", what, kind, owner, example)
 	obj, ok := expr.(*hclsyntax.ObjectConsExpr)
 	if !ok {
 		return fmt.Errorf("%s: %s", at, shape)
@@ -81,11 +82,11 @@ func declItems(expr hcl.Expression, at hcl.Range, what, example, pkg string, eac
 	for _, item := range obj.Items {
 		name, ok := staticKey(item.KeyExpr)
 		itemAt := item.KeyExpr.Range()
-		if !ok || !moduleNameRe.MatchString(name) {
-			return fmt.Errorf("%s: %s of package %q: name it with letters, digits, '_' or '-', starting with a letter", itemAt, what, pkg)
+		if !ok || !nameRe.MatchString(name) {
+			return fmt.Errorf("%s: %s of %s %q: name it with letters, digits, '_' or '-', starting with a letter", itemAt, what, kind, owner)
 		}
 		if seen[name] {
-			return fmt.Errorf("%s: %s %q of package %q is declared twice", itemAt, what, name, pkg)
+			return fmt.Errorf("%s: %s %q of %s %q is declared twice", itemAt, what, name, kind, owner)
 		}
 		seen[name] = true
 		body, ok := item.ValueExpr.(*hclsyntax.ObjectConsExpr)
@@ -102,11 +103,11 @@ func declItems(expr hcl.Expression, at hcl.Range, what, example, pkg string, eac
 		}
 		d, ok := fields["description"]
 		if !ok {
-			return fmt.Errorf("%s: %s %q of package %q needs a description, so whoever uses the package knows what it is for", itemAt, what, name, pkg)
+			return fmt.Errorf("%s: %s %q of %s %q needs a description, so whoever uses the %s knows what it is for", itemAt, what, name, kind, owner, kind)
 		}
 		v, diags := d.Value(nil)
 		if diags.HasErrors() || v.IsNull() || !v.Type().Equals(cty.String) || strings.TrimSpace(v.AsString()) == "" {
-			return fmt.Errorf("%s: %s %q of package %q needs a description, so whoever uses the package knows what it is for", d.Range(), what, name, pkg)
+			return fmt.Errorf("%s: %s %q of %s %q needs a description, so whoever uses the %s knows what it is for", d.Range(), what, name, kind, owner, kind)
 		}
 		if err := each(name, itemAt, fields); err != nil {
 			return err
@@ -133,8 +134,12 @@ func onlyFields(fields map[string]hcl.Expression, what, name string, at hcl.Rang
 }
 
 func decodeFeatures(pb *packageBlock) (map[string]string, error) {
+	return decodeFeatureDecls(pb.Features, pb.FeaturesRange, "package", pb.Name, moduleNameRe)
+}
+
+func decodeFeatureDecls(expr hcl.Expression, at hcl.Range, kind, owner string, nameRe *regexp.Regexp) (map[string]string, error) {
 	out := map[string]string{}
-	err := declItems(pb.Features, pb.FeaturesRange, "feature", `{ tls = { description = "Serves HTTPS with a local CA." } }`, pb.Name, func(name string, at hcl.Range, fields map[string]hcl.Expression) error {
+	err := declItems(expr, at, "feature", `{ tls = { description = "Serves HTTPS with a local CA." } }`, kind, owner, nameRe, func(name string, at hcl.Range, fields map[string]hcl.Expression) error {
 		if err := onlyFields(fields, "feature", name, at, "description"); err != nil {
 			return err
 		}
@@ -146,8 +151,21 @@ func decodeFeatures(pb *packageBlock) (map[string]string, error) {
 }
 
 func decodeInputs(pb *packageBlock) (map[string]*inputDecl, error) {
+	return decodeInputDecls(pb.Inputs, pb.InputsRange, "package", pb.Name)
+}
+
+func (nw *namedWorkspaceBlock) decodeAPI() error {
+	var err error
+	if nw.features, err = decodeFeatureDecls(nw.Features, nw.FeaturesRange, "workspace", nw.Name, identNameRe); err != nil {
+		return err
+	}
+	nw.inputs, err = decodeInputDecls(nw.Inputs, nw.InputsRange, "workspace", nw.Name)
+	return err
+}
+
+func decodeInputDecls(expr hcl.Expression, at hcl.Range, kind, owner string) (map[string]*inputDecl, error) {
 	out := map[string]*inputDecl{}
-	err := declItems(pb.Inputs, pb.InputsRange, "input", `{ port = { description = "Port to listen on.", type = number, default = null } }`, pb.Name, func(name string, at hcl.Range, fields map[string]hcl.Expression) error {
+	err := declItems(expr, at, "input", `{ port = { description = "Port to listen on.", type = number, default = null } }`, kind, owner, moduleNameRe, func(name string, at hcl.Range, fields map[string]hcl.Expression) error {
 		if err := onlyFields(fields, "input", name, at, "description", "type", "default", "unique"); err != nil {
 			return err
 		}
@@ -155,7 +173,7 @@ func decodeInputs(pb *packageBlock) (map[string]*inputDecl, error) {
 		decl := &inputDecl{description: d.AsString(), def: fields["default"]}
 		te, ok := fields["type"]
 		if !ok {
-			return fmt.Errorf("%s: input %q of package %q needs a type, such as type = string", at, name, pb.Name)
+			return fmt.Errorf("%s: input %q of %s %q needs a type, such as type = string", at, name, kind, owner)
 		}
 		ty, err := ztypes.Parse(te)
 		if err != nil {
@@ -192,7 +210,7 @@ func decodeInputs(pb *packageBlock) (map[string]*inputDecl, error) {
 
 func decodeOutputs(pb *packageBlock) (map[string]*outputDecl, error) {
 	out := map[string]*outputDecl{}
-	err := declItems(pb.Outputs, pb.OutputsRange, "output", `{ url = { description = "Where it listens.", value = "http://127.0.0.1:${component.web.service.go.web.vars.port}" } }`, pb.Name, func(name string, at hcl.Range, fields map[string]hcl.Expression) error {
+	err := declItems(pb.Outputs, pb.OutputsRange, "output", `{ url = { description = "Where it listens.", value = "http://127.0.0.1:${component.web.service.go.web.vars.port}" } }`, "package", pb.Name, moduleNameRe, func(name string, at hcl.Range, fields map[string]hcl.Expression) error {
 		if err := onlyFields(fields, "output", name, at, "description", "type", "value"); err != nil {
 			return err
 		}

@@ -262,7 +262,11 @@ func stateFromAlphasfile(af *alphasfile.Alphasfile) *protocol.StateInfo {
 // vs. strict-static); a returned (nil, nil) means "no state for this
 // level" — deeper levels won't see its services as parent context.
 func walkChain(zordonHome string, kc zlock.GlobalKeychain, resolve func(*level) (*protocol.StateInfo, error)) ([]*level, error) {
-	fed, err := NewFederationState(zordonHome, kc)
+	return walkChainWithOptions(zordonHome, kc, false, resolve)
+}
+
+func walkChainWithOptions(zordonHome string, kc zlock.GlobalKeychain, readOnlyLock bool, resolve func(*level) (*protocol.StateInfo, error)) ([]*level, error) {
+	fed, err := NewFederationStateWithOptions(zordonHome, kc, readOnlyLock)
 	if err != nil {
 		return nil, err
 	}
