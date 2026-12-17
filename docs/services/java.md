@@ -42,11 +42,13 @@ The default build is **wrapper-first**: zordon runs the project's committed Mave
 
 | files at the exe-anchor        | build command                                   |
 |--------------------------------|-------------------------------------------------|
-| `pom.xml` + `mvnw`             | `./mvnw -q -B -DskipTests package`              |
-| `build.gradle[.kts]` + `gradlew` | `./gradlew --console=plain --no-daemon -x test build` |
+| `pom.xml` + executable `mvnw`  | `./mvnw -q -B -DskipTests package`              |
+| `build.gradle[.kts]` + executable `gradlew` | `./gradlew --console=plain --no-daemon -x test build` |
+| a build file + non-executable wrapper | hard error telling you to run `chmod +x` (or declare `build { cmd }`) |
 | a build file but no wrapper    | hard error (add a wrapper, or declare `build { cmd }`) |
 
-A wrapper is required for the default build because the JDK ships no build tool.
+A wrapper must be an executable (`+x`) regular file and is required for the default build because the JDK ships no build tool.
+If `./mvnw` or `./gradlew` exists as a regular file without `+x` (for example from a Windows checkout or ZIP archive), zordon fails and tells you to run `chmod +x mvnw` or `chmod +x gradlew`.
 Generate one with `mvn -N wrapper:wrapper` or `gradle wrapper`, or declare the build yourself:
 
 ```hcl
