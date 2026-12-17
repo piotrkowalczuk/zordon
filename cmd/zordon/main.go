@@ -30,6 +30,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/summary"
 	"github.com/piotrkowalczuk/zordon/internal/tools"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zgit"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 	"github.com/piotrkowalczuk/zordon/internal/zversion"
@@ -1028,7 +1029,7 @@ func checkoutOf(ctx context.Context, s *alphasfile.Service, workspace string) (c
 		return checkout{}, false
 	}
 	co := s.Runtime.Checkout
-	if co == "" || !zfs.Exists(filepath.Join(co, ".git")) {
+	if co == "" || !zgit.IsRepoRoot(co) {
 		return checkout{}, false
 	}
 	head, err := exec.CommandContext(ctx, "git", "-C", co, "rev-parse", "--abbrev-ref", "HEAD").Output()
@@ -1366,13 +1367,7 @@ func isDeletedInstanceBoundary(dir string, requireExplicitWorkspaceMarker bool) 
 }
 
 func hasAlphaArtifacts(dir string) bool {
-	for _, name := range []string{"alpha.log", "alpha.lock"} {
-		info, err := zfs.Stat(filepath.Join(dir, name))
-		if err == nil && info.Mode().IsRegular() {
-			return true
-		}
-	}
-	return false
+	return invocation.HasAlphaLog(dir) || zlock.HasAlphaLock(dir)
 }
 
 func inferDeletedWorkspace(dir string) string {

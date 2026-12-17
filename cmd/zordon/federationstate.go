@@ -336,7 +336,11 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 	oldHasLock := false
 	if old != nil {
 		oldPID = old.PID
-		oldHasLock = lvl.Keychain().IsAlphaLockedBy(oldPID)
+		holderPID, locked, probeErr := lvl.Keychain().ProbeAlphaLock()
+		if probeErr != nil {
+			return nil, fmt.Errorf("%s: probe alpha lock: %w", lvl.afPath, probeErr)
+		}
+		oldHasLock = locked && oldPID > 0 && holderPID == oldPID
 		reason := "restart requested"
 		if !lvl.IsLeaf() {
 			reason = "drift detected (config changed since alpha started)"
@@ -345,11 +349,15 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 		if _, e := control.Roundtrip(ctx, oldSock, &protocol.Request{Op: protocol.OpShutdown}); e != nil && !control.IsNotRunning(e) {
 			log.Error("zordon", "shutdown %s: %v", lvl.afPath, e)
 		}
-	}
-	if old == nil {
+	} else {
 		if err := waitUnreachableAlphaLock(ctx, lvl, sock, cfg.timeout, log); err != nil {
 			return nil, fmt.Errorf("%s: %w", lvl.afPath, err)
 		}
+		_, locked, probeErr := lvl.Keychain().ProbeAlphaLock()
+		if probeErr != nil {
+			return nil, fmt.Errorf("%s: probe alpha lock: %w", lvl.afPath, probeErr)
+		}
+		oldHasLock = locked
 	}
 	if err := waitAlphaGone(ctx, lvl.Keychain(), oldSock, oldPID, oldHasLock, cfg.timeout, log); err != nil {
 		return nil, fmt.Errorf("%s: waiting for old alpha to exit: %w", lvl.afPath, err)
@@ -410,17 +418,11 @@ func reconcileAlpha(ctx context.Context, lvl ChainLevel, af *alphasfile.Alphasfi
 // an actionable error naming the holder PID. Stale/dead PIDs are left to
 // waitAlphaGone so stale-PID diagnostics stay intact.
 func waitUnreachableAlphaLock(ctx context.Context, lvl ChainLevel, sock string, timeout time.Duration, log *zlog.Logger) error {
-	if !zfs.Exists(filepath.Join(lvl.inv.StateDir, "alpha.lock")) {
-		return nil
+	holderPID, locked, err := lvl.Keychain().ProbeAlphaLock()
+	if err != nil {
+		return fmt.Errorf("probe alpha lock: %w", err)
 	}
-	probeCtx, probeCancel := context.WithCancel(ctx)
-	probeCancel()
-	err := lvl.Keychain().WaitUnlockedAlpha(probeCtx)
-	if err == nil {
-		return nil
-	}
-	lockErr, ok := errors.AsType[*zlock.LockError](err)
-	if !ok || lockErr.HolderPID <= 0 {
+	if !locked || holderPID <= 0 {
 		return nil
 	}
 

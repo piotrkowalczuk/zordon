@@ -128,16 +128,6 @@ func (k WorkspaceKeychain) ProbeAlphaLock() (holderPID int, locked bool, err err
 	return zfs.ProbeLock(k.revealWorkspace(), "alpha")
 }
 
-// IsAlphaLockedBy reports whether <workspaceDir>/alpha.lock is currently held
-// by pid (or by any process when pid <= 0).
-func (k WorkspaceKeychain) IsAlphaLockedBy(pid int) bool {
-	holderPID, locked, err := k.ProbeAlphaLock()
-	if err != nil || !locked {
-		return false
-	}
-	return pid <= 0 || holderPID == pid
-}
-
 // HasAlphaLock reports whether stateDir contains a regular alpha.lock file
 // (following symlinks for compatibility with pre-hardening symlinked state).
 func HasAlphaLock(stateDir string) bool {

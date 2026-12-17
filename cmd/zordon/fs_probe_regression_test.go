@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -196,8 +197,8 @@ func TestVerifyWorkspaceDirExactCase_failClosedAndServiceParity(t *testing.T) {
 		mustChmod(t, wsDir, 0o111)
 		t.Cleanup(func() { _ = os.Chmod(wsDir, 0o755) })
 
-		if err := verifyWorkspaceDirExactCase(ws); err == nil {
-			t.Fatalf("verifyWorkspaceDirExactCase returned nil on unreadable 0111 workspaces dir %s; want fail-closed error", wsDir)
+		if _, err := ws.VerifyExists(); err == nil {
+			t.Fatalf("ws.VerifyExists() returned nil on unreadable 0111 workspaces dir %s; want fail-closed error", wsDir)
 		}
 	})
 
@@ -444,6 +445,135 @@ func TestPlanWorkspaceChanges_staleJQFileAncestorAndNonRegular(t *testing.T) {
 			t.Errorf("action kind for FIFO cfg.json = %q, want %q", act.Kind, ActionKeepModified)
 		}
 	})
+}
+
+func TestRunWorkspaceRm_brokenSymlinkEarlyReturn(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+	wsDir := filepath.Join(root, invocation.WorkspacesDirName)
+	mustDir(t, wsDir)
+	link := filepath.Join(wsDir, "broken")
+	if err := zfs.Symlink(filepath.Join(wsDir, "missing-target"), link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	t.Chdir(root)
+	if err := runWorkspaceRm(discardLogger(), []string{"broken"}, false, zlock.NewGlobalKeychain(home)); err != nil {
+		t.Fatalf("runWorkspaceRm(broken symlink): %v", err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("broken symlink %s still present after runWorkspaceRm (err=%v)", link, err)
+	}
+}
+
+func TestRunWorkspaceCreate_collisionDiagnostics(t *testing.T) {
+	t.Run("broken_symlink", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		wsDir := filepath.Join(root, invocation.WorkspacesDirName)
+		mustDir(t, wsDir)
+		link := filepath.Join(wsDir, "feat")
+		if err := zfs.Symlink(filepath.Join(wsDir, "missing-target"), link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		t.Chdir(root)
+		err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat"}, false, home, zlock.NewGlobalKeychain(home))
+		if !errors.Is(err, invocation.ErrWorkspaceExists) {
+			t.Fatalf("runWorkspaceCreate(broken symlink) = %v, want ErrWorkspaceExists", err)
+		}
+		if !strings.Contains(err.Error(), "zordon workspace rm feat") {
+			t.Errorf("error = %q, want hint for zordon workspace rm feat", err.Error())
+		}
+	})
+
+	t.Run("regular_file", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		mustWrite(t, filepath.Join(root, invocation.WorkspacesDirName, "feat"), "user file\n")
+
+		t.Chdir(root)
+		err := runWorkspaceCreate(t.Context(), discardLogger(), io.Discard, []string{"feat"}, false, home, zlock.NewGlobalKeychain(home))
+		if !errors.Is(err, invocation.ErrWorkspaceExists) {
+			t.Fatalf("runWorkspaceCreate(regular file) = %v, want ErrWorkspaceExists", err)
+		}
+		if !strings.Contains(err.Error(), "not a directory") {
+			t.Errorf("error = %q, want mention of not a directory", err.Error())
+		}
+	})
+}
+
+func TestWaitAlphaGone_preAlphaLockNoSideEffectsAndSymlinkSocketFailsClosed(t *testing.T) {
+	t.Run("pre_alpha_lock_does_not_create_lock_file", func(t *testing.T) {
+		wsDir := t.TempDir()
+		kc := zlock.NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		sock := filepath.Join(t.TempDir(), "alpha.sock")
+
+		if err := waitAlphaGone(t.Context(), kc, sock, 0, false, 150*time.Millisecond, nil); err != nil {
+			t.Fatalf("waitAlphaGone(oldHasLock=false): %v", err)
+		}
+		lockPath := filepath.Join(wsDir, zlock.AlphaLockName)
+		if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("waitAlphaGone(oldHasLock=false) created %s (err=%v)", lockPath, err)
+		}
+	})
+
+	t.Run("waitSocketGone_fails_closed_on_symlinked_socket", func(t *testing.T) {
+		sockDir, err := os.MkdirTemp("", "zsock-")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = zfs.RemoveTree(sockDir) })
+		mustChmod(t, sockDir, 0o700)
+
+		realSock := filepath.Join(sockDir, "real.sock")
+		ln, err := net.Listen("unix", realSock)
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		linkSock := filepath.Join(sockDir, "alpha.sock")
+		if err := zfs.Symlink(realSock, linkSock); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		if err := waitSocketGone(t.Context(), linkSock); err == nil {
+			t.Fatalf("waitSocketGone(%s) = nil on symlinked socket; want fail-closed error", linkSock)
+		}
+	})
+}
+
+func TestPlanWorkspaceChanges_staleCreateFileAncestor(t *testing.T) {
+	root := t.TempDir()
+	inv := namedWorkspaceInv(root, "feat")
+	mustDir(t, inv.Dir)
+
+	apply(t, specWith(&alphasfile.WorkspaceFile{
+		Name:  "doc",
+		Path:  "sub/doc.txt",
+		Op:    alphasfile.OpCreate,
+		Body:  "hello\n",
+		Owner: "pkg",
+	}), inv)
+
+	subPath := filepath.Join(inv.Dir, "sub")
+	if err := zfs.RemoveTree(subPath); err != nil {
+		t.Fatalf("RemoveTree(%s): %v", subPath, err)
+	}
+	mustWrite(t, subPath, "not a directory\n")
+
+	plan, err := PlanWorkspaceChanges(specWith(), inv, nil)
+	if err != nil {
+		t.Fatalf("PlanWorkspaceChanges returned error %v when stale create ancestor is a regular file; want ActionUnchanged", err)
+	}
+	act := findPlannedAction(t, plan, "sub/doc.txt")
+	if act.Kind != ActionUnchanged {
+		t.Errorf("action kind for sub/doc.txt = %q, want %q", act.Kind, ActionUnchanged)
+	}
 }
 
 func mustMkfifo(t *testing.T, path string) {

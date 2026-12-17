@@ -7,18 +7,19 @@ import (
 	"testing"
 )
 
-func TestWorkspaceKeychain_IsAlphaLockedBy_noSideEffectsOnMissingDir(t *testing.T) {
+func TestWorkspaceKeychain_ProbeAlphaLock_noSideEffectsOnMissingDir(t *testing.T) {
 	kc := NewGlobalKeychain(t.TempDir())
 	missingDir := filepath.Join(t.TempDir(), "workspaces", "missing")
-	lockPath := filepath.Join(missingDir, "alpha.lock")
+	lockPath := filepath.Join(missingDir, AlphaLockName)
 
-	if kc.ForWorkspace(missingDir).IsAlphaLockedBy(0) {
-		t.Fatalf("IsAlphaLockedBy(0) = true for missing dir %q; want false", missingDir)
+	pid, locked, err := kc.ForWorkspace(missingDir).ProbeAlphaLock()
+	if err != nil || locked || pid != 0 {
+		t.Fatalf("ProbeAlphaLock() = (%d, %v, %v) for missing dir %q; want (0, false, nil)", pid, locked, err, missingDir)
 	}
 	if _, err := os.Lstat(missingDir); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("IsAlphaLockedBy(0) created missing dir %q (lstat err = %v)", missingDir, err)
+		t.Errorf("ProbeAlphaLock() created missing dir %q (lstat err = %v)", missingDir, err)
 	}
 	if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("IsAlphaLockedBy(0) created lock file %q (lstat err = %v)", lockPath, err)
+		t.Errorf("ProbeAlphaLock() created lock file %q (lstat err = %v)", lockPath, err)
 	}
 }

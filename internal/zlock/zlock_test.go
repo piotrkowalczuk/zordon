@@ -35,21 +35,24 @@ func TestWorkspaceKeychain_TryLockZordon(t *testing.T) {
 }
 
 func TestWorkspaceKeychain_LockAlphaAndWaitUnlockedAlpha(t *testing.T) {
-	kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(t.TempDir())
+	wsDir := t.TempDir()
+	kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
 
 	synctest.Test(t, func(t *testing.T) {
-		if kc.IsAlphaLockedBy(os.Getpid()) {
-			t.Fatal("IsAlphaLockedBy true before LockAlpha")
+		pid, locked, err := kc.ProbeAlphaLock()
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock before LockAlpha = (%d, %v, %v), want (0, false, nil)", pid, locked, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(wsDir, AlphaLockName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("ProbeAlphaLock created %s before LockAlpha (err=%v)", AlphaLockName, statErr)
 		}
 		unlock, err := kc.LockAlpha(t.Context())
 		if err != nil {
 			t.Fatalf("LockAlpha: %v", err)
 		}
-		if !kc.IsAlphaLockedBy(os.Getpid()) {
-			t.Fatal("IsAlphaLockedBy(self) false while holding LockAlpha")
-		}
-		if kc.IsAlphaLockedBy(os.Getpid() + 100000) {
-			t.Fatal("IsAlphaLockedBy(otherPID) true while held by self")
+		pid, locked, err = kc.ProbeAlphaLock()
+		if err != nil || !locked || pid != os.Getpid() {
+			t.Fatalf("ProbeAlphaLock while holding LockAlpha = (%d, %v, %v), want (%d, true, nil)", pid, locked, err, os.Getpid())
 		}
 		go func() {
 			select {
@@ -62,8 +65,9 @@ func TestWorkspaceKeychain_LockAlphaAndWaitUnlockedAlpha(t *testing.T) {
 		if err := kc.WaitUnlockedAlpha(t.Context()); err != nil {
 			t.Fatalf("WaitUnlockedAlpha: %v", err)
 		}
-		if kc.IsAlphaLockedBy(os.Getpid()) {
-			t.Fatal("IsAlphaLockedBy true after unlock")
+		pid, locked, err = kc.ProbeAlphaLock()
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock after unlock = (%d, %v, %v), want (0, false, nil)", pid, locked, err)
 		}
 	})
 }
@@ -182,18 +186,22 @@ func TestGlobalKeychain_TryLockPort_invalidPortPanics(t *testing.T) {
 	}
 }
 
-func TestWorkspaceKeychain_IsAlphaLockedBy_deadPID(t *testing.T) {
+func TestWorkspaceKeychain_ProbeAlphaLock_deadPID(t *testing.T) {
 	wsDir := t.TempDir()
 	kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
 	deadPID := reapedChildPID(t)
 
-	holdRawLockWithPID(t, filepath.Join(wsDir, "alpha.lock"), deadPID)
+	holdRawLockWithPID(t, filepath.Join(wsDir, AlphaLockName), deadPID)
 
-	if kc.IsAlphaLockedBy(deadPID) {
-		t.Errorf("IsAlphaLockedBy(%d) = true for dead process; want false", deadPID)
+	pid, locked, err := kc.ProbeAlphaLock()
+	if err != nil {
+		t.Fatalf("ProbeAlphaLock: %v", err)
 	}
-	if !kc.IsAlphaLockedBy(0) {
-		t.Error("IsAlphaLockedBy(0) = false while alpha.lock is held by another fd; want true")
+	if !locked {
+		t.Error("ProbeAlphaLock locked = false while alpha.lock is held by another fd; want true")
+	}
+	if pid != 0 {
+		t.Errorf("ProbeAlphaLock holderPID = %d for dead process %d; want 0", pid, deadPID)
 	}
 }
 

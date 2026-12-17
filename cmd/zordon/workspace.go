@@ -9,10 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/alphasfile"
@@ -42,7 +40,7 @@ func runWorkspaceList(out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if len(wss) == 0 && !zfs.Exists(proj.WorkspacesDir()) {
+	if len(wss) == 0 && !proj.HasWorkspacesDir() {
 		fmt.Fprintln(out, "(no workspaces; 'main' is the project root)")
 		return nil
 	}
@@ -74,8 +72,22 @@ func runWorkspaceCreate(ctx context.Context, log *zlog.Logger, out io.Writer, ar
 	if err != nil {
 		return err
 	}
-	if dir.Exists() {
-		return fmt.Errorf("%w: %q at %s", invocation.ErrWorkspaceExists, name.Name(), dir.String())
+	if lfi, lerr := zfs.Lstat(dir.String()); lerr == nil {
+		switch {
+		case lfi.Mode()&fs.ModeSymlink != 0:
+			if sfi, serr := zfs.Stat(dir.String()); zfs.IsMissingErr(serr) {
+				return fmt.Errorf("%w: %q at %s is a broken symlink (remove it with: zordon workspace rm %s)", invocation.ErrWorkspaceExists, name.Name(), dir.String(), name.Name())
+			} else if serr == nil && !sfi.IsDir() {
+				return fmt.Errorf("%w: %q at %s already exists and is not a directory; remove or move it manually", invocation.ErrWorkspaceExists, name.Name(), dir.String())
+			}
+			return fmt.Errorf("%w: %q at %s", invocation.ErrWorkspaceExists, name.Name(), dir.String())
+		case !lfi.IsDir():
+			return fmt.Errorf("%w: %q at %s already exists and is not a directory; remove or move it manually", invocation.ErrWorkspaceExists, name.Name(), dir.String())
+		default:
+			return fmt.Errorf("%w: %q at %s", invocation.ErrWorkspaceExists, name.Name(), dir.String())
+		}
+	} else if !zfs.IsMissingErr(lerr) {
+		return lerr
 	}
 
 	inv, err := ws.Invocation()
@@ -214,14 +226,7 @@ func runWorkspaceApply(log *zlog.Logger, out io.Writer, flag invocation.Workspac
 		return err
 	}
 	if !ws.IsMain() {
-		dir, err := ws.Path()
-		if err != nil {
-			return err
-		}
-		if dir.Missing() {
-			return fmt.Errorf("no such workspace %q; create it with: zordon workspace create %s", ws.Name().Name(), ws.Name().Name())
-		}
-		if err := verifyWorkspaceDirExactCase(ws); err != nil {
+		if _, err := ws.VerifyExists(); err != nil {
 			return err
 		}
 	}
@@ -373,14 +378,15 @@ func runWorkspaceRm(log *zlog.Logger, args []string, force bool, kc zlock.Global
 		return err
 	}
 	ws := proj.Workspace(name)
-	dir, err := ws.Path()
+	dir, err := ws.VerifyExists()
 	if err != nil {
-		return err
-	}
-	if dir.Missing() {
-		return fmt.Errorf("no such workspace %q", name.Name())
-	}
-	if err := verifyWorkspaceDirExactCase(ws); err != nil {
+		if errors.Is(err, invocation.ErrBrokenWorkspaceLink) {
+			if rmErr := ws.Remove(); rmErr != nil {
+				return rmErr
+			}
+			log.Info("zordon", "removed broken workspace symlink %s", ws.Dir())
+			return nil
+		}
 		return err
 	}
 	inv, err := ws.Invocation()
@@ -392,7 +398,7 @@ func runWorkspaceRm(log *zlog.Logger, args []string, force bool, kc zlock.Global
 		if !force {
 			return fmt.Errorf("cannot verify whether workspace %q alpha is stopped (%w); run `zordon stop` inside %s first, or pass --force", name.Name(), err, dir.String())
 		}
-		log.Warn("zordon", "removing workspace %q despite control socket probe error (--force): %v", name.Name(), err)
+		log.Warn("zordon", "removing workspace %q despite alpha liveness probe error (--force): %v", name.Name(), err)
 	} else if running {
 		if !force {
 			return fmt.Errorf("workspace %q still has a running alpha; run `zordon stop` inside %s first, or pass --force", name.Name(), dir.String())
@@ -418,49 +424,24 @@ func runWorkspaceRm(log *zlog.Logger, args []string, force bool, kc zlock.Global
 	return nil
 }
 
-func verifyWorkspaceDirExactCase(ws invocation.Workspace) error {
-	entries, err := zfs.ReadDir(ws.Project().WorkspacesDir())
-	if err != nil {
-		return nil
-	}
-	want := ws.Name().Name()
-	for _, e := range entries {
-		if e.Name() == want {
-			return nil
-		}
-	}
-	for _, e := range entries {
-		if strings.EqualFold(e.Name(), want) {
-			return fmt.Errorf("workspace %q does not match on-disk directory %q; pass --workspace=%s", want, e.Name(), e.Name())
-		}
-	}
-	return fmt.Errorf("no such workspace %q; create it with: zordon workspace create %s", want, want)
-}
-
 func workspaceAlphaRunning(inv *invocation.InvocationState, kc zlock.GlobalKeychain) (bool, error) {
-	if kc.IsSet() && zfs.Exists(filepath.Join(inv.StateDir, "alpha.lock")) && kc.ForWorkspace(inv.StateDir).IsAlphaLockedBy(0) {
-		return true, nil
-	}
-	for _, sock := range inv.SocketPaths() {
-		fi, err := zfs.Lstat(sock)
+	if kc.IsSet() {
+		_, locked, err := kc.ForWorkspace(inv.StateDir).ProbeAlphaLock()
 		if err != nil {
-			if zfs.IsMissingErr(err) {
-				continue
-			}
-			return false, fmt.Errorf("inspect control socket %s: %w", sock, err)
+			return false, fmt.Errorf("probe alpha lock: %w", err)
 		}
-		if fi.Mode()&fs.ModeSocket == 0 {
-			continue
-		}
-		c, err := control.Dial(sock, 200*time.Millisecond)
-		if err == nil {
-			_ = c.Close()
+		if locked {
 			return true, nil
 		}
-		if zfs.IsMissingErr(err) || errors.Is(err, syscall.ECONNREFUSED) {
-			continue
+	}
+	for _, sock := range inv.SocketPaths() {
+		listening, err := control.IsListening(sock, 200*time.Millisecond)
+		if err != nil {
+			return false, fmt.Errorf("probe control socket %s: %w", sock, err)
 		}
-		return false, fmt.Errorf("probe control socket %s: %w", sock, err)
+		if listening {
+			return true, nil
+		}
 	}
 	return false, nil
 }
@@ -481,12 +462,8 @@ func runWorkspaceServiceAdd(ctx context.Context, log *zlog.Logger, out io.Writer
 		return err
 	}
 	ws := proj.Workspace(name)
-	dir, err := ws.Path()
-	if err != nil {
+	if _, err := ws.VerifyExists(); err != nil {
 		return err
-	}
-	if dir.Missing() {
-		return fmt.Errorf("no such workspace %q; create it with: zordon workspace create %s", name.Name(), name.Name())
 	}
 	// Render only: `service add` needs the branch template, but rewriting the
 	// workspace's files is not part of adding a checkout — run
@@ -573,19 +550,9 @@ func runWorkspaceServiceRm(ctx context.Context, log *zlog.Logger, out io.Writer,
 		return err
 	}
 	ws := proj.Workspace(name)
-	wsPath, err := ws.Path()
-	if err != nil {
+	if _, err := ws.VerifyExists(); err != nil {
 		return err
 	}
-	if wsPath.Missing() {
-		return fmt.Errorf("no such workspace %q", name.Name())
-	}
-	dir := wsPath.String()
-	srcDir, err := zfs.NewPathBuilder(dir, zfs.ConfinedRelative()).Build("src")
-	if err != nil {
-		return err
-	}
-	srcBuilder := zfs.NewPathBuilder(srcDir.String(), zfs.ConfinedRelative())
 	af := ws.Project().Alphasfile()
 	metas, err := parseServices(zordonHome, kc, af)
 	if err != nil {
@@ -618,7 +585,7 @@ func runWorkspaceServiceRm(ctx context.Context, log *zlog.Logger, out io.Writer,
 			if m == nil || m.Package == nil || !m.Workspaceable() {
 				return fmt.Errorf("service %q has no git/dir primary; nothing to remove (it runs from $PATH)", svcName)
 			}
-			dest, err := srcBuilder.Build(filepath.FromSlash(svcName))
+			dest, err := ws.ConfinedCheckoutPath(svcName)
 			if err != nil {
 				return fmt.Errorf("%s: %w", svcName, err)
 			}
@@ -634,7 +601,7 @@ func runWorkspaceServiceRm(ctx context.Context, log *zlog.Logger, out io.Writer,
 			if m == nil || m.Package == nil || !m.Workspaceable() {
 				continue
 			}
-			dest, err := srcBuilder.Build(filepath.FromSlash(svcName))
+			dest, err := ws.ConfinedCheckoutPath(svcName)
 			if err != nil {
 				return fmt.Errorf("%s: %w", svcName, err)
 			}
@@ -716,15 +683,6 @@ type checkoutItem struct {
 }
 
 func planCheckoutServices(spec *alphasfile.WorkspaceSpec, ws invocation.Workspace, metas []*alphasfile.ServiceMeta, picks []string, zordonHome string) ([]checkoutItem, error) {
-	wsPath, err := ws.Path()
-	if err != nil {
-		return nil, err
-	}
-	srcDir, err := zfs.NewPathBuilder(wsPath.String(), zfs.ConfinedRelative()).Build("src")
-	if err != nil {
-		return nil, err
-	}
-	srcBuilder := zfs.NewPathBuilder(srcDir.String(), zfs.ConfinedRelative())
 	byName := make(map[string]*alphasfile.ServiceMeta, len(metas))
 	for _, m := range metas {
 		byName[m.Name] = m
@@ -755,7 +713,7 @@ func planCheckoutServices(spec *alphasfile.WorkspaceSpec, ws invocation.Workspac
 	af := ws.Project().Alphasfile()
 	items := make([]checkoutItem, len(targets))
 	for i, target := range targets {
-		destPath, err := srcBuilder.Build(filepath.FromSlash(target.svc))
+		destPath, err := ws.ConfinedCheckoutPath(target.svc)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", target.svc, err)
 		}

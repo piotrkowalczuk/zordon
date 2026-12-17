@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -55,124 +56,11 @@ func discoverChain(zordonHome string) (chain []string, invocationFile string, er
 	if err != nil {
 		return nil, "", err
 	}
-	realLeaf, err := zfs.EvalExisting(filepath.Dir(invocationFile))
+	chain, err = invocation.DiscoverFederationChain(invocationFile, zordonHome)
 	if err != nil {
-		return nil, "", fmt.Errorf("resolve invocation dir: %w", err)
-	}
-
-	var (
-		absHome   string
-		realBound string
-		canClimb  = true
-	)
-	if zordonHome != "" {
-		absHome, err = filepath.Abs(zordonHome)
-		if err != nil {
-			return nil, "", fmt.Errorf("resolve zordon home: %w", err)
-		}
-		realHome, err := zfs.EvalExisting(absHome)
-		if err != nil {
-			return nil, "", fmt.Errorf("resolve zordon home: %w", err)
-		}
-		realBound = filepath.Dir(realHome)
-		canClimb = zfs.Within(realBound, realLeaf)
-	}
-
-	var found []string
-	if st, e := zfs.Stat(invocationFile); e == nil && !st.IsDir() {
-		found = append(found, invocationFile)
-	}
-
-	if canClimb && (realBound == "" || realLeaf != realBound) {
-		dir := filepath.Dir(realLeaf)
-		for dir != realLeaf {
-			if realBound != "" && !zfs.Within(realBound, dir) {
-				break
-			}
-			cand := filepath.Join(dir, invocation.AlphasfileName)
-			if st, e := zfs.Stat(cand); e == nil && !st.IsDir() {
-				if err := validateParentAlphasfile(cand, st); err != nil {
-					return nil, "", err
-				}
-				found = append(found, cand)
-			}
-			if realBound != "" && dir == realBound {
-				break
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	slices.Reverse(found)
-	chain = found
-
-	if absHome != "" {
-		global := filepath.Join(absHome, invocation.AlphasfileName)
-		if st, e := zfs.Stat(global); e == nil && !st.IsDir() && !containsResolvedPath(chain, global) {
-			if err := validateParentAlphasfile(global, st); err != nil {
-				return nil, "", err
-			}
-			chain = append([]string{global}, chain...)
-		}
+		return nil, "", err
 	}
 	return chain, invocationFile, nil
-}
-
-func validateParentAlphasfile(cand string, st zfs.FileInfo) error {
-	owned, err := zfs.OwnedByCurrentUser(cand)
-	if err != nil {
-		return fmt.Errorf("federation parent %s: %w", cand, err)
-	}
-	if !owned {
-		return fmt.Errorf("federation parent %s: refused because it is not owned by the current user", cand)
-	}
-	if st.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("federation parent %s: refused because file is world-writable (mode %#o)", cand, st.Mode().Perm())
-	}
-	dir := filepath.Dir(cand)
-	worldWritable, err := zfs.IsWorldWritableDir(dir)
-	if err != nil {
-		return fmt.Errorf("federation parent %s: %w", cand, err)
-	}
-	if worldWritable {
-		return fmt.Errorf("federation parent %s: refused because directory %s is world-writable", cand, dir)
-	}
-	if realCand, err := zfs.EvalExisting(cand); err == nil {
-		if realDir := filepath.Dir(realCand); realDir != dir {
-			worldWritable, err := zfs.IsWorldWritableDir(realDir)
-			if err != nil {
-				return fmt.Errorf("federation parent %s: %w", cand, err)
-			}
-			if worldWritable {
-				return fmt.Errorf("federation parent %s: refused because target directory %s is world-writable", cand, realDir)
-			}
-		}
-	}
-	return nil
-}
-
-func containsResolvedPath(paths []string, target string) bool {
-	if slices.Contains(paths, target) {
-		return true
-	}
-	targetInfo, targetStatErr := zfs.Stat(target)
-	realTarget, targetEvalErr := zfs.EvalExisting(target)
-	for _, p := range paths {
-		if targetStatErr == nil {
-			if pInfo, err := zfs.Stat(p); err == nil && zfs.SameFile(targetInfo, pInfo) {
-				return true
-			}
-		}
-		if targetEvalErr == nil {
-			if realP, err := zfs.EvalExisting(p); err == nil && realP == realTarget {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // level is one Alphasfile in the chain plus its resolved invocation identity
@@ -535,7 +423,17 @@ func runClean(ctx context.Context, log *zlog.Logger, alphaBin, alphaLog string, 
 		oldHasLock := false
 		if old != nil {
 			oldPID = old.PID
-			oldHasLock = lvl.Keychain().IsAlphaLockedBy(oldPID)
+			holderPID, locked, probeErr := lvl.Keychain().ProbeAlphaLock()
+			if probeErr != nil {
+				return fmt.Errorf("%s: probe alpha lock: %w", lvl.Path(), probeErr)
+			}
+			oldHasLock = locked && oldPID > 0 && holderPID == oldPID
+		} else {
+			_, locked, probeErr := lvl.Keychain().ProbeAlphaLock()
+			if probeErr != nil {
+				return fmt.Errorf("%s: probe alpha lock: %w", lvl.Path(), probeErr)
+			}
+			oldHasLock = locked
 		}
 		if err := waitAlphaGone(ctx, lvl.Keychain(), oldSock, oldPID, oldHasLock, timeout, log); err != nil {
 			return fmt.Errorf("%s: waiting for alpha to stop before clean: %w", lvl.Path(), err)
@@ -697,8 +595,10 @@ func waitAlphaGone(ctx context.Context, kc zlock.WorkspaceKeychain, sock string,
 	if err := waitSocketGone(waitCtx, sock); err != nil {
 		return wrapAlphaTeardownErr(err, oldPID, timeout)
 	}
-	if err := kc.WaitUnlockedAlpha(waitCtx); err != nil {
-		return wrapAlphaTeardownErr(err, oldPID, timeout)
+	if oldHasLock {
+		if err := kc.WaitUnlockedAlpha(waitCtx); err != nil {
+			return wrapAlphaTeardownErr(err, oldPID, timeout)
+		}
 	}
 	if oldPID > 0 && !oldHasLock && zfs.ProcessAlive(oldPID) {
 		if log != nil {
@@ -770,11 +670,15 @@ func wrapAlphaTeardownErr(err error, oldPID int, timeout time.Duration) error {
 func waitSocketGone(ctx context.Context, sock string) error {
 	delay := 20 * time.Millisecond
 	for {
-		c, err := control.Dial(sock, 100*time.Millisecond)
+		listening, err := control.IsListening(sock, 100*time.Millisecond)
 		if err != nil {
+			var ne net.Error
+			if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &ne) || !ne.Timeout()) {
+				return err
+			}
+		} else if !listening {
 			return nil
 		}
-		_ = c.Close()
 		select {
 		case <-ctx.Done():
 			return errors.New("old alpha still listening")
