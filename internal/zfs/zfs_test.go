@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1436,6 +1437,505 @@ func TestValidateAppendLogInfo_rejectsForeignOwner(t *testing.T) {
 	}
 }
 
+func TestIsExistErr(t *testing.T) {
+	cases := map[string]struct {
+		err  error
+		want bool
+	}{
+		"nil":            {err: nil, want: false},
+		"not exist":      {err: os.ErrNotExist, want: false},
+		"unrelated":      {err: errors.New("boom"), want: false},
+		"direct exist":   {err: os.ErrExist, want: true},
+		"wrapped exist":  {err: fmt.Errorf("create: %w", os.ErrExist), want: true},
+		"syscall eexist": {err: &os.PathError{Op: "mkdir", Path: "/x", Err: syscall.EEXIST}, want: true},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := IsExistErr(c.err); got != c.want {
+				t.Errorf("IsExistErr(%v) = %v; want %v", c.err, got, c.want)
+			}
+		})
+	}
+}
+
+func TestMkdirShared(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "ws")
+
+	if err := MkdirShared(dir); err != nil {
+		t.Fatalf("MkdirShared(%s): %v", dir, err)
+	}
+	assertDirMode(t, dir, 0o755)
+
+	if err := MkdirShared(dir); !IsExistErr(err) {
+		t.Errorf("second MkdirShared(%s) = %v; want IsExistErr", dir, err)
+	}
+
+	nested := filepath.Join(base, "missing-parent", "child")
+	if err := MkdirShared(nested); !IsMissingErr(err) {
+		t.Errorf("MkdirShared(missing parent) = %v; want IsMissingErr", err)
+	}
+
+	for _, bad := range []string{"", "   "} {
+		assertPanicsWithPrefix(t, fmt.Sprintf("MkdirShared(%q)", bad), "zfs: ", func() {
+			_ = MkdirShared(bad)
+		})
+	}
+}
+
+func TestProbeLock_missingCreatesNothing(t *testing.T) {
+	t.Run("missing state dir", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "does-not-exist")
+		pid, locked, err := ProbeLock(stateDir, "alpha")
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeLock(missing dir) = (%d, %v, %v); want (0, false, nil)", pid, locked, err)
+		}
+		if _, lerr := os.Lstat(stateDir); !IsMissingErr(lerr) {
+			t.Fatalf("ProbeLock created missing stateDir: lstat=%v", lerr)
+		}
+	})
+
+	t.Run("existing dir missing lock file", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pid, locked, err := ProbeLock(stateDir, "alpha")
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeLock(missing file) = (%d, %v, %v); want (0, false, nil)", pid, locked, err)
+		}
+		entries, rerr := os.ReadDir(stateDir)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("ProbeLock created entries in stateDir: %v", entries)
+		}
+	})
+
+	t.Run("stateDir is a regular file", func(t *testing.T) {
+		notDir := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(notDir, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pid, locked, err := ProbeLock(notDir, "alpha")
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeLock(ENOTDIR) = (%d, %v, %v); want (0, false, nil)", pid, locked, err)
+		}
+	})
+}
+
+func TestProbeLock_unlockedHeldAndConcurrent(t *testing.T) {
+	t.Run("unlocked file with stale pid is not truncated", func(t *testing.T) {
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "alpha.lock")
+		const staleContent = "99999\n"
+		if err := os.WriteFile(lockPath, []byte(staleContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		pid, locked, err := ProbeLock(dir, "alpha")
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeLock(unlocked) = (%d, %v, %v); want (0, false, nil)", pid, locked, err)
+		}
+		got, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != staleContent {
+			t.Errorf("ProbeLock mutated unlocked lock file: got %q, want %q", string(got), staleContent)
+		}
+	})
+
+	t.Run("held lock with live pid", func(t *testing.T) {
+		dir := t.TempDir()
+		unlock, err := TryLock(dir, "alpha")
+		if err != nil {
+			t.Fatalf("TryLock: %v", err)
+		}
+		defer unlock()
+
+		lockPath := filepath.Join(dir, "alpha.lock")
+		before, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pid, locked, err := ProbeLock(dir, "alpha")
+		if err != nil || !locked || pid != os.Getpid() {
+			t.Fatalf("ProbeLock(held live) = (%d, %v, %v); want (%d, true, nil)", pid, locked, err, os.Getpid())
+		}
+		after, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Errorf("ProbeLock modified held lock file: got %q, want %q", string(after), string(before))
+		}
+	})
+
+	t.Run("held lock with dead pid without truncating", func(t *testing.T) {
+		dir := t.TempDir()
+		deadPID := reapedChildPID(t)
+		lockPath := filepath.Join(dir, "alpha.lock")
+		holdRawLockWithPID(t, lockPath, deadPID)
+		wantContent := strconv.Itoa(deadPID) + "\n"
+
+		pid, locked, err := ProbeLock(dir, "alpha")
+		if err != nil || !locked || pid != 0 {
+			t.Fatalf("ProbeLock(held dead) = (%d, %v, %v); want (0, true, nil)", pid, locked, err)
+		}
+		after, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != wantContent {
+			t.Errorf("ProbeLock modified dead-PID lock file: got %q, want %q", string(after), wantContent)
+		}
+	})
+
+	t.Run("concurrent shared probes do not conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "alpha.lock")
+		if err := os.WriteFile(lockPath, []byte("12345\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+			_ = f.Close()
+			t.Fatalf("LOCK_SH: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		})
+
+		pid, locked, err := ProbeLock(dir, "alpha")
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeLock(concurrent LOCK_SH) = (%d, %v, %v); want (0, false, nil)", pid, locked, err)
+		}
+	})
+}
+
+func TestProbeLock_rejectsInvalidTargets(t *testing.T) {
+	t.Run("symlink to regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real.lock")
+		if err := os.WriteFile(target, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "alpha.lock")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		_, locked, err := ProbeLock(dir, "alpha")
+		if err == nil || locked || !errors.Is(err, syscall.ELOOP) || !strings.Contains(err.Error(), "must not be a symlink") {
+			t.Fatalf("ProbeLock(symlink) = (locked=%v, err=%v); want ELOOP symlink error", locked, err)
+		}
+	})
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "alpha.lock")
+		if err := os.Symlink(filepath.Join(dir, "missing"), link); err != nil {
+			t.Fatal(err)
+		}
+		_, locked, err := ProbeLock(dir, "alpha")
+		if err == nil || locked || !errors.Is(err, syscall.ELOOP) || !strings.Contains(err.Error(), "must not be a symlink") {
+			t.Fatalf("ProbeLock(dangling symlink) = (locked=%v, err=%v); want ELOOP symlink error", locked, err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "alpha.lock"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, locked, err := ProbeLock(dir, "alpha")
+		if err == nil || locked || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("ProbeLock(dir) = (locked=%v, err=%v); want not-a-regular-file error", locked, err)
+		}
+	})
+
+	t.Run("FIFO without blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		fifo := filepath.Join(dir, "alpha.lock")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := ProbeLock(dir, "alpha")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("ProbeLock(FIFO) = %v; want not-a-regular-file error", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ProbeLock(FIFO) blocked")
+		}
+	})
+
+	t.Run("unix domain socket", func(t *testing.T) {
+		dir := shortTempDir(t)
+		sock := filepath.Join(dir, "alpha.lock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		_, locked, err := ProbeLock(dir, "alpha")
+		if err == nil || locked || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("ProbeLock(socket) = (locked=%v, err=%v); want not-a-regular-file error", locked, err)
+		}
+	})
+
+	t.Run("unreadable lock file EACCES", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("cannot verify EACCES behavior as root (ZORDON_REQUIRE_NONROOT=1)")
+			}
+			return
+		}
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "alpha.lock")
+		if err := os.WriteFile(lockPath, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockPath, 0o600) })
+
+		_, locked, err := ProbeLock(dir, "alpha")
+		if err == nil || locked || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("ProbeLock(chmod 000) = (locked=%v, err=%v); want ErrPermission", locked, err)
+		}
+	})
+
+	t.Run("unsearchable stateDir EACCES", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("cannot verify EACCES behavior as root (ZORDON_REQUIRE_NONROOT=1)")
+			}
+			return
+		}
+		dir := filepath.Join(t.TempDir(), "sealed")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		_, locked, err := ProbeLock(dir, "alpha")
+		if err == nil || locked || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("ProbeLock(sealed dir) = (locked=%v, err=%v); want ErrPermission", locked, err)
+		}
+	})
+}
+
+func TestProbeLock_panicsOnInvalidArgs(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]struct {
+		stateDir string
+		name     string
+	}{
+		"empty stateDir":  {stateDir: "", name: "alpha"},
+		"empty name":      {stateDir: dir, name: ""},
+		"whitespace name": {stateDir: dir, name: "   "},
+		"dotdot":          {stateDir: dir, name: ".."},
+		"slash":           {stateDir: dir, name: "/"},
+		"colons":          {stateDir: dir, name: ":::"},
+	}
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			assertPanicsWithPrefix(t, fmt.Sprintf("ProbeLock(%q, %q)", c.stateDir, c.name), "zfs: ", func() {
+				_, _, _ = ProbeLock(c.stateDir, c.name)
+			})
+		})
+	}
+}
+
+func TestLookPathIn(t *testing.T) {
+	root := t.TempDir()
+	cwdDir := filepath.Join(root, "cwd")
+	badDir := filepath.Join(root, "bad")
+	goodDir := filepath.Join(root, "good")
+	laterDir := filepath.Join(root, "later")
+	for _, d := range []string{cwdDir, badDir, goodDir, laterDir} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(cwdDir)
+
+	// Executable in CWD must never be matched via empty PATH segments.
+	writeExecFixture(t, filepath.Join(cwdDir, "mytool"), 0o755)
+
+	// badDir has non-executable file, directory, and executable FIFO.
+	writeExecFixture(t, filepath.Join(badDir, "mytool"), 0o644)
+	if err := os.Mkdir(filepath.Join(badDir, "dirtool"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(badDir, "fifotool")
+	if err := syscall.Mkfifo(fifo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fifo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	goodBin := filepath.Join(goodDir, "mytool")
+	writeExecFixture(t, goodBin, 0o755)
+	goodDirTool := filepath.Join(goodDir, "dirtool")
+	writeExecFixture(t, goodDirTool, 0o755)
+	goodFifoTool := filepath.Join(goodDir, "fifotool")
+	writeExecFixture(t, goodFifoTool, 0o755)
+
+	symTarget := filepath.Join(root, "real-symtool")
+	writeExecFixture(t, symTarget, 0o755)
+	goodSym := filepath.Join(goodDir, "symtool")
+	if err := os.Symlink(symTarget, goodSym); err != nil {
+		t.Fatal(err)
+	}
+
+	laterBin := filepath.Join(laterDir, "mytool")
+	writeExecFixture(t, laterBin, 0o755)
+
+	sep := string(os.PathListSeparator)
+	cases := map[string]struct {
+		pathEnv string
+		name    string
+		want    string
+		wantOK  bool
+	}{
+		"empty pathEnv":         {pathEnv: "", name: "mytool"},
+		"empty name":            {pathEnv: goodDir, name: ""},
+		"dot name":              {pathEnv: goodDir, name: "."},
+		"dotdot name":           {pathEnv: goodDir, name: ".."},
+		"slash in name":         {pathEnv: goodDir, name: "sub/mytool"},
+		"abs name":              {pathEnv: goodDir, name: goodBin},
+		"only empty segments":   {pathEnv: sep + sep, name: "mytool"},
+		"leading empty skips":   {pathEnv: sep + badDir, name: "mytool"},
+		"trailing empty skips":  {pathEnv: badDir + sep, name: "mytool"},
+		"middle empty skips":    {pathEnv: badDir + sep + sep + goodDir, name: "mytool", want: goodBin, wantOK: true},
+		"skips non-exec":        {pathEnv: badDir + sep + goodDir, name: "mytool", want: goodBin, wantOK: true},
+		"skips dir":             {pathEnv: badDir + sep + goodDir, name: "dirtool", want: goodDirTool, wantOK: true},
+		"skips executable fifo": {pathEnv: badDir + sep + goodDir, name: "fifotool", want: goodFifoTool, wantOK: true},
+		"first match wins":      {pathEnv: goodDir + sep + laterDir, name: "mytool", want: goodBin, wantOK: true},
+		"symlink to exec":       {pathEnv: goodDir, name: "symtool", want: goodSym, wantOK: true},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, ok := LookPathIn(c.pathEnv, c.name)
+			if ok != c.wantOK || got != c.want {
+				t.Errorf("LookPathIn(%q, %q) = (%q, %v); want (%q, %v)", c.pathEnv, c.name, got, ok, c.want, c.wantOK)
+			}
+		})
+	}
+}
+
+func TestValidateRegularFileTarget(t *testing.T) {
+	base := shortTempDir(t)
+
+	reg := filepath.Join(base, "regular.txt")
+	if err := os.WriteFile(reg, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(base, "sym.txt")
+	if err := os.Symlink(reg, sym); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(base, "dangling.txt")
+	if err := os.Symlink(filepath.Join(base, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(base, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(base, "a.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	cases := map[string]struct {
+		path           string
+		wantErr        bool
+		wantPathEscape bool
+		wantSubstr     string
+	}{
+		"missing":          {path: filepath.Join(base, "new.txt")},
+		"regular file":     {path: reg},
+		"symlink":          {path: sym, wantErr: true, wantPathEscape: true, wantSubstr: "must not be a symlink"},
+		"dangling symlink": {path: dangling, wantErr: true, wantPathEscape: true, wantSubstr: "must not be a symlink"},
+		"directory":        {path: dir, wantErr: true, wantSubstr: "not a regular file"},
+		"fifo":             {path: fifo, wantErr: true, wantSubstr: "not a regular file"},
+		"unix socket":      {path: sock, wantErr: true, wantSubstr: "not a regular file"},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			err := ValidateRegularFileTarget(c.path)
+			if !c.wantErr {
+				if err != nil {
+					t.Fatalf("ValidateRegularFileTarget(%s) = %v; want nil", c.path, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ValidateRegularFileTarget(%s) = nil; want error", c.path)
+			}
+			if gotEscape := errors.Is(err, ErrPathEscape); gotEscape != c.wantPathEscape {
+				t.Errorf("errors.Is(%v, ErrPathEscape) = %v; want %v", err, gotEscape, c.wantPathEscape)
+			}
+			if c.wantSubstr != "" && !strings.Contains(err.Error(), c.wantSubstr) {
+				t.Errorf("error %q missing %q", err.Error(), c.wantSubstr)
+			}
+		})
+	}
+
+	t.Run("unsearchable parent EACCES", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("cannot verify EACCES behavior as root (ZORDON_REQUIRE_NONROOT=1)")
+			}
+			return
+		}
+		sealed := filepath.Join(base, "sealed")
+		if err := os.Mkdir(sealed, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sealed, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sealed, 0o700) })
+
+		err := ValidateRegularFileTarget(filepath.Join(sealed, "f.txt"))
+		if err == nil || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("ValidateRegularFileTarget(sealed) = %v; want ErrPermission", err)
+		}
+	})
+
+	for _, bad := range []string{"", "   "} {
+		assertPanicsWithPrefix(t, fmt.Sprintf("ValidateRegularFileTarget(%q)", bad), "zfs: ", func() {
+			_ = ValidateRegularFileTarget(bad)
+		})
+	}
+}
+
 func assertDirMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -1482,4 +1982,25 @@ func holdRawLockWithPID(t *testing.T, lockPath string, pid int) {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	})
+}
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	// Unix socket sun_path is capped at 104 bytes on Darwin.
+	dir, err := os.MkdirTemp("/tmp", "zfs-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func writeExecFixture(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", path, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("Chmod(%s): %v", path, err)
+	}
 }

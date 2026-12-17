@@ -1366,6 +1366,36 @@ func TestDenySubtree_selfSymlinkDoesNotDisableRule(t *testing.T) {
 	}
 }
 
+func TestPath_MkdirShared(t *testing.T) {
+	base := t.TempDir()
+	b := NewPathBuilder(base, ConfinedRelative())
+
+	p, err := b.Build("feature")
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if err := p.MkdirShared(); err != nil {
+		t.Fatalf("MkdirShared: %v", err)
+	}
+	assertDirMode(t, p.String(), 0o755)
+
+	if err := p.MkdirShared(); !IsExistErr(err) {
+		t.Errorf("second Path.MkdirShared = %v; want IsExistErr", err)
+	}
+
+	nested, err := b.Build("missing-parent/child")
+	if err != nil {
+		t.Fatalf("Build nested: %v", err)
+	}
+	if err := nested.MkdirShared(); !IsMissingErr(err) {
+		t.Errorf("Path.MkdirShared(missing parent) = %v; want IsMissingErr", err)
+	}
+
+	assertPanicsWithPrefix(t, "Path{}.MkdirShared()", "zfs: ", func() {
+		_ = (Path{}).MkdirShared()
+	})
+}
+
 func assertPanics(t *testing.T, desc string, fn func()) {
 	t.Helper()
 	defer func() {
