@@ -205,6 +205,64 @@ func (i *InvocationState) SocketPaths() []string {
 // AlphaLogPath lives in the (in-tree) state dir.
 func (i *InvocationState) AlphaLogPath() string { return filepath.Join(i.StateDir, "alpha.log") }
 
+// IsProjectRoot reports whether dir carries a regular Alphasfile manifest.
+func IsProjectRoot(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := zfs.Stat(filepath.Join(dir, AlphasfileName))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// HasWorkspaceMarker reports whether dir carries a regular .workspace marker file.
+func HasWorkspaceMarker(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := zfs.Stat(filepath.Join(dir, WorkspaceMarker))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// HasMainStateDir reports whether root contains a workspaces/main state directory.
+func HasMainStateDir(root string) bool {
+	if strings.TrimSpace(root) == "" {
+		return false
+	}
+	info, err := zfs.Stat(filepath.Join(root, WorkspacesDirName, MainWorkspace))
+	return err == nil && info.IsDir()
+}
+
+// IsWorkspacesDir reports whether dir names a project's workspaces directory:
+// either the canonical "workspaces" spelling, or a case-variant directory that
+// resolves to the same directory as its sibling "workspaces" (for example on a
+// case-insensitive filesystem or via a symlink).
+func IsWorkspacesDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	clean := filepath.Clean(dir)
+	base := filepath.Base(clean)
+	if base == WorkspacesDirName {
+		return true
+	}
+	if !strings.EqualFold(base, WorkspacesDirName) {
+		return false
+	}
+	parent := filepath.Dir(clean)
+	if parent == clean {
+		return false
+	}
+	fiDir, err := zfs.Stat(clean)
+	if err != nil || !fiDir.IsDir() {
+		return false
+	}
+	fiCanonical, err := zfs.Stat(filepath.Join(parent, WorkspacesDirName))
+	if err != nil || !fiCanonical.IsDir() {
+		return false
+	}
+	return zfs.SameFile(fiDir, fiCanonical)
+}
+
 // ResolveInvocation walks up from cwd to determine the run's identity, the way
 // git resolves a repo from any subdir:
 //
@@ -225,36 +283,46 @@ func ResolveInvocation(cwd string) (root, workspace, invocationDir string, err e
 	if err != nil {
 		return "", "", "", err
 	}
-	wsDir, wsRoot, inWorkspace := workspaceBoundary(abs)
-	if inWorkspace {
-		wsName, err := ParseWorkspaceName(filepath.Base(wsDir))
-		if err != nil {
-			return "", "", "", err
+	root, workspace, invocationDir, err = resolveInvocationLexical(abs)
+	if err == nil {
+		realAbs, evalErr := zfs.EvalExisting(abs)
+		if evalErr != nil || realAbs == abs {
+			return root, workspace, invocationDir, nil
 		}
-		if wsName.IsMain() {
-			return "", "", "", fmt.Errorf("invocation: %w (%s is the %q state directory, not a named workspace; run from %s instead)", ErrMainWorkspace, wsDir, MainWorkspace, wsRoot)
+		if workspace == MainWorkspace {
+			if _, _, inRealWS := workspaceBoundary(realAbs); inRealWS {
+				return resolveInvocationLexical(realAbs)
+			}
+			return root, workspace, invocationDir, nil
 		}
-		wsPath, err := NewProject(wsRoot).Workspace(wsName).Path()
-		if err != nil {
-			return "", "", "", err
+		if isWorkspaceAlias(root, invocationDir) {
+			return resolveInvocationLexical(realAbs)
 		}
-		if wsDir != wsPath.String() {
-			if _, err := zfs.NewPathBuilder(wsRoot, zfs.Confine(), zfs.StrictDescendant()).Check(wsDir); err != nil {
-				return "", "", "", err
+		return root, workspace, invocationDir, nil
+	}
+	if !errors.Is(err, ErrNoAlphasfile) {
+		if wsDir, wsRoot, inWS := workspaceBoundary(abs); inWS &&
+			wsDir != filepath.Join(wsRoot, WorkspacesDirName, filepath.Base(wsDir)) {
+			if _, checkErr := zfs.NewPathBuilder(wsRoot, zfs.Confine(), zfs.StrictDescendant()).Check(wsDir); checkErr == nil && isWorkspaceAlias(wsRoot, wsDir) {
+				if realAbs, evalErr := zfs.EvalExisting(abs); evalErr == nil && realAbs != abs {
+					return resolveInvocationLexical(realAbs)
+				}
 			}
 		}
-		return wsRoot, wsName.Name(), wsDir, nil
+		return "", "", "", err
 	}
-	for d := abs; ; {
-		if zfs.Exists(filepath.Join(d, AlphasfileName)) {
-			return d, MainWorkspace, d, nil
-		}
-		parent := filepath.Dir(d)
-		if parent == d {
-			return "", "", "", fmt.Errorf("invocation: %w at or above %s", ErrNoAlphasfile, abs)
-		}
-		d = parent
+	realAbs, evalErr := zfs.EvalExisting(abs)
+	if evalErr != nil || realAbs == abs {
+		return "", "", "", err
 	}
+	rRoot, rWS, rInv, rErr := resolveInvocationLexical(realAbs)
+	if rErr != nil {
+		if errors.Is(rErr, ErrNoAlphasfile) {
+			return "", "", "", err
+		}
+		return "", "", "", rErr
+	}
+	return rRoot, rWS, rInv, nil
 }
 
 // NewInvocationState builds the leaf invocation for a run started from cwd. It
@@ -294,63 +362,111 @@ func ConfigHash(afBytes, parentCtx []byte) string {
 	return shortSum(afBytes, parentCtx)
 }
 
-// workspaceBoundary walks up from abs to the enclosing workspace boundary.
-// The outermost conventional <root>/workspaces/<name> boundary (grandparent
-// carries Alphasfile) takes precedence over any nested workspaces/ dir or
-// .workspace marker inside a checked-out service repo. Case-variant
-// workspaces/ directory spellings on case-insensitive filesystems are
-// canonicalized to <root>/workspaces/<name>. Otherwise, the nearest ancestor
-// carrying .workspace without an Alphasfile of its own and with an enclosing
-// Alphasfile strictly above it is returned.
-func workspaceBoundary(abs string) (wsDir, root string, ok bool) {
-	var convDir, convRoot string
-	var markerDir, markerRoot string
-	for d := filepath.Clean(abs); ; {
-		parent := filepath.Dir(d)
-		if parent != d {
-			grandparent := filepath.Dir(parent)
-			if grandparent != parent && isWorkspacesDir(parent, grandparent) && zfs.Exists(filepath.Join(grandparent, AlphasfileName)) {
-				convDir = filepath.Join(grandparent, WorkspacesDirName, filepath.Base(d))
-				convRoot = grandparent
+func resolveInvocationLexical(abs string) (root, workspace, invocationDir string, err error) {
+	wsDir, wsRoot, inWorkspace := workspaceBoundary(abs)
+	if inWorkspace {
+		wsName, err := ParseWorkspaceName(filepath.Base(wsDir))
+		if err != nil {
+			return "", "", "", err
+		}
+		if wsName.IsMain() {
+			return "", "", "", fmt.Errorf("invocation: %w (%s is the %q state directory, not a named workspace; run from %s instead)", ErrMainWorkspace, wsDir, MainWorkspace, wsRoot)
+		}
+		wsPath, err := NewProject(wsRoot).Workspace(wsName).Path()
+		if err != nil {
+			return "", "", "", err
+		}
+		if wsDir != wsPath.String() {
+			if _, err := zfs.NewPathBuilder(wsRoot, zfs.Confine(), zfs.StrictDescendant()).Check(wsDir); err != nil {
+				return "", "", "", err
 			}
 		}
-		if markerDir != "" && markerRoot == "" && zfs.Exists(filepath.Join(d, AlphasfileName)) {
-			markerRoot = d
+		return wsRoot, wsName.Name(), wsDir, nil
+	}
+	for d := abs; ; {
+		if IsProjectRoot(d) {
+			return d, MainWorkspace, d, nil
 		}
-		if markerDir == "" && zfs.Exists(filepath.Join(d, WorkspaceMarker)) && !zfs.Exists(filepath.Join(d, AlphasfileName)) {
-			markerDir = d
+		parent := filepath.Dir(d)
+		if parent == d {
+			return "", "", "", fmt.Errorf("invocation: %w at or above %s", ErrNoAlphasfile, abs)
 		}
+		d = parent
+	}
+}
+
+func isWorkspaceAlias(wsRoot, wsDir string) bool {
+	cleanRoot := filepath.Clean(wsRoot)
+	cleanDir := filepath.Clean(wsDir)
+	realWs, err := zfs.EvalExisting(cleanDir)
+	if err != nil || realWs == cleanDir {
+		return false
+	}
+	if cleanDir == filepath.Join(cleanRoot, WorkspacesDirName, filepath.Base(cleanDir)) {
+		if filepath.Join(canonicalHashDir(filepath.Dir(cleanDir)), filepath.Base(cleanDir)) == realWs {
+			return false
+		}
+	}
+	realBoundaryDir, realBoundaryRoot, ok := workspaceBoundary(realWs)
+	if !ok {
+		return false
+	}
+	realRoot := canonicalHashDir(cleanRoot)
+	lexRel, err1 := filepath.Rel(cleanRoot, cleanDir)
+	realRel, err2 := filepath.Rel(realRoot, realBoundaryDir)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return realBoundaryRoot != realRoot || lexRel != realRel
+}
+
+// workspaceBoundary walks up from abs to the outermost enclosing workspace
+// boundary. Both conventional <root>/workspaces/<name> boundaries (grandparent
+// carries an Alphasfile) and .workspace marker boundaries (carrying .workspace
+// without an Alphasfile of their own, with an enclosing Alphasfile strictly
+// above) participate on equal footing so an outer boundary always shadows any
+// nested workspaces/ dir or .workspace marker inside a checked-out service
+// repo. Case-variant workspaces/ directory spellings on case-insensitive
+// filesystems are canonicalized to <root>/workspaces/<name>.
+func workspaceBoundary(abs string) (wsDir, root string, ok bool) {
+	var confirmedDir, confirmedRoot string
+	var pendingMarker string
+	for d := filepath.Clean(abs); ; {
+		projectRoot := IsProjectRoot(d)
+		if pendingMarker != "" && projectRoot {
+			confirmedDir = pendingMarker
+			confirmedRoot = d
+			pendingMarker = ""
+		}
+		if convDir, convRoot, ok := conventionalWorkspaceBoundary(d); ok {
+			confirmedDir = convDir
+			confirmedRoot = convRoot
+			pendingMarker = ""
+		} else if !projectRoot && HasWorkspaceMarker(d) {
+			pendingMarker = d
+		}
+		parent := filepath.Dir(d)
 		if parent == d {
 			break
 		}
 		d = parent
 	}
-	if convDir != "" {
-		return convDir, convRoot, true
-	}
-	if markerDir != "" && markerRoot != "" {
-		return markerDir, markerRoot, true
+	if confirmedDir != "" {
+		return confirmedDir, confirmedRoot, true
 	}
 	return "", "", false
 }
 
-func isWorkspacesDir(parent, grandparent string) bool {
-	base := filepath.Base(parent)
-	if base == WorkspacesDirName {
-		return true
+func conventionalWorkspaceBoundary(dir string) (wsDir, root string, ok bool) {
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return "", "", false
 	}
-	if !strings.EqualFold(base, WorkspacesDirName) {
-		return false
+	grandparent := filepath.Dir(parent)
+	if grandparent == parent || !IsWorkspacesDir(parent) || !IsProjectRoot(grandparent) {
+		return "", "", false
 	}
-	fiParent, err := zfs.Stat(parent)
-	if err != nil {
-		return false
-	}
-	fiCanonical, err := zfs.Stat(filepath.Join(grandparent, WorkspacesDirName))
-	if err != nil {
-		return false
-	}
-	return zfs.SameFile(fiParent, fiCanonical)
+	return filepath.Join(grandparent, WorkspacesDirName, filepath.Base(dir)), grandparent, true
 }
 
 // shortSum returns the first 16 hex chars of sha256(parts joined by 0-byte).

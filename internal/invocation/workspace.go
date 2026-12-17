@@ -249,7 +249,7 @@ func (w Workspace) Invocation() (*InvocationState, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !zfs.Exists(filepath.Join(absRoot, AlphasfileName)) {
+	if !IsProjectRoot(absRoot) {
 		return nil, fmt.Errorf("invocation: %w at %s", ErrNoAlphasfile, absRoot)
 	}
 	ws := NewProject(absRoot).Workspace(w.name)

@@ -241,6 +241,27 @@ func TestWorkspace_Invocation(t *testing.T) {
 		t.Fatalf("Invocation without Alphasfile = %v, want ErrNoAlphasfile", err)
 	}
 
+	// A directory, symlink-to-dir, or FIFO named Alphasfile must be rejected as ErrNoAlphasfile.
+	dirAF := t.TempDir()
+	if err := zfs.EnsureDir(filepath.Join(dirAF, AlphasfileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewProject(dirAF).Workspace(MainWorkspaceName()).Invocation(); !errors.Is(err, ErrNoAlphasfile) {
+		t.Fatalf("Invocation with Alphasfile dir = %v, want ErrNoAlphasfile", err)
+	}
+	linkDirAF := t.TempDir()
+	if err := zfs.Symlink(t.TempDir(), filepath.Join(linkDirAF, AlphasfileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewProject(linkDirAF).Workspace(MainWorkspaceName()).Invocation(); !errors.Is(err, ErrNoAlphasfile) {
+		t.Fatalf("Invocation with Alphasfile symlink-to-dir = %v, want ErrNoAlphasfile", err)
+	}
+	fifoAF := t.TempDir()
+	mustMkfifo(t, filepath.Join(fifoAF, AlphasfileName))
+	if _, err := NewProject(fifoAF).Workspace(MainWorkspaceName()).Invocation(); !errors.Is(err, ErrNoAlphasfile) {
+		t.Fatalf("Invocation with Alphasfile FIFO = %v, want ErrNoAlphasfile", err)
+	}
+
 	writeAlphasfile(t, root)
 	feat := proj.Workspace(mustParseWorkspaceName(t, "feature"))
 	if err := feat.Create(); err != nil {

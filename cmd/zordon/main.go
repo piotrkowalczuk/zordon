@@ -1151,25 +1151,8 @@ func runStop(ctx context.Context, log *zlog.Logger) (bool, error) {
 
 func resolveStopInvocation(cwd string) (*invocation.InvocationState, error) {
 	inv, err := invocation.NewInvocationState(cwd)
-	if err == nil {
-		if _, err := inv.WorkspaceName(); err != nil {
-			return nil, err
-		}
-		return inv, nil
-	}
-	if !errors.Is(err, invocation.ErrNoAlphasfile) {
+	if err != nil {
 		return nil, err
-	}
-	realCwd, realErr := zfs.EvalExisting(cwd)
-	if realErr != nil || realCwd == filepath.Clean(cwd) {
-		return nil, err
-	}
-	inv, realInvErr := invocation.NewInvocationState(realCwd)
-	if realInvErr != nil {
-		if errors.Is(realInvErr, invocation.ErrNoAlphasfile) {
-			return nil, err
-		}
-		return nil, realInvErr
 	}
 	if _, err := inv.WorkspaceName(); err != nil {
 		return nil, err
@@ -1362,31 +1345,34 @@ func isStrictSubdirOfInvocation(dir, invDir, realInvDir string) bool {
 // parent/global stack.
 func isDeletedInstanceBoundary(dir string, requireExplicitWorkspaceMarker bool) bool {
 	clean := filepath.Clean(dir)
-	if isExistingDir(filepath.Join(clean, invocation.WorkspacesDirName, invocation.MainWorkspace)) {
+	if invocation.HasMainStateDir(clean) {
 		return true
 	}
 	ws, err := invocation.ParseWorkspaceName(filepath.Base(clean))
 	if err != nil || ws.IsMain() {
 		return false
 	}
-	if zfs.Exists(filepath.Join(clean, invocation.WorkspaceMarker)) {
+	if invocation.HasWorkspaceMarker(clean) {
 		return true
 	}
 	parent := filepath.Dir(clean)
-	if parent == clean || !strings.EqualFold(filepath.Base(parent), invocation.WorkspacesDirName) {
+	if parent == clean || !invocation.IsWorkspacesDir(parent) {
 		return false
 	}
 	if !requireExplicitWorkspaceMarker {
 		return true
 	}
-	return isExistingDir(filepath.Join(parent, invocation.MainWorkspace)) ||
-		zfs.Exists(filepath.Join(clean, "alpha.log")) ||
-		zfs.Exists(filepath.Join(clean, "alpha.lock"))
+	return invocation.HasMainStateDir(filepath.Dir(parent)) || hasAlphaArtifacts(clean)
 }
 
-func isExistingDir(path string) bool {
-	info, err := zfs.Stat(path)
-	return err == nil && info.IsDir()
+func hasAlphaArtifacts(dir string) bool {
+	for _, name := range []string{"alpha.log", "alpha.lock"} {
+		info, err := zfs.Stat(filepath.Join(dir, name))
+		if err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
 
 func inferDeletedWorkspace(dir string) string {
@@ -1395,12 +1381,12 @@ func inferDeletedWorkspace(dir string) string {
 	if err != nil || ws.IsMain() {
 		return invocation.MainWorkspace
 	}
-	if zfs.Exists(filepath.Join(clean, invocation.WorkspaceMarker)) {
+	if invocation.HasWorkspaceMarker(clean) {
 		return ws.Name()
 	}
 	parent := filepath.Dir(clean)
-	if parent != clean && strings.EqualFold(filepath.Base(parent), invocation.WorkspacesDirName) &&
-		!zfs.Exists(filepath.Join(clean, invocation.WorkspacesDirName, invocation.MainWorkspace)) {
+	if parent != clean && invocation.IsWorkspacesDir(parent) &&
+		!invocation.HasMainStateDir(clean) {
 		return ws.Name()
 	}
 	return invocation.MainWorkspace
