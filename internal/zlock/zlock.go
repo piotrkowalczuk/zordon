@@ -8,13 +8,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
 )
+
+const AlphaLockName = "alpha.lock"
 
 type UnlockFunc = zfs.UnlockFunc
 type LockError = zfs.LockError
@@ -121,21 +122,30 @@ func (k WorkspaceKeychain) WaitUnlockedAlpha(ctx context.Context) error {
 	return zfs.WaitUnlocked(ctx, k.revealWorkspace(), "alpha")
 }
 
+// ProbeAlphaLock checks without side effects whether <workspaceDir>/alpha.lock
+// is currently held by another process.
+func (k WorkspaceKeychain) ProbeAlphaLock() (holderPID int, locked bool, err error) {
+	return zfs.ProbeLock(k.revealWorkspace(), "alpha")
+}
+
 // IsAlphaLockedBy reports whether <workspaceDir>/alpha.lock is currently held
 // by pid (or by any process when pid <= 0).
 func (k WorkspaceKeychain) IsAlphaLockedBy(pid int) bool {
-	if pid > 0 && !zfs.ProcessAlive(pid) {
+	holderPID, locked, err := k.ProbeAlphaLock()
+	if err != nil || !locked {
 		return false
 	}
-	unlock, err := zfs.TryLock(k.revealWorkspace(), "alpha")
-	if err == nil {
-		unlock()
+	return pid <= 0 || holderPID == pid
+}
+
+// HasAlphaLock reports whether stateDir contains a regular alpha.lock file
+// (following symlinks for compatibility with pre-hardening symlinked state).
+func HasAlphaLock(stateDir string) bool {
+	if strings.TrimSpace(stateDir) == "" {
 		return false
 	}
-	if lockErr, ok := errors.AsType[*LockError](err); ok {
-		return pid <= 0 || lockErr.HolderPID == pid
-	}
-	return false
+	info, err := zfs.Stat(filepath.Join(stateDir, AlphaLockName))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func (k GlobalKeychain) revealHome() string {

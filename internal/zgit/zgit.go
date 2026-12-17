@@ -361,6 +361,15 @@ func (s Sparse) IsEmpty() bool {
 	return len(s.paths) == 0
 }
 
+// IsRepoRoot reports whether dir holds a git checkout (.git directory or gitlink file).
+func IsRepoRoot(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := zfs.Stat(filepath.Join(dir, ".git"))
+	return err == nil && (info.IsDir() || info.Mode().IsRegular())
+}
+
 func (r Repo) requireValid() {
 	if r.IsZero() {
 		panic("zgit: zero-value Repo used — construct with ParseRepo")

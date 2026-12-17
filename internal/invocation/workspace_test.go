@@ -2,6 +2,7 @@ package invocation
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -441,6 +442,225 @@ func TestWorkspace_Remove_protectsMainStateFromCaseVariants(t *testing.T) {
 	}
 	if !zfs.Exists(mainData) {
 		t.Fatal("main workspace state was deleted")
+	}
+}
+
+func TestProject_HasWorkspacesDir(t *testing.T) {
+	missingProj := NewProject(t.TempDir())
+	if missingProj.HasWorkspacesDir() {
+		t.Error("HasWorkspacesDir() = true when missing, want false")
+	}
+
+	dirRoot := t.TempDir()
+	mustEnsureDir(t, filepath.Join(dirRoot, WorkspacesDirName))
+	if !NewProject(dirRoot).HasWorkspacesDir() {
+		t.Error("HasWorkspacesDir() = false for directory, want true")
+	}
+
+	symRoot := t.TempDir()
+	mustSymlink(t, t.TempDir(), filepath.Join(symRoot, WorkspacesDirName))
+	if !NewProject(symRoot).HasWorkspacesDir() {
+		t.Error("HasWorkspacesDir() = false for symlink to directory, want true")
+	}
+
+	fileRoot := t.TempDir()
+	writeFile(t, filepath.Join(fileRoot, WorkspacesDirName))
+	if NewProject(fileRoot).HasWorkspacesDir() {
+		t.Error("HasWorkspacesDir() = true for regular file, want false")
+	}
+
+	brokenRoot := t.TempDir()
+	mustSymlink(t, filepath.Join(t.TempDir(), "missing"), filepath.Join(brokenRoot, WorkspacesDirName))
+	if NewProject(brokenRoot).HasWorkspacesDir() {
+		t.Error("HasWorkspacesDir() = true for broken symlink, want false")
+	}
+}
+
+func TestWorkspace_ConfinedCheckoutPath(t *testing.T) {
+	t.Run("zero workspace panics", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("(Workspace{}).ConfinedCheckoutPath did not panic")
+			}
+		}()
+		_, _ = (Workspace{}).ConfinedCheckoutPath("api")
+	})
+
+	root := t.TempDir()
+	proj := NewProject(root)
+
+	if _, err := proj.Workspace(MainWorkspaceName()).ConfinedCheckoutPath("api"); !errors.Is(err, ErrMainWorkspace) {
+		t.Errorf("main ConfinedCheckoutPath = %v, want ErrMainWorkspace", err)
+	}
+
+	ws := proj.Workspace(mustParseWorkspaceName(t, "feat"))
+	if err := ws.Create(); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	got, err := ws.ConfinedCheckoutPath("pkg/comp/api")
+	if err != nil {
+		t.Fatalf("ConfinedCheckoutPath: %v", err)
+	}
+	want := filepath.Join(ws.Dir(), "src", "pkg", "comp", "api")
+	if got.String() != want {
+		t.Errorf("ConfinedCheckoutPath = %q, want %q", got.String(), want)
+	}
+
+	for _, bad := range []string{"", "../escape", "/etc/passwd"} {
+		if p, err := ws.ConfinedCheckoutPath(bad); err == nil {
+			t.Errorf("ConfinedCheckoutPath(%q) = (%q, nil), want error", bad, p.String())
+		}
+	}
+}
+
+func TestWorkspace_VerifyExists(t *testing.T) {
+	t.Run("main workspace", func(t *testing.T) {
+		root := t.TempDir()
+		ws := NewProject(root).Workspace(MainWorkspaceName())
+		got, err := ws.VerifyExists()
+		if err != nil || got.String() != root {
+			t.Fatalf("main VerifyExists() = (%q, %v), want (%q, nil)", got.String(), err, root)
+		}
+
+		missing := NewProject(filepath.Join(t.TempDir(), "gone")).Workspace(MainWorkspaceName())
+		if _, err := missing.VerifyExists(); !errors.Is(err, ErrNoWorkspace) {
+			t.Errorf("missing main VerifyExists() = %v, want ErrNoWorkspace", err)
+		}
+	})
+
+	t.Run("named workspace states", func(t *testing.T) {
+		root := t.TempDir()
+		proj := NewProject(root)
+		realWS := proj.Workspace(mustParseWorkspaceName(t, "feat"))
+		if _, err := realWS.VerifyExists(); !errors.Is(err, ErrNoWorkspace) {
+			t.Fatalf("missing VerifyExists() = %v, want ErrNoWorkspace", err)
+		}
+		if err := realWS.Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if got, err := realWS.VerifyExists(); err != nil || got.String() != realWS.Dir() {
+			t.Fatalf("existing VerifyExists() = (%q, %v), want (%q, nil)", got.String(), err, realWS.Dir())
+		}
+
+		// Confined symlink to existing workspace dir.
+		mustSymlink(t, "feat", filepath.Join(proj.WorkspacesDir(), "alias"))
+		aliasWS := proj.Workspace(mustParseWorkspaceName(t, "alias"))
+		if _, err := aliasWS.VerifyExists(); err != nil {
+			t.Errorf("confined symlink-to-dir VerifyExists() = %v, want nil", err)
+		}
+
+		// Internal broken symlink.
+		mustSymlink(t, "nonexistent", filepath.Join(proj.WorkspacesDir(), "broken"))
+		brokenWS := proj.Workspace(mustParseWorkspaceName(t, "broken"))
+		_, err := brokenWS.VerifyExists()
+		if !errors.Is(err, ErrBrokenWorkspaceLink) || !strings.Contains(err.Error(), "zordon workspace rm broken") {
+			t.Errorf("broken symlink VerifyExists() = %v, want ErrBrokenWorkspaceLink with rm hint", err)
+		}
+
+		// Regular file and FIFO.
+		writeFile(t, filepath.Join(proj.WorkspacesDir(), "reg"))
+		if _, err := proj.Workspace(mustParseWorkspaceName(t, "reg")).VerifyExists(); err == nil || !strings.Contains(err.Error(), "is not a workspace directory") {
+			t.Errorf("regular file VerifyExists() = %v, want non-directory error", err)
+		}
+		mustMkfifo(t, filepath.Join(proj.WorkspacesDir(), "pipe"))
+		if _, err := proj.Workspace(mustParseWorkspaceName(t, "pipe")).VerifyExists(); err == nil || !strings.Contains(err.Error(), "is not a workspace directory") {
+			t.Errorf("FIFO VerifyExists() = %v, want non-directory error", err)
+		}
+	})
+
+	t.Run("unreadable workspaces dir fails closed", func(t *testing.T) {
+		if !requireNonRoot(t) {
+			return
+		}
+		root := t.TempDir()
+		proj := NewProject(root)
+		ws := proj.Workspace(mustParseWorkspaceName(t, "feat"))
+		if err := ws.Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := os.Chmod(proj.WorkspacesDir(), 0o111); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(proj.WorkspacesDir(), 0o755) })
+
+		_, err := ws.VerifyExists()
+		if err == nil || !strings.Contains(err.Error(), "chmod u+rx") {
+			t.Errorf("VerifyExists(0111 workspaces dir) = %v, want chmod u+rx hint", err)
+		}
+		if err := ws.Remove(); err == nil || !strings.Contains(err.Error(), "chmod u+rx") {
+			t.Errorf("Remove(0111 workspaces dir) = %v, want chmod u+rx hint", err)
+		}
+	})
+
+	t.Run("case mismatch fails closed on case-insensitive FS", func(t *testing.T) {
+		root := t.TempDir()
+		proj := NewProject(root)
+		if err := proj.Workspace(mustParseWorkspaceName(t, "feat")).Create(); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if !sameCaseInsensitiveFS(t, root) {
+			return
+		}
+		upper := proj.Workspace(mustParseWorkspaceName(t, "FEAT"))
+		if _, err := upper.VerifyExists(); err == nil || !strings.Contains(err.Error(), `does not match on-disk directory "feat"`) {
+			t.Errorf("VerifyExists(FEAT) = %v, want case mismatch naming feat", err)
+		}
+		if err := upper.Remove(); err == nil || !strings.Contains(err.Error(), `does not match on-disk directory "feat"`) {
+			t.Errorf("Remove(FEAT) = %v, want case mismatch naming feat", err)
+		}
+		if !proj.Workspace(mustParseWorkspaceName(t, "feat")).Exists() {
+			t.Fatal("on-disk workspace feat was deleted by mismatched case Remove(FEAT)")
+		}
+	})
+}
+
+func TestWorkspace_Create_andRemove_nonDirAndConfinedSymlinks(t *testing.T) {
+	root := t.TempDir()
+	proj := NewProject(root)
+	mustEnsureDir(t, proj.WorkspacesDir())
+
+	// Regular file collision on Create wraps ErrWorkspaceExists.
+	regPath := filepath.Join(proj.WorkspacesDir(), "reg")
+	writeFile(t, regPath)
+	if err := proj.Workspace(mustParseWorkspaceName(t, "reg")).Create(); !errors.Is(err, ErrWorkspaceExists) {
+		t.Errorf("Create(existing file) = %v, want ErrWorkspaceExists", err)
+	}
+
+	// FIFO rejected by Remove and left intact.
+	fifoPath := filepath.Join(proj.WorkspacesDir(), "pipe")
+	mustMkfifo(t, fifoPath)
+	if err := proj.Workspace(mustParseWorkspaceName(t, "pipe")).Remove(); err == nil {
+		t.Error("Remove(FIFO) = nil, want error")
+	}
+	if _, err := os.Lstat(fifoPath); err != nil {
+		t.Fatalf("FIFO was deleted by Remove: %v", err)
+	}
+
+	// Confined symlink to regular file rejected by Remove and left intact.
+	fileLink := filepath.Join(proj.WorkspacesDir(), "filelink")
+	mustSymlink(t, "reg", fileLink)
+	if err := proj.Workspace(mustParseWorkspaceName(t, "filelink")).Remove(); err == nil {
+		t.Error("Remove(symlink to file) = nil, want error")
+	}
+	if _, err := os.Lstat(fileLink); err != nil {
+		t.Fatalf("symlink-to-file was deleted by Remove: %v", err)
+	}
+
+	// Confined symlink to directory unlinks only the symlink, preserving target dir.
+	realWS := proj.Workspace(mustParseWorkspaceName(t, "target"))
+	if err := realWS.Create(); err != nil {
+		t.Fatalf("Create(target): %v", err)
+	}
+	dirLink := filepath.Join(proj.WorkspacesDir(), "dirlink")
+	mustSymlink(t, "target", dirLink)
+	if err := proj.Workspace(mustParseWorkspaceName(t, "dirlink")).Remove(); err != nil {
+		t.Fatalf("Remove(confined symlink to dir): %v", err)
+	}
+	if _, err := os.Lstat(dirLink); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("dirlink still exists after Remove (err=%v)", err)
+	}
+	if !realWS.Exists() {
+		t.Fatal("target workspace directory was deleted when removing confined symlink")
 	}
 }
 

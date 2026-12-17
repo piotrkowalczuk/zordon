@@ -3,6 +3,7 @@ package invocation
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,9 +12,10 @@ import (
 )
 
 var (
-	ErrMainWorkspace   = errors.New(`cannot modify "main" workspace`)
-	ErrWorkspaceExists = errors.New("workspace already exists")
-	ErrNoWorkspace     = errors.New("no such workspace")
+	ErrMainWorkspace       = errors.New(`cannot modify "main" workspace`)
+	ErrWorkspaceExists     = errors.New("workspace already exists")
+	ErrNoWorkspace         = errors.New("no such workspace")
+	ErrBrokenWorkspaceLink = errors.New("workspace path is a broken symlink")
 )
 
 // WorkspaceName is a validated workspace identifier: either MainWorkspace
@@ -113,6 +115,13 @@ func (p Project) WorkspacesDir() string {
 	return filepath.Join(p.revealRoot(), WorkspacesDirName)
 }
 
+// HasWorkspacesDir reports whether <root>/workspaces exists as a directory
+// (following symlinks so a user-created workspaces symlink counts).
+func (p Project) HasWorkspacesDir() bool {
+	info, err := zfs.Stat(p.WorkspacesDir())
+	return err == nil && info.IsDir()
+}
+
 func (p Project) Workspace(name WorkspaceName) Workspace {
 	_ = p.revealRoot()
 	return Workspace{project: p, name: name}
@@ -196,12 +205,64 @@ func (w Workspace) Path() (zfs.Path, error) {
 	return w.project.workspacePathBuilder().Build(w.name.Name())
 }
 
-func (w Workspace) Exists() bool {
-	p, err := w.Path()
-	if err != nil {
-		return false
+// ConfinedCheckoutPath builds <wsPath>/src/<svc> for a named workspace,
+// rejecting main, escaping segments, and symlink escapes.
+func (w Workspace) ConfinedCheckoutPath(svc string) (zfs.Path, error) {
+	_ = w.project.revealRoot()
+	if w.name.IsMain() {
+		return zfs.Path{}, fmt.Errorf("invocation: %w", ErrMainWorkspace)
 	}
-	return p.Exists()
+	wsPath, err := w.Path()
+	if err != nil {
+		return zfs.Path{}, err
+	}
+	srcDir, err := zfs.NewPathBuilder(wsPath.String(), zfs.ConfinedRelative()).Build("src")
+	if err != nil {
+		return zfs.Path{}, err
+	}
+	return zfs.NewPathBuilder(srcDir.String(), zfs.ConfinedRelative()).Build(filepath.FromSlash(svc))
+}
+
+// VerifyExists confirms that this workspace exists on disk as a directory with
+// exact on-disk casing (failing closed on unreadable directories, broken
+// symlinks, and non-directory collisions).
+func (w Workspace) VerifyExists() (zfs.Path, error) {
+	dir, err := w.Path()
+	if err != nil {
+		return zfs.Path{}, err
+	}
+	if w.name.IsMain() {
+		fi, err := dir.Stat()
+		if err != nil {
+			if zfs.IsMissingErr(err) {
+				return zfs.Path{}, fmt.Errorf("%w %q", ErrNoWorkspace, MainWorkspace)
+			}
+			return zfs.Path{}, err
+		}
+		if !fi.IsDir() {
+			return zfs.Path{}, fmt.Errorf("workspace %q path %s is not a workspace directory; remove or move it manually", MainWorkspace, dir.String())
+		}
+		return dir, nil
+	}
+	if err := verifyWorkspaceExactCase(w); err != nil {
+		return zfs.Path{}, err
+	}
+	fi, err := dir.Stat()
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return zfs.Path{}, fmt.Errorf("%w: %q at %s (remove the broken symlink with: zordon workspace rm %s)", ErrBrokenWorkspaceLink, w.name.Name(), dir.String(), w.name.Name())
+		}
+		return zfs.Path{}, err
+	}
+	if !fi.IsDir() {
+		return zfs.Path{}, fmt.Errorf("workspace %q path %s is not a workspace directory; remove or move it manually", w.name.Name(), dir.String())
+	}
+	return dir, nil
+}
+
+func (w Workspace) Exists() bool {
+	_, err := w.VerifyExists()
+	return err == nil
 }
 
 // Create materializes a named workspace directory and writes its .workspace marker.
@@ -214,17 +275,25 @@ func (w Workspace) Create() error {
 	if err != nil {
 		return err
 	}
-	if dir.Exists() {
-		return fmt.Errorf("%w: %q at %s", ErrWorkspaceExists, w.name.Name(), dir.String())
+	if err := zfs.EnsureSharedDir(w.project.WorkspacesDir()); err != nil {
+		return err
 	}
-	if err := dir.EnsureSharedDir(); err != nil {
+	if err := dir.MkdirShared(); err != nil {
+		if zfs.IsExistErr(err) {
+			return workspaceExistsError(w.name.Name(), dir.String())
+		}
 		return err
 	}
 	marker, err := zfs.NewPathBuilder(dir.String(), zfs.ConfinedChild()).Build(WorkspaceMarker)
 	if err != nil {
+		_ = zfs.RemoveIfPresent(dir.String())
 		return err
 	}
-	return marker.WriteAtomic(nil)
+	if err := marker.WriteAtomic(nil); err != nil {
+		_ = zfs.RemoveIfPresent(dir.String())
+		return err
+	}
+	return nil
 }
 
 // Remove deletes a named workspace directory under <root>/workspaces/<name>.
@@ -237,8 +306,28 @@ func (w Workspace) Remove() error {
 	if err != nil {
 		return err
 	}
-	if dir.Missing() {
-		return fmt.Errorf("%w %q", ErrNoWorkspace, w.name.Name())
+	lfi, err := zfs.Lstat(dir.String())
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return fmt.Errorf("%w %q", ErrNoWorkspace, w.name.Name())
+		}
+		return err
+	}
+	if err := verifyWorkspaceExactCase(w); err != nil {
+		return err
+	}
+	if !lfi.IsDir() {
+		if lfi.Mode()&fs.ModeSymlink == 0 {
+			return fmt.Errorf("workspace %q path %s is not a workspace directory; remove or move it manually", w.name.Name(), dir.String())
+		}
+		sfi, serr := zfs.Stat(dir.String())
+		if serr != nil {
+			if !zfs.IsMissingErr(serr) {
+				return fmt.Errorf("workspace %q path %s: %w", w.name.Name(), dir.String(), serr)
+			}
+		} else if !sfi.IsDir() {
+			return fmt.Errorf("workspace %q path %s does not point to a workspace directory; remove or move it manually", w.name.Name(), dir.String())
+		}
 	}
 	return dir.RemoveTree()
 }
@@ -285,4 +374,41 @@ func validateWorkspaceName(s string) error {
 		return fmt.Errorf("invocation: workspace name %q: reserved (collides with %q on case-insensitive filesystems)", s, MainWorkspace)
 	}
 	return nil
+}
+
+func verifyWorkspaceExactCase(w Workspace) error {
+	wsDir := w.project.WorkspacesDir()
+	want := w.name.Name()
+	entries, err := zfs.ReadDir(wsDir)
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return fmt.Errorf("%w %q; create it with: zordon workspace create %s", ErrNoWorkspace, want, want)
+		}
+		return fmt.Errorf("cannot read workspaces directory %s: %w (ensure it is a readable directory, e.g. chmod u+rx %s)", wsDir, err, wsDir)
+	}
+	for _, e := range entries {
+		if e.Name() == want {
+			return nil
+		}
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), want) {
+			return fmt.Errorf("workspace %q does not match on-disk directory %q; pass --workspace=%s", want, e.Name(), e.Name())
+		}
+	}
+	return fmt.Errorf("%w %q; create it with: zordon workspace create %s", ErrNoWorkspace, want, want)
+}
+
+func workspaceExistsError(name, dirPath string) error {
+	lfi, err := zfs.Lstat(dirPath)
+	if err != nil || lfi.IsDir() {
+		return fmt.Errorf("%w: %q at %s", ErrWorkspaceExists, name, dirPath)
+	}
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		if _, serr := zfs.Stat(dirPath); zfs.IsMissingErr(serr) {
+			return fmt.Errorf("%w: %q at %s is a broken symlink (remove it with: zordon workspace rm %s)", ErrWorkspaceExists, name, dirPath, name)
+		}
+		return fmt.Errorf("%w: %q at %s", ErrWorkspaceExists, name, dirPath)
+	}
+	return fmt.Errorf("%w: %q at %s is not a directory; remove or move it manually", ErrWorkspaceExists, name, dirPath)
 }

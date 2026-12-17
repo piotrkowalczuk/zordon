@@ -2006,6 +2006,57 @@ func TestIsWorkspacesDir(t *testing.T) {
 	})
 }
 
+func TestHasAlphaLog(t *testing.T) {
+	base := t.TempDir()
+
+	regDir := filepath.Join(base, "reg")
+	mustEnsureDir(t, regDir)
+	writeFile(t, filepath.Join(regDir, AlphaLogName))
+
+	symTarget := filepath.Join(base, "target.log")
+	writeFile(t, symTarget)
+	symDir := filepath.Join(base, "sym")
+	mustEnsureDir(t, symDir)
+	mustSymlink(t, symTarget, filepath.Join(symDir, AlphaLogName))
+
+	dirLog := filepath.Join(base, "dir")
+	mustEnsureDir(t, filepath.Join(dirLog, AlphaLogName))
+
+	fifoDir := filepath.Join(base, "fifo")
+	mustEnsureDir(t, fifoDir)
+	mustMkfifo(t, filepath.Join(fifoDir, AlphaLogName))
+
+	brokenDir := filepath.Join(base, "broken")
+	mustEnsureDir(t, brokenDir)
+	mustSymlink(t, filepath.Join(base, "missing.log"), filepath.Join(brokenDir, AlphaLogName))
+
+	emptyDir := filepath.Join(base, "empty")
+	mustEnsureDir(t, emptyDir)
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"regular file":       {dir: regDir, want: true},
+		"symlink to regular": {dir: symDir, want: true},
+		"directory":          {dir: dirLog, want: false},
+		"FIFO":               {dir: fifoDir, want: false},
+		"broken symlink":     {dir: brokenDir, want: false},
+		"empty dir":          {dir: emptyDir, want: false},
+		"missing dir":        {dir: filepath.Join(base, "missing"), want: false},
+		"empty string":       {dir: "", want: false},
+		"whitespace":         {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := HasAlphaLog(c.dir); got != c.want {
+				t.Errorf("HasAlphaLog(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
+}
+
 func assertSocketMethodPanics(t *testing.T, name string, call func(*InvocationState)) {
 	t.Helper()
 	t.Run("nil receiver "+name+" panics", func(t *testing.T) {

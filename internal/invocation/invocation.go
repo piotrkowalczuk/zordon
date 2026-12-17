@@ -42,6 +42,8 @@ const WorkspaceMarker = ".workspace"
 // manifest's *content* identity (ConfigHash) stays a caller concern.
 const AlphasfileName = "Alphasfile"
 
+const AlphaLogName = "alpha.log"
+
 // InvocationState is the filesystem-location identity of a run: pure directory
 // facts. FsHash depends only on realpath(Dir), so two runs from the same
 // physical directory (even via a symlink) get the same FsHash, letting zordon
@@ -203,7 +205,17 @@ func (i *InvocationState) SocketPaths() []string {
 }
 
 // AlphaLogPath lives in the (in-tree) state dir.
-func (i *InvocationState) AlphaLogPath() string { return filepath.Join(i.StateDir, "alpha.log") }
+func (i *InvocationState) AlphaLogPath() string { return filepath.Join(i.StateDir, AlphaLogName) }
+
+// HasAlphaLog reports whether stateDir carries a regular alpha.log file
+// (following symlinks for compatibility with pre-hardening symlinked state).
+func HasAlphaLog(stateDir string) bool {
+	if strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	info, err := zfs.Stat(filepath.Join(stateDir, AlphaLogName))
+	return err == nil && info.Mode().IsRegular()
+}
 
 // IsProjectRoot reports whether dir carries a regular Alphasfile manifest.
 func IsProjectRoot(dir string) bool {

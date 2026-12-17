@@ -165,6 +165,22 @@ func TestFindWorkFile_rejectsSymlinkIntoWorldWritableDir(t *testing.T) {
 	}
 }
 
+func TestFindWorkFile_ignoresDirectoryNamedWorkFile(t *testing.T) {
+	root := realTempDir(t)
+	parent := filepath.Join(root, "parent")
+	child := filepath.Join(parent, "child")
+	if err := zfs.EnsureDir(filepath.Join(child, WorkFileName)); err != nil {
+		t.Fatal(err)
+	}
+	parentWork := filepath.Join(parent, WorkFileName)
+	writeFile(t, parentWork)
+
+	got, err := FindWorkFile(child)
+	if err != nil || got != parentWork {
+		t.Fatalf("FindWorkFile(child with dir zordon.work) = (%q, %v), want (%q, nil)", got, err, parentWork)
+	}
+}
+
 func realTempDir(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
