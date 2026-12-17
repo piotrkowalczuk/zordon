@@ -1,6 +1,7 @@
 package alphasfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
+	"github.com/piotrkowalczuk/zordon/internal/zfs"
 )
 
 func TestLoadTree_partSymlinkToDirAndFIFO(t *testing.T) {
@@ -219,6 +221,226 @@ service "go" "app" {
 `
 		if _, err := Compile(filepath.Join(root, "Alphasfile"), []byte(src), confinementInv(root, invocation.MainWorkspace, stateDir, nil), nil, testCfgHash, TestConfig{}); err == nil {
 			t.Fatalf("Compile accepted file {} targeting existing FIFO %s; want error", targetFIFO)
+		}
+	})
+}
+
+func TestReadLock_readError(t *testing.T) {
+	t.Run("missing lock file returns empty lock", func(t *testing.T) {
+		l, err := readLock(filepath.Join(t.TempDir(), LockFileName))
+		if err != nil {
+			t.Fatalf("readLock(missing) err = %v, want nil", err)
+		}
+		if l == nil || len(l.repos) != 0 || len(l.sources) != 0 {
+			t.Fatalf("readLock(missing) = %+v, want empty *lockFile", l)
+		}
+	})
+
+	t.Run("unreadable lock file returns error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("ZORDON_REQUIRE_NONROOT=1: cannot test EACCES as root")
+			}
+			return
+		}
+		path := filepath.Join(t.TempDir(), LockFileName)
+		if err := os.WriteFile(path, []byte(""), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+		if _, err := readLock(path); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("readLock(000 file) err = %v, want os.ErrPermission", err)
+		}
+	})
+}
+
+func TestReadMod_readError(t *testing.T) {
+	t.Run("missing mod file returns nil", func(t *testing.T) {
+		m, err := readMod(t.TempDir())
+		if err != nil || m != nil {
+			t.Fatalf("readMod(missing) = (%v, %v), want (nil, nil)", m, err)
+		}
+	})
+
+	t.Run("unreadable mod file returns error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("ZORDON_REQUIRE_NONROOT=1: cannot test EACCES as root")
+			}
+			return
+		}
+		dir := t.TempDir()
+		path := filepath.Join(dir, ModFileName)
+		if err := os.WriteFile(path, []byte("module = \"github.com/acme/infra\"\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+		if _, err := readMod(dir); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("readMod(000 file) err = %v, want os.ErrPermission", err)
+		}
+	})
+}
+
+func TestLocalSrcDirExists(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-dir")
+	if err := os.MkdirAll(realDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(base, "sym-dir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	regFile := filepath.Join(base, "reg-file")
+	if err := os.WriteFile(regFile, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"directory":      {dir: realDir, want: true},
+		"symlink to dir": {dir: symDir, want: true},
+		"regular file":   {dir: regFile, want: false},
+		"missing":        {dir: filepath.Join(base, "missing"), want: false},
+		"file ancestor":  {dir: filepath.Join(regFile, "child"), want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			got, err := localSrcDirExists(c.dir)
+			if err != nil {
+				t.Fatalf("localSrcDirExists(%q) err = %v, want nil", c.dir, err)
+			}
+			if got != c.want {
+				t.Fatalf("localSrcDirExists(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
+
+	t.Run("EACCES returns error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("ZORDON_REQUIRE_NONROOT=1: cannot test EACCES as root")
+			}
+			return
+		}
+		dir := t.TempDir()
+		locked := filepath.Join(dir, "locked")
+		srcDir := filepath.Join(locked, "app")
+		if err := os.MkdirAll(srcDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o750) })
+
+		ok, err := localSrcDirExists(srcDir)
+		if !errors.Is(err, os.ErrPermission) || ok {
+			t.Fatalf("localSrcDirExists(%q) = (%v, %v), want (false, os.ErrPermission)", srcDir, ok, err)
+		}
+
+		afPath := writeTree(t, dir, map[string]string{
+			"Alphasfile": `
+service "go" "api" {
+  src { path = "./locked/app" }
+  git { url = "github.com/acme/api" }
+}
+`,
+		})
+		if _, err := ParseServices(afPath); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("ParseServices(EACCES src) err = %v, want os.ErrPermission", err)
+		}
+		inv, err := invocation.NewInvocationState(dir)
+		if err != nil {
+			t.Fatalf("NewInvocationState: %v", err)
+		}
+		if _, err := Open(afPath, inv, nil, testCfgHash, TestConfig{}); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Open(EACCES src) err = %v, want os.ErrPermission", err)
+		}
+	})
+}
+
+func TestLoadTreeWith_symlinkedDirPartCannotLeaveTheCheckout(t *testing.T) {
+	outside := t.TempDir()
+	outsideDir := filepath.Join(outside, "escaped-dir")
+	if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	infra := gitRepo(t, map[string]string{"pkgs/web/Alphasfile": pkgWeb})
+	if err := zfs.Symlink(outsideDir, filepath.Join(infra, "pkgs", "web", "Alphasfile.dir")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, infra, "add", "-A")
+	gitRun(t, infra, "-c", "user.email=a@b", "-c", "user.name=z", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "dir-link")
+	dir := t.TempDir()
+	root := writeTree(t, dir, map[string]string{"Alphasfile": webAt("main")})
+	_, err := LoadTreeWith(root, remoteOpts(t, dir, newRepoFetcher(map[string]string{remoteRepo: infra})))
+	if err == nil || !strings.Contains(err.Error(), "leaves the checkout of github.com/acme/infra@") {
+		t.Fatalf("a symlink-to-dir part leaving the checkout must be rejected by confinement, got %v", err)
+	}
+}
+
+func TestCompile_caseVariantWorkspacesDir(t *testing.T) {
+	root := t.TempDir()
+	canonWS := filepath.Join(root, invocation.WorkspacesDirName)
+	canonStateDir := filepath.Join(canonWS, invocation.MainWorkspace)
+	if err := os.MkdirAll(canonStateDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "app"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	variantWS := filepath.Join(root, "WORKSPACES")
+	fiCanon, err := zfs.Stat(canonWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fiVar, statErr := zfs.Stat(variantWS); statErr != nil || !zfs.SameFile(fiCanon, fiVar) {
+		if err := zfs.Symlink(invocation.WorkspacesDirName, variantWS); err != nil {
+			t.Fatalf("Symlink(%s -> %s): %v", variantWS, invocation.WorkspacesDirName, err)
+		}
+	}
+	if !invocation.IsWorkspacesDir(variantWS) {
+		t.Fatalf("precondition failed: invocation.IsWorkspacesDir(%s) = false", variantWS)
+	}
+
+	src := `
+service "go" "app" {
+  src { path = "./app" }
+  file "env" {
+    path = "${fs::src()}/.env"
+    body = "A=1\n"
+  }
+}
+`
+	afPath := filepath.Join(root, invocation.AlphasfileName)
+
+	t.Run("case-variant workspaces dir allows local checkout file root", func(t *testing.T) {
+		variantStateDir := filepath.Join(variantWS, invocation.MainWorkspace)
+		inv := confinementInv(root, invocation.MainWorkspace, variantStateDir, nil)
+		af, err := Compile(afPath, []byte(src), inv, nil, testCfgHash, TestConfig{})
+		if err != nil {
+			t.Fatalf("Compile with case-variant workspaces dir failed: %v", err)
+		}
+		if files := af.AllFiles(); len(files) != 1 {
+			t.Fatalf("len(af.AllFiles()) = %d, want 1", len(files))
+		}
+	})
+
+	t.Run("unrelated parent dir does not allow local checkout file root", func(t *testing.T) {
+		otherStateDir := filepath.Join(root, "other", invocation.MainWorkspace)
+		if err := os.MkdirAll(otherStateDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		inv := confinementInv(root, invocation.MainWorkspace, otherStateDir, nil)
+		if _, err := Compile(afPath, []byte(src), inv, nil, testCfgHash, TestConfig{}); !errors.Is(err, zfs.ErrPathEscape) {
+			t.Fatalf("Compile with unrelated parent dir err = %v, want zfs.ErrPathEscape", err)
 		}
 	})
 }

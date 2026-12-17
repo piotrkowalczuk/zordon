@@ -332,8 +332,14 @@ func ParseServicesFromTree(tree *Tree) ([]*ServiceMeta, error) {
 				pkg.Src = resolveSrcDir(base, srcPath)
 			}
 			pkg.Exe = sb.Src.Exe
-			if pkg.Git != "" && pkg.Src != "" && !zfs.Exists(pkg.Src) {
-				pkg.SrcMissing, pkg.Src = pkg.Src, ""
+			if pkg.Git != "" && pkg.Src != "" {
+				ok, err := localSrcDirExists(pkg.Src)
+				if err != nil {
+					return nil, fmt.Errorf("service %q: src.path %q: %w", display, pkg.Src, err)
+				}
+				if !ok {
+					pkg.SrcMissing, pkg.Src = pkg.Src, ""
+				}
 			}
 		}
 		if sb.Crate != nil {
@@ -1794,4 +1800,15 @@ func cleanAnchorRoot(dir string) (string, bool) {
 		return "", false
 	}
 	return clean, true
+}
+
+func localSrcDirExists(dir string) (bool, error) {
+	info, err := zfs.Stat(dir)
+	if err != nil {
+		if zfs.IsMissingErr(err) || zfs.IsNotDirErr(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return info.IsDir(), nil
 }

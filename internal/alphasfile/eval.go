@@ -3,7 +3,6 @@ package alphasfile
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"math/big"
 	"os/exec"
@@ -745,8 +744,14 @@ func (r *resolver) prepareServices(services []*serviceBlock) (map[string]*svcSta
 		// stat of resolution: the checkout decides what every fs:: function
 		// returns, so the decision cannot wait for alpha.
 		srcMissing := ""
-		if resolvedSrc != "" && gitURL != "" && !zfs.Exists(resolvedSrc) {
-			srcMissing, srcPath, resolvedSrc = resolvedSrc, "", ""
+		if resolvedSrc != "" && gitURL != "" {
+			ok, err := localSrcDirExists(resolvedSrc)
+			if err != nil {
+				return nil, fmt.Errorf("service %q: src.path %q: %w", display, resolvedSrc, err)
+			}
+			if !ok {
+				srcMissing, srcPath, resolvedSrc = resolvedSrc, "", ""
+			}
 		}
 		switch {
 		case resolvedSrc != "" && !r.inv.OwnsService(display):
@@ -2631,7 +2636,7 @@ func (r *resolver) srcHashFunc(root string) function.Function {
 			if dir == "" {
 				return cty.NilVal, errors.New("src::hash(): no source primary for this service (use-only or no checkout)")
 			}
-			if _, err := zfs.Stat(filepath.Join(dir, ".git")); err != nil {
+			if !zgit.IsRepoRoot(dir) {
 				return cty.NilVal, fmt.Errorf("src::hash(): %s is not a git working tree (run zordon start once to materialize)", dir)
 			}
 			cmd := exec.Command("git", "-C", dir, "rev-parse", "--short=16", "HEAD")
@@ -2729,7 +2734,7 @@ func (r *resolver) confineServiceFilePath(st *svcState, fileName, rawPath string
 		}
 		resolved = p
 	}
-	if err := rejectTrailingSymlink(resolved.String()); err != nil {
+	if err := zfs.ValidateRegularFileTarget(resolved.String()); err != nil {
 		return "", fmt.Errorf("file.%s.path: %w", fileName, err)
 	}
 	return resolved.String(), nil
@@ -2797,7 +2802,7 @@ func (r *resolver) localCheckoutFileRoot(checkout string) string {
 		return filepath.Clean(strings.TrimSpace(checkout))
 	}
 	cleanState := filepath.Clean(strings.TrimSpace(r.inv.StateDir))
-	if filepath.Base(filepath.Dir(cleanState)) != invocation.WorkspacesDirName {
+	if !invocation.IsWorkspacesDir(filepath.Dir(cleanState)) {
 		return ""
 	}
 	projectRoot := r.inv.ProjectRoot()
@@ -2846,18 +2851,4 @@ func validateInstallSpec(raw, field string) (string, error) {
 
 func hasControlChar(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0
-}
-
-func rejectTrailingSymlink(path string) error {
-	fi, err := zfs.Lstat(path)
-	if err != nil {
-		if zfs.IsMissingErr(err) {
-			return nil
-		}
-		return err
-	}
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("%s must not be a symlink: %w", path, zfs.ErrPathEscape)
-	}
-	return nil
 }
