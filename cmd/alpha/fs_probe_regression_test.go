@@ -24,15 +24,18 @@ func TestValidateAlphaFederationParent_rejectsFIFO(t *testing.T) {
 		fifoAF := filepath.Join(parent, invocation.AlphasfileName)
 		mustMkfifoAlpha(t, fifoAF)
 
-		if validateAlphaFederationParent(fifoAF) {
-			t.Errorf("validateAlphaFederationParent(%s) = true for FIFO; want false", fifoAF)
-		}
-
-		roots := alphaFederationAnchorRoots(proj, zordonHome)
 		realParent, err := zfs.EvalExisting(parent)
 		if err != nil {
 			t.Fatalf("EvalExisting(%s): %v", parent, err)
 		}
+		trustedDirs := invocation.TrustedFederationParentDirs(proj, zordonHome)
+		for _, forbiddenDir := range []string{parent, realParent} {
+			if slices.Contains(trustedDirs, forbiddenDir) {
+				t.Errorf("TrustedFederationParentDirs authorized %s from FIFO parent %s (dirs=%v)", forbiddenDir, fifoAF, trustedDirs)
+			}
+		}
+
+		roots := alphaFederationAnchorRoots(proj, zordonHome)
 		for _, base := range []string{parent, realParent} {
 			for _, sub := range []string{"etc", "var"} {
 				forbidden := filepath.Join(base, invocation.WorkspacesDirName, invocation.MainWorkspace, sub)
@@ -53,8 +56,8 @@ func TestValidateAlphaFederationParent_rejectsFIFO(t *testing.T) {
 		fifoAF := filepath.Join(zordonHome, invocation.AlphasfileName)
 		mustMkfifoAlpha(t, fifoAF)
 
-		if validateAlphaFederationParent(fifoAF) {
-			t.Errorf("validateAlphaFederationParent(%s) = true for global FIFO; want false", fifoAF)
+		if trustedDirs := invocation.TrustedFederationParentDirs(proj, zordonHome); len(trustedDirs) != 0 {
+			t.Errorf("TrustedFederationParentDirs = %v for global FIFO %s; want empty", trustedDirs, fifoAF)
 		}
 
 		roots := alphaFederationAnchorRoots(proj, zordonHome)
@@ -161,7 +164,7 @@ func TestDetectNodePMAndJavaBuildCmd_rejectDirsAndNonExecWrappers(t *testing.T) 
 				buildFile:   "pom.xml",
 				wrapper:     "mvnw",
 				forbidPref:  "./mvnw",
-				wantErrPart: "no ./mvnw wrapper",
+				wantErrPart: "chmod +x",
 			},
 			"maven dir mvnw": {
 				buildFile:   "pom.xml",
@@ -174,7 +177,7 @@ func TestDetectNodePMAndJavaBuildCmd_rejectDirsAndNonExecWrappers(t *testing.T) 
 				buildFile:   "build.gradle",
 				wrapper:     "gradlew",
 				forbidPref:  "./gradlew",
-				wantErrPart: "no ./gradlew wrapper",
+				wantErrPart: "chmod +x",
 			},
 			"gradle dir gradlew": {
 				buildFile:   "build.gradle",

@@ -12,16 +12,22 @@ import (
 // than silently no-op'ing) when a build file is present without its wrapper.
 func TestJavaBuildCmd(t *testing.T) {
 	cases := map[string]struct {
-		files []string // marker files to touch in the project root
-		want  string   // exact command (for the happy paths)
-		errIn string   // substring the failing snippet must contain
+		files     []string // non-executable marker files (0644) to touch in the project root
+		execFiles []string // executable marker files (0755) to touch in the project root
+		dirs      []string // directories to create in the project root
+		want      string   // exact command (for the happy paths)
+		errIn     string   // substring the failing snippet must contain
 	}{
-		"maven-wrapper":     {files: []string{"pom.xml", "mvnw"}, want: "./mvnw -q -B -DskipTests package"},
-		"gradle-wrapper":    {files: []string{"build.gradle", "gradlew"}, want: "./gradlew --console=plain --no-daemon -x test build"},
-		"gradle-kts":        {files: []string{"build.gradle.kts", "gradlew"}, want: "./gradlew --console=plain --no-daemon -x test build"},
-		"maven-no-wrapper":  {files: []string{"pom.xml"}, errIn: "no ./mvnw wrapper"},
-		"gradle-no-wrapper": {files: []string{"build.gradle"}, errIn: "no ./gradlew wrapper"},
-		"no-build-file":     {files: nil, errIn: "no pom.xml or build.gradle"},
+		"maven-wrapper":           {files: []string{"pom.xml"}, execFiles: []string{"mvnw"}, want: "./mvnw -q -B -DskipTests package"},
+		"gradle-wrapper":          {files: []string{"build.gradle"}, execFiles: []string{"gradlew"}, want: "./gradlew --console=plain --no-daemon -x test build"},
+		"gradle-kts":              {files: []string{"build.gradle.kts"}, execFiles: []string{"gradlew"}, want: "./gradlew --console=plain --no-daemon -x test build"},
+		"maven-no-wrapper":        {files: []string{"pom.xml"}, errIn: "no ./mvnw wrapper"},
+		"gradle-no-wrapper":       {files: []string{"build.gradle"}, errIn: "no ./gradlew wrapper"},
+		"maven-non-exec-wrapper":  {files: []string{"pom.xml", "mvnw"}, errIn: "chmod +x"},
+		"gradle-non-exec-wrapper": {files: []string{"build.gradle", "gradlew"}, errIn: "chmod +x"},
+		"maven-dir-wrapper":       {files: []string{"pom.xml"}, dirs: []string{"mvnw"}, errIn: "no ./mvnw wrapper"},
+		"gradle-dir-wrapper":      {files: []string{"build.gradle"}, dirs: []string{"gradlew"}, errIn: "no ./gradlew wrapper"},
+		"no-build-file":           {errIn: "no pom.xml or build.gradle"},
 	}
 
 	for hint, c := range cases {
@@ -29,6 +35,14 @@ func TestJavaBuildCmd(t *testing.T) {
 			root := t.TempDir()
 			for _, f := range c.files {
 				touch(t, filepath.Join(root, f))
+			}
+			for _, f := range c.execFiles {
+				touchExec(t, filepath.Join(root, f))
+			}
+			for _, d := range c.dirs {
+				if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
 			got := javaBuildCmd(root)
 			if c.want != "" {
@@ -139,6 +153,16 @@ func touch(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func touchExec(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -6,11 +6,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"net"
 	"os"
@@ -282,19 +282,13 @@ func relookupPath(cmd *exec.Cmd) error {
 	if pathVar == "" {
 		return nil
 	}
-	for _, dir := range filepath.SplitList(pathVar) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		if zfs.IsExecutableFile(candidate) {
-			cmd.Path = candidate
-			// exec.Command cached a LookPath error against alpha's PATH;
-			// Start() returns it even after we fix Path. Clear it now that
-			// we've resolved against the overlay PATH.
-			cmd.Err = nil
-			return nil
-		}
+	if candidate, ok := zfs.LookPathIn(pathVar, name); ok {
+		cmd.Path = candidate
+		// exec.Command cached a LookPath error against alpha's PATH;
+		// Start() returns it even after we fix Path. Clear it now that
+		// we've resolved against the overlay PATH.
+		cmd.Err = nil
+		return nil
 	}
 	return fmt.Errorf("relookupPath: %q not found on cmd.Env PATH", name)
 }
@@ -467,9 +461,9 @@ func newRootCommand(runFn func(context.Context, runConfig) error) *ff.Command {
 }
 
 type writtenFile struct {
-	path string
-	info zfs.FileInfo
-	sum  [32]byte
+	target zfs.Path
+	info   zfs.FileInfo
+	sumHex string
 }
 
 type alphaState struct {
@@ -1592,10 +1586,13 @@ func (s *alphaState) configure(path, fsHash, cfgHash string, parentDotenv []stri
 }
 
 func (s *alphaState) addFile(wf writtenFile) {
+	if wf.target == (zfs.Path{}) {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.files {
-		if s.files[i].path == wf.path {
+		if s.files[i].target.String() == wf.target.String() {
 			s.files[i] = wf
 			return
 		}
@@ -1924,7 +1921,7 @@ func materializeFiles(services []*alphasfile.Service, state *alphaState, log *zl
 			if err != nil {
 				return fmt.Errorf("file %q: %w", f.Name, err)
 			}
-			if err := checkAlphaFileTarget(target.String()); err != nil {
+			if err := zfs.ValidateRegularFileTarget(target.String()); err != nil {
 				return fmt.Errorf("file %q: %w", f.Name, err)
 			}
 			planned = append(planned, plannedFile{file: f, target: target})
@@ -1939,7 +1936,7 @@ func materializeFiles(services []*alphasfile.Service, state *alphaState, log *zl
 		if err := zfs.EnsureDir(filepath.Dir(targetPath)); err != nil {
 			return err
 		}
-		if err := checkAlphaFileTarget(targetPath); err != nil {
+		if err := zfs.ValidateRegularFileTarget(targetPath); err != nil {
 			return fmt.Errorf("file %q: %w", item.file.Name, err)
 		}
 		body := []byte(item.file.Body)
@@ -1953,10 +1950,11 @@ func materializeFiles(services []*alphasfile.Service, state *alphaState, log *zl
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("file %q: materialized target %s is not a regular file", item.file.Name, targetPath)
 		}
+		sum := sha256.Sum256(body)
 		state.addFile(writtenFile{
-			path: targetPath,
-			info: info,
-			sum:  sha256.Sum256(body),
+			target: item.target,
+			info:   info,
+			sumHex: hex.EncodeToString(sum[:]),
 		})
 		log.Info("alpha", "wrote file %s (%d bytes)", targetPath, len(body))
 	}
@@ -1965,41 +1963,17 @@ func materializeFiles(services []*alphasfile.Service, state *alphaState, log *zl
 
 func removeWrittenFiles(files []writtenFile, log *zlog.Logger) {
 	for _, wf := range files {
-		if wf.path == "" || wf.info == nil || !wf.info.Mode().IsRegular() {
+		if wf.target == (zfs.Path{}) || wf.info == nil || !wf.info.Mode().IsRegular() || wf.sumHex == "" {
 			continue
 		}
-		curInfo, err := zfs.Lstat(wf.path)
-		if zfs.IsMissingErr(err) {
-			continue
-		}
-		if err != nil {
-			log.Error("alpha", "lstat %s: %v", wf.path, err)
-			continue
-		}
-		if !curInfo.Mode().IsRegular() {
-			log.Info("alpha", "keeping file %s (no longer a regular file)", wf.path)
-			continue
-		}
-		if !zfs.SameFile(wf.info, curInfo) {
-			log.Info("alpha", "keeping file %s (replaced by another writer)", wf.path)
-			continue
-		}
-		curBody, err := zfs.Read(wf.path)
-		if zfs.IsMissingErr(err) {
-			continue
-		}
-		if err != nil {
-			log.Error("alpha", "read %s: %v", wf.path, err)
-			continue
-		}
-		if sha256.Sum256(curBody) != wf.sum {
-			log.Info("alpha", "keeping file %s (modified since written)", wf.path)
-			continue
-		}
-		if err := zfs.RemoveIfPresent(wf.path); err != nil {
-			log.Error("alpha", "unlink %s: %v", wf.path, err)
-		} else {
-			log.Info("alpha", "removed file %s", wf.path)
+		removed, modified, err := zfs.SafeRemoveFileIfSame(wf.target, wf.info, wf.sumHex)
+		switch {
+		case err != nil:
+			log.Error("alpha", "remove %s: %v", wf.target.String(), err)
+		case removed:
+			log.Info("alpha", "removed file %s", wf.target.String())
+		case modified:
+			log.Info("alpha", "keeping file %s (modified or replaced since written)", wf.target.String())
 		}
 	}
 }
@@ -2025,7 +1999,7 @@ func alphaLocalBaseFileRoots(state *alphaState) ([]string, string) {
 	var projectRoot string
 	if state.stateDir != "" {
 		cleanState := filepath.Clean(state.stateDir)
-		if filepath.Base(filepath.Dir(cleanState)) == invocation.WorkspacesDirName {
+		if invocation.IsWorkspacesDir(filepath.Dir(cleanState)) {
 			candidate := (&invocation.InvocationState{StateDir: cleanState}).ProjectRoot()
 			if zfs.IsSafeFileRoot(candidate) {
 				projectRoot = candidate
@@ -2125,17 +2099,13 @@ func cleanConfinedServiceSubpath(svcName string) (string, bool) {
 }
 
 func alphaFederationAnchorRoots(projectRoot, zordonHome string) []string {
-	cleanHome := filepath.Clean(strings.TrimSpace(zordonHome))
-	if cleanHome == "" || !filepath.IsAbs(cleanHome) {
+	dirs := invocation.TrustedFederationParentDirs(projectRoot, zordonHome)
+	if len(dirs) == 0 {
 		return nil
 	}
-	realHome, err := zfs.EvalExisting(cleanHome)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	seen := map[string]bool{}
-	addAnchor := func(dir string) {
+	out := make([]string, 0, len(dirs)*2)
+	seen := make(map[string]bool, len(dirs)*2)
+	for _, dir := range dirs {
 		ws := filepath.Join(dir, invocation.WorkspacesDirName, invocation.MainWorkspace)
 		for _, sub := range []string{"etc", "var"} {
 			p := filepath.Join(ws, sub)
@@ -2145,106 +2115,7 @@ func alphaFederationAnchorRoots(projectRoot, zordonHome string) []string {
 			}
 		}
 	}
-	if validateAlphaFederationParent(filepath.Join(cleanHome, invocation.AlphasfileName)) {
-		addAnchor(realHome)
-		if cleanHome != realHome {
-			addAnchor(cleanHome)
-		}
-	}
-
-	realBound := filepath.Dir(realHome)
-	realProject, err := zfs.EvalExisting(projectRoot)
-	if err != nil {
-		return out
-	}
-	if realProject == realBound || !zfs.Within(realBound, realProject) {
-		return out
-	}
-
-	trustedPhysical := map[string]bool{}
-	var trustedList []string
-	dir := filepath.Dir(realProject)
-	for dir != realProject {
-		if !zfs.Within(realBound, dir) {
-			break
-		}
-		if validateAlphaFederationParent(filepath.Join(dir, invocation.AlphasfileName)) {
-			trustedPhysical[dir] = true
-			trustedList = append(trustedList, dir)
-			addAnchor(dir)
-		}
-		if dir == realBound {
-			break
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-
-	// Preserve lexical aliases (such as /var -> /private/var on macOS) only
-	// when they resolve to an already-validated physical ancestor.
-	if cleanProject := filepath.Clean(strings.TrimSpace(projectRoot)); filepath.IsAbs(cleanProject) {
-		for lex := filepath.Dir(cleanProject); ; {
-			if realLex, err := zfs.EvalExisting(lex); err == nil && trustedPhysical[realLex] && lex != realLex {
-				addAnchor(lex)
-			}
-			parent := filepath.Dir(lex)
-			if parent == lex {
-				break
-			}
-			lex = parent
-		}
-	}
-	if lexBound := filepath.Dir(cleanHome); lexBound != realBound {
-		if realLexBound, err := zfs.EvalExisting(lexBound); err == nil && realLexBound == realBound {
-			for _, physDir := range trustedList {
-				rel, err := filepath.Rel(realBound, physDir)
-				if err != nil {
-					continue
-				}
-				lexDir := filepath.Clean(filepath.Join(lexBound, rel))
-				if lexDir == physDir {
-					continue
-				}
-				if evalLex, err := zfs.EvalExisting(lexDir); err == nil && evalLex == physDir {
-					addAnchor(lexDir)
-				}
-			}
-		}
-	}
 	return out
-}
-
-func validateAlphaFederationParent(afPath string) bool {
-	st, err := zfs.Stat(afPath)
-	if err != nil || st.IsDir() {
-		return false
-	}
-	owned, err := zfs.OwnedByCurrentUser(afPath)
-	if err != nil || !owned {
-		return false
-	}
-	if st.Mode().Perm()&0o002 != 0 {
-		return false
-	}
-	dir := filepath.Dir(afPath)
-	ww, err := zfs.IsWorldWritableDir(dir)
-	if err != nil || ww {
-		return false
-	}
-	realCand, err := zfs.EvalExisting(afPath)
-	if err != nil {
-		return false
-	}
-	if realDir := filepath.Dir(realCand); realDir != dir {
-		ww, err := zfs.IsWorldWritableDir(realDir)
-		if err != nil || ww {
-			return false
-		}
-	}
-	return true
 }
 
 func resolveAlphaFilePath(rawPath, relBase, sockPath string, roots []string) (zfs.Path, error) {
@@ -2290,23 +2161,6 @@ func resolveAlphaFilePath(rawPath, relBase, sockPath string, roots []string) (zf
 		return zfs.Path{}, lexicalErr
 	}
 	return zfs.Path{}, fmt.Errorf("%q is outside allowed directories: %w", rawPath, zfs.ErrPathEscape)
-}
-
-func checkAlphaFileTarget(path string) error {
-	fi, err := zfs.Lstat(path)
-	if err != nil {
-		if zfs.IsMissingErr(err) {
-			return nil
-		}
-		return fmt.Errorf("lstat %s: %w", path, err)
-	}
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("target %s must not be a symlink: %w", path, zfs.ErrPathEscape)
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("target %s is not a regular file", path)
-	}
-	return nil
 }
 
 // ensureAnchorDirs pre-creates each service's persistent per-service anchor
@@ -4462,16 +4316,16 @@ type nodePM struct {
 // → package.json#packageManager → npm fallback. The lockfile signal also
 // flips the build into reproducible mode (`npm ci`, `--frozen-lockfile`).
 func detectNodePM(root string) nodePM {
-	if exists(filepath.Join(root, "bun.lockb")) || exists(filepath.Join(root, "bun.lock")) {
+	if isRegularFile(filepath.Join(root, "bun.lockb")) || isRegularFile(filepath.Join(root, "bun.lock")) {
 		return nodePM{bin: "bun", hasLockfile: true}
 	}
-	if exists(filepath.Join(root, "pnpm-lock.yaml")) {
+	if isRegularFile(filepath.Join(root, "pnpm-lock.yaml")) {
 		return nodePM{bin: "pnpm", hasLockfile: true}
 	}
-	if exists(filepath.Join(root, "yarn.lock")) {
+	if isRegularFile(filepath.Join(root, "yarn.lock")) {
 		return nodePM{bin: "yarn", hasLockfile: true}
 	}
-	if exists(filepath.Join(root, "package-lock.json")) {
+	if isRegularFile(filepath.Join(root, "package-lock.json")) {
 		return nodePM{bin: "npm", hasLockfile: true}
 	}
 	if pm := readPackageManagerField(filepath.Join(root, "package.json")); pm != "" {
@@ -4544,9 +4398,9 @@ func nodeInstallCmd(pm nodePM, root string) string {
 	return cd + "npm install"
 }
 
-func exists(path string) bool {
-	_, err := zfs.Stat(path)
-	return err == nil
+func isRegularFile(path string) bool {
+	info, err := zfs.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // inferNodeRunCmd builds the runtime argv for a Node service that has
@@ -4604,16 +4458,24 @@ func inferNodeRunCmd(root string) ([]string, error) {
 // than "" (which prepareBuild reads as "nothing to build").
 func javaBuildCmd(root string) string {
 	switch {
-	case exists(filepath.Join(root, "pom.xml")):
-		if exists(filepath.Join(root, "mvnw")) {
+	case isRegularFile(filepath.Join(root, "pom.xml")):
+		wrapper := filepath.Join(root, "mvnw")
+		if zfs.IsExecutableFile(wrapper) {
 			return "./mvnw -q -B -DskipTests package"
 		}
+		if isRegularFile(wrapper) {
+			return javaNonExecWrapper("Maven", "mvnw")
+		}
 		return javaNoWrapper("Maven", "mvnw", "mvn -N wrapper:wrapper")
-	case exists(filepath.Join(root, "build.gradle")) || exists(filepath.Join(root, "build.gradle.kts")):
-		if exists(filepath.Join(root, "gradlew")) {
+	case isRegularFile(filepath.Join(root, "build.gradle")) || isRegularFile(filepath.Join(root, "build.gradle.kts")):
+		wrapper := filepath.Join(root, "gradlew")
+		if zfs.IsExecutableFile(wrapper) {
 			// --no-daemon so no Gradle daemon lingers outside the
 			// supervisor's process group; -x test skips the test task.
 			return "./gradlew --console=plain --no-daemon -x test build"
+		}
+		if isRegularFile(wrapper) {
+			return javaNonExecWrapper("Gradle", "gradlew")
 		}
 		return javaNoWrapper("Gradle", "gradlew", "gradle wrapper")
 	}
@@ -4623,6 +4485,11 @@ func javaBuildCmd(root string) string {
 func javaNoWrapper(tool, wrapper, gen string) string {
 	return fmt.Sprintf("echo 'zordon: %s project has no ./%s wrapper; generate one (%s) or declare build { cmd = [...] }' >&2; exit 1",
 		tool, wrapper, gen)
+}
+
+func javaNonExecWrapper(tool, wrapper string) string {
+	return fmt.Sprintf("echo 'zordon: %s wrapper ./%s exists but is not executable; run chmod +x %s (or declare build { cmd = [...] })' >&2; exit 1",
+		tool, wrapper, wrapper)
 }
 
 // inferJavaRunCmd builds the runtime argv for a Java service with no
@@ -4636,9 +4503,9 @@ func javaNoWrapper(tool, wrapper, gen string) string {
 func inferJavaRunCmd(root string) ([]string, error) {
 	var dir string
 	switch {
-	case exists(filepath.Join(root, "pom.xml")):
+	case isRegularFile(filepath.Join(root, "pom.xml")):
 		dir = filepath.Join(root, "target")
-	case exists(filepath.Join(root, "build.gradle")) || exists(filepath.Join(root, "build.gradle.kts")):
+	case isRegularFile(filepath.Join(root, "build.gradle")) || isRegularFile(filepath.Join(root, "build.gradle.kts")):
 		dir = filepath.Join(root, "build", "libs")
 	default:
 		return nil, fmt.Errorf("no pom.xml or build.gradle at %s — declare runtime { cmd = [...] }", root)
