@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -591,5 +592,78 @@ func TestProbe_Wait_tcpFailure(t *testing.T) {
 	defer cancel()
 	if err := p.Wait(ctx, Options{}, nil); err == nil {
 		t.Fatal("expected failure on closed port, got nil")
+	}
+}
+
+func TestRelookupPath_emptySegmentAndNonRegular(t *testing.T) {
+	const toolName = "zordon-probe-relookup-tool"
+
+	cwdDir := t.TempDir()
+	cwdTool := filepath.Join(cwdDir, toolName)
+	if err := os.WriteFile(cwdTool, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write cwd tool: %v", err)
+	}
+	t.Chdir(cwdDir)
+
+	emptyDir := t.TempDir()
+	badDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(badDir, toolName), 0o755); err != nil {
+		t.Fatalf("mkdir blocking dir: %v", err)
+	}
+
+	nonExecDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonExecDir, toolName), []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatalf("write non-exec tool: %v", err)
+	}
+
+	fifoDir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(fifoDir, toolName), 0o755); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	goodDir := t.TempDir()
+	goodTool := filepath.Join(goodDir, toolName)
+	if err := os.WriteFile(goodTool, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write good tool: %v", err)
+	}
+
+	sep := string(os.PathListSeparator)
+	cases := map[string]struct {
+		pathEnv  string
+		wantPath string
+		wantErr  bool
+	}{
+		"empty segment does not search cwd": {
+			pathEnv: sep + emptyDir + sep,
+			wantErr: true,
+		},
+		"non-regular and non-executable entries only fail": {
+			pathEnv: strings.Join([]string{badDir, nonExecDir, fifoDir}, sep),
+			wantErr: true,
+		},
+		"skips empty segment, dir, non-exec, and fifo to find regular executable": {
+			pathEnv:  strings.Join([]string{"", badDir, nonExecDir, fifoDir, goodDir}, sep),
+			wantPath: goodTool,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			cmd := exec.Command(toolName)
+			cmd.Env = []string{"PATH=" + c.pathEnv}
+			err := relookupPath(cmd)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("relookupPath(PATH=%q) = nil (cmd.Path=%q); want error", c.pathEnv, cmd.Path)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("relookupPath(PATH=%q): %v", c.pathEnv, err)
+			}
+			if cmd.Path != c.wantPath {
+				t.Fatalf("cmd.Path = %q; want %q", cmd.Path, c.wantPath)
+			}
+		})
 	}
 }

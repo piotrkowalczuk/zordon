@@ -137,18 +137,28 @@ func (p Primary) Ensure(ctx context.Context, run Runner) error {
 		return nil
 	case KindGit:
 		bare := p.BarePath()
-		// Legacy bare repos were created with --depth=1 (only the default
-		// branch's HEAD), so tags failed to resolve. Wipe and re-clone as a
-		// partial clone (metadata-only, blobs lazy on first checkout).
-		if zfs.Exists(bare) {
+		needClone := false
+		bareInfo, err := zfs.Stat(bare)
+		switch {
+		case zfs.IsMissingErr(err):
+			needClone = true
+		case err != nil:
+			return err
+		case !bareInfo.IsDir():
+			return fmt.Errorf("bare primary %s is not a directory", bare)
+		default:
+			// Legacy bare repos were created with --depth=1 (only the default
+			// branch's HEAD), so tags failed to resolve. Wipe and re-clone as a
+			// partial clone (metadata-only, blobs lazy on first checkout).
 			if out, _ := exec.CommandContext(ctx, "git", "-C", bare,
 				"rev-parse", "--is-shallow-repository").Output(); strings.TrimSpace(string(out)) == "true" {
 				if err := zfs.RemoveTree(bare); err != nil {
 					return fmt.Errorf("remove stale shallow bare %s: %w", bare, err)
 				}
+				needClone = true
 			}
 		}
-		if _, err := zfs.Stat(bare); zfs.IsMissingErr(err) {
+		if needClone {
 			if err := zfs.EnsureDir(filepath.Dir(bare)); err != nil {
 				return fmt.Errorf("mkdir bare parent: %w", err)
 			}
@@ -157,8 +167,6 @@ func (p Primary) Ensure(ctx context.Context, run Runner) error {
 				return fmt.Errorf("git clone --bare: %w", err)
 			}
 			return nil
-		} else if err != nil {
-			return err
 		}
 		if err := run(ctx, exec.CommandContext(ctx, "git", "-C", bare, "fetch",
 			"--force", "origin",
@@ -351,7 +359,24 @@ func (p Primary) displayName() string {
 }
 
 func (p Primary) inspectDest(ctx context.Context, dest, branch string) (destState, string) {
-	if !dirHasContent(dest) {
+	lfi, err := zfs.Lstat(dest)
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return destEmpty, ""
+		}
+		return destForeign, fmt.Sprintf("could not inspect path: %v", err)
+	}
+	if !lfi.IsDir() {
+		return destForeign, "it is not a directory"
+	}
+	entries, err := zfs.ReadDir(dest)
+	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return destEmpty, ""
+		}
+		return destForeign, fmt.Sprintf("could not read directory: %v", err)
+	}
+	if len(entries) == 0 {
 		return destEmpty, ""
 	}
 	if worktreeHealthy(ctx, dest, branch) {
@@ -368,7 +393,8 @@ func (p Primary) isOurInterruptedInit(ctx context.Context, dest string) bool {
 	if !ok || !p.ownsAdminDir(ctx, adminDir) {
 		return false
 	}
-	return zfs.Exists(filepath.Join(adminDir, "locked"))
+	info, err := zfs.Stat(filepath.Join(adminDir, "locked"))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func (p Primary) foreignReason(ctx context.Context, dest, branch string) string {
@@ -406,9 +432,6 @@ func (p Primary) clearStaleCheckout(ctx context.Context, dest string, run Runner
 		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "remove", "--force", "--", dest))
 		_ = run(ctx, exec.CommandContext(ctx, "git", "-C", gd, "worktree", "prune"))
 	}
-	if !zfs.Exists(dest) {
-		return nil
-	}
 	if err := zfs.RemoveTree(dest); err != nil {
 		return fmt.Errorf("clear stale checkout %s: %w", dest, err)
 	}
@@ -444,7 +467,7 @@ func worktreeHealthy(ctx context.Context, dest, branch string) bool {
 	if filepath.Base(filepath.Dir(adminDir)) != "worktrees" {
 		return false
 	}
-	if zfs.Exists(filepath.Join(adminDir, "locked")) {
+	if _, err := zfs.Stat(filepath.Join(adminDir, "locked")); !zfs.IsMissingErr(err) {
 		return false
 	}
 	back, err := zfs.Read(filepath.Join(adminDir, "gitdir"))
@@ -476,11 +499,6 @@ func normPath(p string) string {
 		rest = filepath.Join(filepath.Base(cur), rest)
 		cur = parent
 	}
-}
-
-func dirHasContent(dest string) bool {
-	entries, err := zfs.ReadDir(dest)
-	return err == nil && len(entries) > 0
 }
 
 func worktreeAdminDir(ctx context.Context, dest string) (string, bool) {

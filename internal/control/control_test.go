@@ -579,6 +579,164 @@ func TestRoundtrip_honorsPreCanceledContext(t *testing.T) {
 	}
 }
 
+func TestIsListening_missingAndLiveSocket(t *testing.T) {
+	t.Run("missing socket and missing parent dir return false without creating dir", func(t *testing.T) {
+		dir := shortTempDir(t)
+		missingDir := filepath.Join(dir, "absent")
+		cases := map[string]string{
+			"missing socket": filepath.Join(dir, "missing.sock"),
+			"missing dir":    filepath.Join(missingDir, "a.sock"),
+		}
+		for hint, sock := range cases {
+			t.Run(hint, func(t *testing.T) {
+				ok, err := IsListening(sock, 200*time.Millisecond)
+				if err != nil || ok {
+					t.Fatalf("IsListening(%s) = (%v, %v); want (false, nil)", sock, ok, err)
+				}
+			})
+		}
+		if _, err := os.Lstat(missingDir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("IsListening created missing dir %s: lstat err = %v", missingDir, err)
+		}
+	})
+
+	t.Run("live socket returns true and stale socket returns false", func(t *testing.T) {
+		dir := shortTempDir(t)
+		sock := filepath.Join(dir, "a.sock")
+		ln, err := Listen(sock)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		uln, ok := ln.(*net.UnixListener)
+		if !ok {
+			_ = ln.Close()
+			t.Fatalf("listener type = %T; want *net.UnixListener", ln)
+		}
+
+		listening, err := IsListening(sock, 200*time.Millisecond)
+		if err != nil || !listening {
+			_ = ln.Close()
+			t.Fatalf("IsListening(live) = (%v, %v); want (true, nil)", listening, err)
+		}
+
+		uln.SetUnlinkOnClose(false)
+		_ = ln.Close()
+
+		listening, err = IsListening(sock, 200*time.Millisecond)
+		if err != nil || listening {
+			t.Fatalf("IsListening(stale) = (%v, %v); want (false, nil)", listening, err)
+		}
+	})
+}
+
+func TestIsListening_rejectsUnsafeAndAdoptsLegacyDir(t *testing.T) {
+	t.Run("adopts legacy 0755 and 0750 owned dirs", func(t *testing.T) {
+		cases := map[string]os.FileMode{
+			"legacy 0755": 0o755,
+			"legacy 0750": 0o750,
+		}
+		for hint, mode := range cases {
+			t.Run(hint, func(t *testing.T) {
+				dir := shortTempDir(t)
+				sock := filepath.Join(dir, "a.sock")
+				ln, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatalf("net.Listen: %v", err)
+				}
+				defer ln.Close()
+				if err := os.Chmod(dir, mode); err != nil {
+					t.Fatalf("chmod %04o: %v", mode, err)
+				}
+
+				ok, err := IsListening(sock, 200*time.Millisecond)
+				if err != nil || !ok {
+					t.Fatalf("IsListening(%s) = (%v, %v); want (true, nil)", hint, ok, err)
+				}
+				assertPerm(t, dir, 0o700)
+			})
+		}
+	})
+
+	t.Run("rejects unsafe parent dirs fail-closed without modifying mode", func(t *testing.T) {
+		cases := map[string]os.FileMode{
+			"0775":         0o775,
+			"0777":         0o777,
+			"sticky-01755": os.ModeSticky | 0o755,
+		}
+		for hint, mode := range cases {
+			t.Run(hint, func(t *testing.T) {
+				dir := shortTempDir(t)
+				sock := filepath.Join(dir, "a.sock")
+				ln, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatalf("net.Listen: %v", err)
+				}
+				defer ln.Close()
+				if err := os.Chmod(dir, mode); err != nil {
+					t.Fatalf("chmod %04o: %v", mode, err)
+				}
+				before, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				ok, err := IsListening(sock, 200*time.Millisecond)
+				if err == nil || ok {
+					t.Fatalf("IsListening(%s dir) = (%v, %v); want (false, err)", hint, ok, err)
+				}
+				after, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.Mode() != before.Mode() {
+					t.Errorf("%s dir mode changed from %v to %v", hint, before.Mode(), after.Mode())
+				}
+			})
+		}
+	})
+
+	t.Run("rejects symlinked parent, symlinked socket, and regular file fail-closed", func(t *testing.T) {
+		base := shortTempDir(t)
+		realDir := filepath.Join(base, "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		realSock := filepath.Join(realDir, "real.sock")
+		ln, err := Listen(realSock)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer ln.Close()
+
+		linkDir := filepath.Join(base, "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		symSock := filepath.Join(realDir, "sym.sock")
+		if err := os.Symlink(realSock, symSock); err != nil {
+			t.Fatal(err)
+		}
+		regFile := filepath.Join(realDir, "plain.sock")
+		if err := os.WriteFile(regFile, []byte("nope"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := map[string]string{
+			"symlinked parent": filepath.Join(linkDir, "real.sock"),
+			"symlinked socket": symSock,
+			"regular file":     regFile,
+		}
+		for hint, p := range cases {
+			t.Run(hint, func(t *testing.T) {
+				ok, err := IsListening(p, 200*time.Millisecond)
+				if err == nil || ok {
+					t.Fatalf("IsListening(%s) = (%v, %v); want (false, err)", hint, ok, err)
+				}
+			})
+		}
+	})
+}
+
 func shortTempDir(t *testing.T) string {
 	t.Helper()
 	// Unix socket sun_path is capped at 104 bytes on Darwin, so use /tmp directly

@@ -100,7 +100,7 @@ func ResolveDataDir(from, defaultDataDir, tool, version string) string {
 		}
 		candidate := filepath.Join(realDir, ".zordon", "toolchain")
 		installPath := filepath.Join(candidate, "installs", tool, version)
-		if _, err := zfs.Stat(installPath); err == nil {
+		if info, err := zfs.Stat(installPath); err == nil && info.IsDir() {
 			if realCand, ok := trustedToolchainDir(candidate, installPath, realBound); ok {
 				return realCand
 			}
@@ -123,7 +123,8 @@ func IsInstalled(dataDir, tool, version string) bool {
 	if !isSafeSegment(tool) || !isSafeSegment(version) {
 		return false
 	}
-	return zfs.Exists(filepath.Join(dataDir, "installs", tool, version))
+	info, err := zfs.Stat(filepath.Join(dataDir, "installs", tool, version))
+	return err == nil && info.IsDir()
 }
 
 // EnsureToolchain materializes a language runtime version under dataDir via
