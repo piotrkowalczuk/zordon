@@ -15,6 +15,7 @@ import (
 	"github.com/piotrkowalczuk/zordon/internal/invocation"
 	"github.com/piotrkowalczuk/zordon/internal/zdoc"
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
+	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/zlog"
 )
 
@@ -505,8 +506,8 @@ var reservedStateDirs = []string{"src", "bin", "etc", "var"}
 var reservedStateFiles = []string{
 	invocation.WorkspaceMarker,
 	alphasfile.LockFileName,
-	"alpha.lock",
-	"alpha.log",
+	zlock.AlphaLockName,
+	invocation.AlphaLogName,
 	upstreamFileName,
 	workspaceFilesLedgerName,
 }
@@ -754,11 +755,12 @@ func checkDiskPathConflicts(wsDir string, ordered []*wsTargetGroup, willDelete m
 
 func planCreate(g *wsTargetGroup, force bool) (PlannedAction, error) {
 	winner := g.creates[len(g.creates)-1]
-	old, existed, err := readIfPresent(g.target.String())
+	old, state, err := readIfPresent(g.target.String())
 	if err != nil {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(winner.file), err)
 	}
-	isSymlink := isSymlinkPath(g.target.String())
+	existed := state != targetMissing
+	isSymlink := state == targetSymlinkToRegular
 	next := []byte(winner.file.Body)
 	var nextCreates []ledgerCreateEntry
 	var notes []string
@@ -887,10 +889,11 @@ func classifyPriorForCreate(g *wsTargetGroup, old []byte, existed, isSymlink, fo
 }
 
 func planMerge(g *wsTargetGroup) (PlannedAction, error) {
-	old, existed, err := readIfPresent(g.target.String())
+	old, state, err := readIfPresent(g.target.String())
 	if err != nil {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(g.merges[0].file), err)
 	}
+	existed := state != targetMissing
 	cur := old
 	startedClean := false
 	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 && len(g.pJQs) == 0 {
@@ -992,10 +995,11 @@ func planMerge(g *wsTargetGroup) (PlannedAction, error) {
 }
 
 func planRegion(g *wsTargetGroup) (PlannedAction, error) {
-	old, existed, err := readIfPresent(g.target.String())
+	old, state, err := readIfPresent(g.target.String())
 	if err != nil {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(g.regions[0].file), err)
 	}
+	existed := state != targetMissing
 	cur := old
 	startedClean := false
 	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 && len(g.pJQs) == 0 {
@@ -1076,10 +1080,11 @@ func planRegion(g *wsTargetGroup) (PlannedAction, error) {
 }
 
 func planJQ(g *wsTargetGroup) (PlannedAction, error) {
-	old, existed, err := readIfPresent(g.target.String())
+	old, state, err := readIfPresent(g.target.String())
 	if err != nil {
 		return PlannedAction{}, fmt.Errorf("%s: %w", fileRefLabel(g.jqs[0].file), err)
 	}
+	existed := state != targetMissing
 	cur := old
 	startedClean := false
 	if existed && len(g.pCreates) > 0 && len(g.pRegions) == 0 && len(g.pMerges) == 0 && len(g.pJQs) == 0 {
@@ -1162,39 +1167,50 @@ func planStaleJQ(g *wsTargetGroup) (PlannedAction, error) {
 	for _, pj := range g.pJQs {
 		owners = append(owners, displayOwner(pj.Owner))
 	}
-	if _, err := zfs.Lstat(g.target.String()); err != nil {
-		if zfs.IsMissingErr(err) {
-			return PlannedAction{
-				Target:  g.target,
-				RelPath: g.relPath,
-				Kind:    ActionUnchanged,
-				Owners:  dedupStrings(owners),
-			}, nil
-		}
+	state, err := inspectRegularTarget(g.target.String())
+	if err != nil {
 		return PlannedAction{}, fmt.Errorf("inspect %s for jq cleanup: %w", g.relPath, err)
 	}
-	return PlannedAction{
-		Target:     g.target,
-		RelPath:    g.relPath,
-		Kind:       ActionKeepPreExisting,
-		Owners:     dedupStrings(owners),
-		KeepReason: "modified by jq; remove changes manually if needed",
-	}, nil
+	switch state {
+	case targetMissing:
+		return PlannedAction{
+			Target:  g.target,
+			RelPath: g.relPath,
+			Kind:    ActionUnchanged,
+			Owners:  dedupStrings(owners),
+		}, nil
+	case targetNonRegular:
+		return PlannedAction{
+			Target:       g.target,
+			RelPath:      g.relPath,
+			Kind:         ActionKeepModified,
+			Owners:       dedupStrings(owners),
+			KeptModified: []string{"no longer a regular file"},
+		}, nil
+	default:
+		return PlannedAction{
+			Target:     g.target,
+			RelPath:    g.relPath,
+			Kind:       ActionKeepPreExisting,
+			Owners:     dedupStrings(owners),
+			KeepReason: "modified by jq; remove changes manually if needed",
+		}, nil
+	}
 }
 
 func planStaleCreate(g *wsTargetGroup) (PlannedAction, error) {
 	stale := g.pCreates[len(g.pCreates)-1]
-	linfo, lerr := zfs.Lstat(g.target.String())
-	if lerr != nil {
-		if zfs.IsMissingErr(lerr) {
-			return PlannedAction{
-				Target:  g.target,
-				RelPath: g.relPath,
-				Kind:    ActionUnchanged,
-				Owners:  []string{displayOwner(stale.Owner)},
-			}, nil
-		}
-		return PlannedAction{}, fmt.Errorf("inspect stale file %s: %w", g.relPath, lerr)
+	state, err := inspectRegularTarget(g.target.String())
+	if err != nil {
+		return PlannedAction{}, fmt.Errorf("inspect stale file %s: %w", g.relPath, err)
+	}
+	if state == targetMissing {
+		return PlannedAction{
+			Target:  g.target,
+			RelPath: g.relPath,
+			Kind:    ActionUnchanged,
+			Owners:  []string{displayOwner(stale.Owner)},
+		}, nil
 	}
 	if stale.PreExisted || stale.Owner == "" {
 		return PlannedAction{
@@ -1204,7 +1220,7 @@ func planStaleCreate(g *wsTargetGroup) (PlannedAction, error) {
 			Owners:  []string{displayOwner(stale.Owner)},
 		}, nil
 	}
-	if !linfo.Mode().IsRegular() {
+	if state != targetRegular {
 		return PlannedAction{
 			Target:       g.target,
 			RelPath:      g.relPath,
@@ -1215,6 +1231,14 @@ func planStaleCreate(g *wsTargetGroup) (PlannedAction, error) {
 	}
 	old, err := zfs.Read(g.target.String())
 	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return PlannedAction{
+				Target:  g.target,
+				RelPath: g.relPath,
+				Kind:    ActionUnchanged,
+				Owners:  []string{displayOwner(stale.Owner)},
+			}, nil
+		}
 		return PlannedAction{}, fmt.Errorf("read stale file %s: %w", g.relPath, err)
 	}
 	if sha256Hex(old) != strings.ToLower(stale.SHA256) {
@@ -1265,17 +1289,17 @@ func planStaleRegion(g *wsTargetGroup) (PlannedAction, error) {
 			KeptModified: []string{"no longer a regular file"},
 		}, nil
 	}
-	old, existed, err := readIfPresent(g.target.String())
+	old, err := zfs.Read(g.target.String())
 	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return PlannedAction{
+				Target:  g.target,
+				RelPath: g.relPath,
+				Kind:    ActionUnchanged,
+				Owners:  dedupStrings(owners),
+			}, nil
+		}
 		return PlannedAction{}, fmt.Errorf("read %s for region cleanup: %w", g.relPath, err)
-	}
-	if !existed {
-		return PlannedAction{
-			Target:  g.target,
-			RelPath: g.relPath,
-			Kind:    ActionUnchanged,
-			Owners:  dedupStrings(owners),
-		}, nil
 	}
 	cur := old
 	anyRemoved := false
@@ -1297,7 +1321,7 @@ func planStaleRegion(g *wsTargetGroup) (PlannedAction, error) {
 			Owners:  dedupStrings(owners),
 		}, nil
 	}
-	if strings.TrimSpace(string(cur)) == "" && anyPrevRegionCreated(g.pRegions) && isRegularFile(g.target.String()) {
+	if strings.TrimSpace(string(cur)) == "" && anyPrevRegionCreated(g.pRegions) && state == targetRegular {
 		return PlannedAction{
 			Target:         g.target,
 			RelPath:        g.relPath,
@@ -1346,17 +1370,17 @@ func planStaleMerge(g *wsTargetGroup) (PlannedAction, error) {
 			KeptModified: []string{"no longer a regular file"},
 		}, nil
 	}
-	old, existed, err := readIfPresent(g.target.String())
+	old, err := zfs.Read(g.target.String())
 	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return PlannedAction{
+				Target:  g.target,
+				RelPath: g.relPath,
+				Kind:    ActionUnchanged,
+				Owners:  dedupStrings(owners),
+			}, nil
+		}
 		return PlannedAction{}, fmt.Errorf("read %s for merge cleanup: %w", g.relPath, err)
-	}
-	if !existed {
-		return PlannedAction{
-			Target:  g.target,
-			RelPath: g.relPath,
-			Kind:    ActionUnchanged,
-			Owners:  dedupStrings(owners),
-		}, nil
 	}
 	cur := old
 	anyChanged := false
@@ -1374,7 +1398,7 @@ func planStaleMerge(g *wsTargetGroup) (PlannedAction, error) {
 		keptModified = append(keptModified, kept...)
 	}
 	lastFmt := groups[len(groups)-1].format
-	if len(keptModified) == 0 && anyPrevMergeCreated(g.pMerges) && isRegularFile(g.target.String()) &&
+	if len(keptModified) == 0 && anyPrevMergeCreated(g.pMerges) && state == targetRegular &&
 		(anyChanged || (allMergeOwnedEmpty(g.pMerges) && matchesEmptyEncodedDoc(cur, lastFmt))) {
 		decoded, decErr := zdoc.Decode(cur, lastFmt)
 		if decErr == nil && len(decoded) == 0 {
@@ -1688,16 +1712,6 @@ func sameExistingTarget(a, b string) bool {
 	return zfs.SameFile(fa, fb)
 }
 
-func isSymlinkPath(path string) bool {
-	fi, err := zfs.Lstat(path)
-	return err == nil && fi.Mode()&fs.ModeSymlink != 0
-}
-
-func isRegularFile(path string) bool {
-	fi, err := zfs.Lstat(path)
-	return err == nil && fi.Mode().IsRegular()
-}
-
 func dedupStrings(ss []string) []string {
 	out := make([]string, 0, len(ss))
 	seen := make(map[string]bool, len(ss))
@@ -1710,25 +1724,25 @@ func dedupStrings(ss []string) []string {
 	return out
 }
 
-func readIfPresent(path string) ([]byte, bool, error) {
+func readIfPresent(path string) ([]byte, targetFileState, error) {
 	state, err := inspectRegularTarget(path)
 	if err != nil {
-		return nil, false, err
+		return nil, targetMissing, err
 	}
 	switch state {
 	case targetMissing:
-		return nil, false, nil
+		return nil, targetMissing, nil
 	case targetNonRegular:
-		return nil, false, fmt.Errorf("%s is not a regular file", path)
+		return nil, targetNonRegular, fmt.Errorf("%s is not a regular file", path)
 	}
 	b, err := zfs.Read(path)
 	if err != nil {
 		if zfs.IsMissingErr(err) {
-			return nil, false, nil
+			return nil, targetMissing, nil
 		}
-		return nil, false, err
+		return nil, targetMissing, err
 	}
-	return b, true, nil
+	return b, state, nil
 }
 
 type targetFileState int
@@ -1736,6 +1750,7 @@ type targetFileState int
 const (
 	targetMissing targetFileState = iota
 	targetRegular
+	targetSymlinkToRegular
 	targetNonRegular
 )
 
@@ -1752,7 +1767,7 @@ func inspectRegularTarget(path string) (targetFileState, error) {
 	if lfi.Mode()&fs.ModeSymlink != 0 {
 		sfi, serr := zfs.Stat(path)
 		if serr != nil {
-			if zfs.IsMissingErr(serr) {
+			if zfs.IsMissingErr(serr) || zfs.IsNotDirErr(serr) {
 				return targetNonRegular, nil
 			}
 			return targetMissing, serr
@@ -1760,7 +1775,7 @@ func inspectRegularTarget(path string) (targetFileState, error) {
 		if !sfi.Mode().IsRegular() {
 			return targetNonRegular, nil
 		}
-		return targetRegular, nil
+		return targetSymlinkToRegular, nil
 	}
 	if !lfi.Mode().IsRegular() {
 		return targetNonRegular, nil
