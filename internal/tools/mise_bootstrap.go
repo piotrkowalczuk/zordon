@@ -275,11 +275,8 @@ func miseStampPath(bin string) string {
 }
 
 func detectInstalledMiseVersion(ctx context.Context, bin string) (string, bool) {
-	if !zfs.IsExecutableFile(bin) {
-		return "", false
-	}
-	info, err := zfs.Stat(bin)
-	if err != nil {
+	info, ok := statExecutableFile(bin)
+	if !ok {
 		return "", false
 	}
 	if data, err := zfs.Read(miseStampPath(bin)); err == nil {
@@ -294,14 +291,29 @@ func detectInstalledMiseVersion(ctx context.Context, bin string) (string, bool) 
 	}
 	ver, ok := probeMiseBinaryVersion(ctx, bin)
 	if ok {
-		writeMiseStamp(bin, ver)
+		writeMiseStampWithInfo(bin, ver, info)
 	}
 	return ver, ok
 }
 
+func statExecutableFile(path string) (zfs.FileInfo, bool) {
+	info, err := zfs.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return nil, false
+	}
+	return info, true
+}
+
 func writeMiseStamp(bin, version string) {
 	info, err := zfs.Stat(bin)
-	if err != nil || version == "" {
+	if err != nil {
+		return
+	}
+	writeMiseStampWithInfo(bin, version, info)
+}
+
+func writeMiseStampWithInfo(bin, version string, info zfs.FileInfo) {
+	if info == nil || version == "" {
 		return
 	}
 	stamp := fmt.Sprintf("%s %d %d\n", version, info.Size(), info.ModTime().UnixNano())
@@ -309,9 +321,6 @@ func writeMiseStamp(bin, version string) {
 }
 
 func probeMiseBinaryVersion(ctx context.Context, bin string) (string, bool) {
-	if !zfs.IsExecutableFile(bin) {
-		return "", false
-	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, bin, "--version")

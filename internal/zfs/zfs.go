@@ -207,6 +207,18 @@ func EnsureSharedDir(path string) error {
 	return nil
 }
 
+// MkdirShared atomically creates a single directory at path with 0o755 without
+// creating missing parents or swallowing os.ErrExist.
+func MkdirShared(path string) error {
+	if strings.TrimSpace(path) == "" {
+		panic("zfs: MkdirShared requires non-empty path")
+	}
+	if err := os.Mkdir(path, sharedDirPerm); err != nil {
+		return fmt.Errorf("zfs: mkdir shared %s: %w", path, err)
+	}
+	return nil
+}
+
 // EnsurePrivateDir makes path exist as a non-symlink directory owned by the
 // current effective UID with mode 0o700. It rejects symlinks, non-directories,
 // foreign-owned directories, filesystem roots, and world-writable or sticky
@@ -322,17 +334,10 @@ func VerifyOwnedSocket(path string) error {
 // TryLock attempts a non-blocking exclusive flock on <stateDir>/<name>.lock.
 // When held by another process, it returns a *LockError wrapping ErrLocked.
 func TryLock(stateDir, name string) (UnlockFunc, error) {
-	if stateDir == "" || strings.TrimSpace(name) == "" {
-		panic("zfs: TryLock requires non-empty stateDir and name")
-	}
-	cleanName := sanitizeLockName(name)
-	if cleanName == "" {
-		panic(fmt.Sprintf("zfs: TryLock name %q sanitizes to empty", name))
-	}
+	lockPath := validateLockPath("TryLock", stateDir, name)
 	if err := EnsureDir(stateDir); err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(stateDir, cleanName+".lock")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf("zfs: open lock %s: %w", lockPath, err)
@@ -349,6 +354,51 @@ func TryLock(stateDir, name string) (UnlockFunc, error) {
 	holderPID, stalePID := resolveLockHolder(f)
 	_ = f.Close()
 	return nil, &LockError{Path: lockPath, HolderPID: holderPID, StalePID: stalePID}
+}
+
+// ProbeLock checks without side effects whether <stateDir>/<name>.lock is
+// currently held by another process. It never creates missing directories or
+// lock files, never writes or truncates, and refuses symlinks and non-regular
+// files.
+func ProbeLock(stateDir, name string) (holderPID int, locked bool, err error) {
+	lockPath := validateLockPath("ProbeLock", stateDir, name)
+	f, err := os.OpenFile(lockPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return 0, false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return 0, false, fmt.Errorf("zfs: lock %s must not be a symlink: %w", lockPath, err)
+		}
+		if errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) {
+			return 0, false, fmt.Errorf("zfs: lock %s is not a regular file: %w", lockPath, err)
+		}
+		return 0, false, fmt.Errorf("zfs: probe lock %s: %w", lockPath, err)
+	}
+	fi, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return 0, false, fmt.Errorf("zfs: fstat lock %s: %w", lockPath, statErr)
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return 0, false, fmt.Errorf("zfs: lock %s is not a regular file", lockPath)
+	}
+	// LOCK_SH works on O_RDONLY descriptors over NFS/CIFS and allows concurrent
+	// read-only probes without self-contention while still conflicting with LOCK_EX.
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		return 0, false, nil
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		holderPID, _ = resolveLockHolder(f)
+		_ = f.Close()
+		return holderPID, true, nil
+	}
+	_ = f.Close()
+	return 0, false, fmt.Errorf("zfs: flock %s: %w", lockPath, err)
 }
 
 // Lock takes a process-wide exclusive flock on <stateDir>/<name>.lock, waiting
@@ -487,35 +537,81 @@ func Symlink(target, link string) error {
 	return os.Symlink(target, link)
 }
 
-// Exists reports whether path exists (file or dir). Errors other
-// than ErrNotExist are treated as "exists from the caller's point
-// of view" — surfacing them via bool would lose information; if a
-// caller needs to distinguish "missing" from "permission denied",
-// they should call Stat directly.
+// Exists reports whether os.Stat(path) did not return os.ErrNotExist.
+//
+// Do not use Exists for check-then-act sequences (races with concurrent
+// mutations — use atomic primitives such as MkdirShared or direct Open/Read) or
+// when file type or non-missing errors matter (Exists conflates directories,
+// FIFOs, sockets, and errors like EACCES/ELOOP into true; call Stat or Lstat
+// directly instead).
 func Exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil || !errors.Is(err, os.ErrNotExist)
 }
 
-// Missing is the inverse of Exists. Useful for readability:
-// `if zfs.Missing(p) { ... }` reads better than `if !zfs.Exists(p)`.
+// Missing is the inverse of Exists (true only when os.Stat returns
+// os.ErrNotExist).
+//
+// Do not use Missing for check-then-act guards or when distinguishing file
+// types or hard errors (EACCES, ELOOP, ENOTDIR) from absence; call Stat or
+// Lstat directly or use an atomic mutator.
 func Missing(path string) bool {
 	_, err := os.Stat(path)
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// IsExecutableFile reports whether path names a regular file (not a
-// directory) with at least one execute bit set (owner, group, or
-// other). Used by binary-resolution code that walks PATH or probes
-// well-known install dirs for an existing tommy/mise/etc. False on
-// any error (missing, permission denied) — callers continue the
-// search instead of aborting.
+// IsExecutableFile reports whether path names a regular file (or a symlink to
+// one) with at least one execute bit set (owner, group, or other). Used by
+// binary-resolution code that walks PATH or probes well-known install dirs for
+// an existing tommy/mise/etc. False on any error (missing, permission denied)
+// or non-regular file (directory, FIFO, socket) — callers continue the search
+// instead of aborting.
 func IsExecutableFile(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	return !info.IsDir() && info.Mode()&0o111 != 0
+	return info.Mode().IsRegular() && info.Mode()&0o111 != 0
+}
+
+// LookPathIn searches pathEnv (a PATH-style list) for an executable regular
+// file named name, skipping empty segments so CWD is never implicitly searched.
+func LookPathIn(pathEnv, name string) (string, bool) {
+	if name == "" || name == "." || name == ".." || pathEnv == "" || strings.ContainsAny(name, "/"+string(filepath.Separator)) {
+		return "", false
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if IsExecutableFile(cand) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// ValidateRegularFileTarget verifies that path either does not exist yet or is
+// already a regular file (never a trailing symlink, directory, FIFO, or socket).
+func ValidateRegularFileTarget(path string) error {
+	if strings.TrimSpace(path) == "" {
+		panic("zfs: ValidateRegularFileTarget requires non-empty path")
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if IsMissingErr(err) {
+			return nil
+		}
+		return fmt.Errorf("zfs: lstat %s: %w", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("zfs: target %s must not be a symlink: %w", path, ErrPathEscape)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("zfs: target %s is not a regular file", path)
+	}
+	return nil
 }
 
 // IsMissingErr reports whether err signals "no such file or
@@ -524,6 +620,12 @@ func IsExecutableFile(path string) bool {
 // `import "os"` in business logic.
 func IsMissingErr(err error) bool {
 	return errors.Is(err, os.ErrNotExist)
+}
+
+// IsExistErr reports whether err signals "file already exists" (or a wrapped
+// equivalent). Use this instead of importing "os" for errors.Is(err, os.ErrExist).
+func IsExistErr(err error) bool {
+	return errors.Is(err, os.ErrExist)
 }
 
 // Stat is a thin chokepoint for stat(2). No convention to enforce;
@@ -1143,6 +1245,17 @@ func ownedByUID(info os.FileInfo, euid int) (bool, error) {
 		return false, fmt.Errorf("zfs: cannot inspect owner of %s", info.Name())
 	}
 	return int64(st.Uid) == int64(euid), nil
+}
+
+func validateLockPath(op, stateDir, name string) string {
+	if stateDir == "" || strings.TrimSpace(name) == "" {
+		panic("zfs: " + op + " requires non-empty stateDir and name")
+	}
+	cleanName := sanitizeLockName(name)
+	if cleanName == "" {
+		panic(fmt.Sprintf("zfs: %s name %q sanitizes to empty", op, name))
+	}
+	return filepath.Join(stateDir, cleanName+".lock")
 }
 
 func sanitizeLockName(name string) string {

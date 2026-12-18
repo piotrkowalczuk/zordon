@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
@@ -616,6 +617,47 @@ func TestParseSparse(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestIsRepoRoot(t *testing.T) {
+	dirWithGitDir := t.TempDir()
+	if err := zfs.EnsureDir(filepath.Join(dirWithGitDir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+
+	dirWithGitFile := t.TempDir()
+	if err := zfs.AtomicWrite(filepath.Join(dirWithGitFile, ".git"), []byte("gitdir: /tmp/example\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "missing")
+
+	dirWithFIFO := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dirWithFIFO, ".git"), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"git dir":      {dir: dirWithGitDir, want: true},
+		"git file":     {dir: dirWithGitFile, want: true},
+		"empty dir":    {dir: emptyDir, want: false},
+		"missing dir":  {dir: missingDir, want: false},
+		"fifo dotgit":  {dir: dirWithFIFO, want: false},
+		"empty string": {dir: "", want: false},
+		"whitespace":   {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := IsRepoRoot(c.dir); got != c.want {
+				t.Errorf("IsRepoRoot(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
 }
 
 func mustParseRepo(t *testing.T, raw string) Repo {

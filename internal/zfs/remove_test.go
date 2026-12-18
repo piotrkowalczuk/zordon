@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestSafeRemoveFile(t *testing.T) {
@@ -143,6 +145,270 @@ func TestSafeRemoveFile(t *testing.T) {
 		if !Exists(fifo) {
 			t.Error("FIFO was deleted")
 		}
+	})
+
+	t.Run("refuses unix domain socket", func(t *testing.T) {
+		root := shortTempDir(t)
+		sock := filepath.Join(root, "a.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		target := mustBuildConfined(t, root, "a.sock")
+
+		removed, modified, err := SafeRemoveFile(target, sha256Hex([]byte("x")))
+		if err != nil {
+			t.Fatalf("SafeRemoveFile: %v", err)
+		}
+		if removed || !modified {
+			t.Fatalf("got removed=%v modified=%v, want false/true", removed, modified)
+		}
+		if _, lerr := os.Lstat(sock); lerr != nil {
+			t.Errorf("socket was removed: %v", lerr)
+		}
+	})
+}
+
+func TestOpenRegularNoFollow_rejectsNonRegularWithoutBlocking(t *testing.T) {
+	root := shortTempDir(t)
+
+	t.Run("writerless FIFO does not block", func(t *testing.T) {
+		fifo := filepath.Join(root, "pipe")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			f, _, err := openRegularNoFollow(fifo)
+			if f != nil {
+				_ = f.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, errNonRegularTarget) {
+				t.Fatalf("openRegularNoFollow(FIFO) = %v; want errNonRegularTarget", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("openRegularNoFollow(FIFO) blocked without O_NONBLOCK")
+		}
+	})
+
+	t.Run("symlink returns ELOOP", func(t *testing.T) {
+		realFile := filepath.Join(root, "real.txt")
+		writeTestFile(t, realFile, []byte("hi"), 0o600)
+		link := filepath.Join(root, "link.txt")
+		if err := os.Symlink(realFile, link); err != nil {
+			t.Fatal(err)
+		}
+		f, _, err := openRegularNoFollow(link)
+		if f != nil {
+			_ = f.Close()
+		}
+		if !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("openRegularNoFollow(symlink) = %v; want ELOOP", err)
+		}
+	})
+
+	t.Run("unix socket returns ENXIO or EOPNOTSUPP", func(t *testing.T) {
+		sock := filepath.Join(root, "s.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		f, _, err := openRegularNoFollow(sock)
+		if f != nil {
+			_ = f.Close()
+		}
+		if !errors.Is(err, syscall.ENXIO) && !errors.Is(err, syscall.EOPNOTSUPP) {
+			t.Fatalf("openRegularNoFollow(socket) = %v; want ENXIO or EOPNOTSUPP", err)
+		}
+	})
+
+	t.Run("directory returns errNonRegularTarget", func(t *testing.T) {
+		dir := filepath.Join(root, "subdir")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, _, err := openRegularNoFollow(dir)
+		if f != nil {
+			_ = f.Close()
+		}
+		if !errors.Is(err, errNonRegularTarget) {
+			t.Fatalf("openRegularNoFollow(dir) = %v; want errNonRegularTarget", err)
+		}
+	})
+
+	t.Run("regular file succeeds", func(t *testing.T) {
+		reg := filepath.Join(root, "ok.txt")
+		writeTestFile(t, reg, []byte("ok"), 0o600)
+		f, fi, err := openRegularNoFollow(reg)
+		if err != nil {
+			t.Fatalf("openRegularNoFollow(regular): %v", err)
+		}
+		_ = f.Close()
+		if !fi.Mode().IsRegular() {
+			t.Fatalf("fi.Mode() = %v; want regular file", fi.Mode())
+		}
+	})
+}
+
+func TestSafeRemoveFileIfSame(t *testing.T) {
+	t.Run("removes matching regular file with same inode", func(t *testing.T) {
+		root := t.TempDir()
+		content := []byte("alpha-managed\n")
+		target := mustBuildConfined(t, root, "a.env")
+		writeTestFile(t, target.String(), content, 0o600)
+		expectedInfo, err := Lstat(target.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		removed, modified, err := SafeRemoveFileIfSame(target, expectedInfo, sha256Hex(content))
+		if err != nil {
+			t.Fatalf("SafeRemoveFileIfSame: %v", err)
+		}
+		if !removed || modified {
+			t.Fatalf("got removed=%v modified=%v, want true/false", removed, modified)
+		}
+		if Exists(target.String()) {
+			t.Error("file still exists after SafeRemoveFileIfSame")
+		}
+	})
+
+	t.Run("refuses replacement with same bytes on different inode", func(t *testing.T) {
+		root := t.TempDir()
+		content := []byte("identical bytes\n")
+		target := mustBuildConfined(t, root, "a.env")
+		writeTestFile(t, target.String(), content, 0o600)
+		expectedInfo, err := Lstat(target.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Atomically replace with identical content on a new inode.
+		if err := AtomicWrite(target.String(), content); err != nil {
+			t.Fatalf("AtomicWrite: %v", err)
+		}
+
+		removed, modified, err := SafeRemoveFileIfSame(target, expectedInfo, sha256Hex(content))
+		if err != nil {
+			t.Fatalf("SafeRemoveFileIfSame: %v", err)
+		}
+		if removed || !modified {
+			t.Fatalf("got removed=%v modified=%v, want false/true", removed, modified)
+		}
+		if !Exists(target.String()) {
+			t.Error("replaced file with different inode was deleted")
+		}
+	})
+
+	t.Run("refuses in-place modified content on same inode", func(t *testing.T) {
+		root := t.TempDir()
+		orig := []byte("v1\n")
+		target := mustBuildConfined(t, root, "a.env")
+		writeTestFile(t, target.String(), orig, 0o600)
+		expectedInfo, err := Lstat(target.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target.String(), []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		removed, modified, err := SafeRemoveFileIfSame(target, expectedInfo, sha256Hex(orig))
+		if err != nil {
+			t.Fatalf("SafeRemoveFileIfSame: %v", err)
+		}
+		if removed || !modified {
+			t.Fatalf("got removed=%v modified=%v, want false/true", removed, modified)
+		}
+		if !Exists(target.String()) {
+			t.Error("modified file was deleted")
+		}
+	})
+
+	t.Run("missing file is clean no-op", func(t *testing.T) {
+		root := t.TempDir()
+		seed := filepath.Join(root, "seed.env")
+		writeTestFile(t, seed, []byte("x"), 0o600)
+		expectedInfo, err := Lstat(seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := mustBuildConfined(t, root, "missing.env")
+
+		removed, modified, err := SafeRemoveFileIfSame(target, expectedInfo, sha256Hex([]byte("x")))
+		if err != nil {
+			t.Fatalf("SafeRemoveFileIfSame: %v", err)
+		}
+		if removed || modified {
+			t.Fatalf("got removed=%v modified=%v, want false/false", removed, modified)
+		}
+	})
+
+	t.Run("refuses symlink FIFO and socket", func(t *testing.T) {
+		root := shortTempDir(t)
+		content := []byte("x")
+		seed := filepath.Join(root, "seed")
+		writeTestFile(t, seed, content, 0o600)
+		expectedInfo, err := Lstat(seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		link := filepath.Join(root, "link")
+		if err := os.Symlink(seed, link); err != nil {
+			t.Fatal(err)
+		}
+		fifo := filepath.Join(root, "pipe")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(root, "a.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		for _, rel := range []string{"link", "pipe", "a.sock"} {
+			target := mustBuildConfined(t, root, rel)
+			removed, modified, err := SafeRemoveFileIfSame(target, expectedInfo, sha256Hex(content))
+			if err != nil {
+				t.Fatalf("SafeRemoveFileIfSame(%s): %v", rel, err)
+			}
+			if removed || !modified {
+				t.Errorf("SafeRemoveFileIfSame(%s) = (%v, %v); want false/true", rel, removed, modified)
+			}
+			if _, lerr := os.Lstat(target.String()); lerr != nil {
+				t.Errorf("%s was removed: %v", rel, lerr)
+			}
+		}
+	})
+
+	t.Run("panics on invalid arguments", func(t *testing.T) {
+		root := t.TempDir()
+		target := mustBuildConfined(t, root, "a.env")
+		writeTestFile(t, target.String(), []byte("x"), 0o600)
+		info, err := Lstat(target.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256Hex([]byte("x"))
+
+		assertPanicsWithPrefix(t, "zero Path", "zfs: ", func() {
+			_, _, _ = SafeRemoveFileIfSame(Path{}, info, sum)
+		})
+		assertPanicsWithPrefix(t, "nil expectedInfo", "zfs: ", func() {
+			_, _, _ = SafeRemoveFileIfSame(target, nil, sum)
+		})
+		assertPanicsWithPrefix(t, "empty sha", "zfs: ", func() {
+			_, _, _ = SafeRemoveFileIfSame(target, info, "  ")
+		})
 	})
 }
 

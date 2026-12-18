@@ -46,6 +46,16 @@ func (t *Tree) loadParts(f *treeFile) error {
 		if bound != "" && !confined(bound, path) {
 			return fmt.Errorf("%s leaves %s", path, boundLabel)
 		}
+		info, statErr := zfs.Stat(path)
+		if statErr != nil {
+			return fmt.Errorf("alphasfile part %s: %w", path, statErr)
+		}
+		if info.IsDir() {
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("alphasfile part %s is not a regular file (mode %s); remove or rename it", path, info.Mode())
+		}
 		b, err := zfs.Read(path)
 		if err != nil {
 			return fmt.Errorf("alphasfile read: %w", err)
@@ -62,7 +72,7 @@ func (t *Tree) loadParts(f *treeFile) error {
 		}
 		f.parts = append(f.parts, filePart{path: path, src: b})
 	}
-	if len(names) == 0 {
+	if len(f.parts) == 0 {
 		return nil
 	}
 	if err := annotateModules(f.root); err != nil {

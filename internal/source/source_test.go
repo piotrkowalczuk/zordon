@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -295,6 +296,159 @@ func TestPrimary_Clone_sparseUsesDoubleDash(t *testing.T) {
 	}
 	assertCallArgs(t, calls, []string{"sparse-checkout", "set", "--", "pkg/app"})
 	assertCallArgs(t, calls, []string{"worktree", "remove", "--force", "--", dest})
+}
+
+func TestPrimary_Ensure_rejectsNonDirBareRepo(t *testing.T) {
+	t.Run("regular file at bare path", func(t *testing.T) {
+		home := t.TempDir()
+		repo := mustRepo(t, "https://github.com/acme/app.git")
+		p, err := NewPrimary(home, repo, "", zgit.Ref{}, zgit.Sparse{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bare := p.BarePath()
+		if err := zfs.EnsureDir(filepath.Dir(bare)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bare, []byte("not a bare repo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		failRunner := func(_ context.Context, cmd *exec.Cmd) error {
+			t.Fatalf("unexpected git invocation: %v", cmd.Args)
+			return nil
+		}
+		err = p.Ensure(t.Context(), failRunner)
+		if err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Ensure(non-dir bare) = %v; want not-a-directory error", err)
+		}
+	})
+
+	t.Run("symlink to regular file at bare path", func(t *testing.T) {
+		home := t.TempDir()
+		repo := mustRepo(t, "https://github.com/acme/app.git")
+		p, err := NewPrimary(home, repo, "", zgit.Ref{}, zgit.Sparse{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bare := p.BarePath()
+		parent := filepath.Dir(bare)
+		if err := zfs.EnsureDir(parent); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(parent, "plain-file")
+		if err := os.WriteFile(target, []byte("not a bare repo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, bare); err != nil {
+			t.Fatal(err)
+		}
+
+		failRunner := func(_ context.Context, cmd *exec.Cmd) error {
+			t.Fatalf("unexpected git invocation: %v", cmd.Args)
+			return nil
+		}
+		err = p.Ensure(t.Context(), failRunner)
+		if err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Ensure(symlink to regular bare) = %v; want not-a-directory error", err)
+		}
+	})
+}
+
+func TestPrimary_inspectDest_unreadableAdminDirLocked(t *testing.T) {
+	t.Run("non-regular directory at locked path", func(t *testing.T) {
+		repo := commitFileRepo(t, "pkg/app/main.go", "package app\n")
+		p := mustDirPrimary(t, repo, "")
+		dest := filepath.Join(t.TempDir(), "src", "app")
+		branch := mustBranch(t, "zordon/feat/app")
+
+		if _, err := p.AddWorktree(t.Context(), dest, branch, run); err != nil {
+			t.Fatalf("AddWorktree: %v", err)
+		}
+		locked := filepath.Join(adminDir(t, dest), "locked")
+		if err := os.Mkdir(locked, 0o700); err != nil {
+			t.Fatalf("mkdir locked: %v", err)
+		}
+
+		if worktreeHealthy(t.Context(), dest, branch.String()) {
+			t.Fatal("worktreeHealthy = true with directory at adminDir/locked; want false")
+		}
+		if p.isOurInterruptedInit(t.Context(), dest) {
+			t.Fatal("isOurInterruptedInit = true with directory at adminDir/locked; want false")
+		}
+		if state, _ := p.inspectDest(t.Context(), dest, branch.String()); state != destForeign {
+			t.Fatalf("inspectDest = %v; want destForeign (%v)", state, destForeign)
+		}
+	})
+
+	t.Run("symlink loop ELOOP at locked path", func(t *testing.T) {
+		repo := commitFileRepo(t, "pkg/app/main.go", "package app\n")
+		p := mustDirPrimary(t, repo, "")
+		dest := filepath.Join(t.TempDir(), "src", "app")
+		branch := mustBranch(t, "zordon/feat/app")
+
+		if _, err := p.AddWorktree(t.Context(), dest, branch, run); err != nil {
+			t.Fatalf("AddWorktree: %v", err)
+		}
+		locked := filepath.Join(adminDir(t, dest), "locked")
+		if err := os.Symlink("locked", locked); err != nil {
+			t.Fatalf("symlink loop locked: %v", err)
+		}
+
+		if worktreeHealthy(t.Context(), dest, branch.String()) {
+			t.Fatal("worktreeHealthy = true with ELOOP at adminDir/locked; want false")
+		}
+		if p.isOurInterruptedInit(t.Context(), dest) {
+			t.Fatal("isOurInterruptedInit = true with ELOOP at adminDir/locked; want false")
+		}
+		if state, _ := p.inspectDest(t.Context(), dest, branch.String()); state != destForeign {
+			t.Fatalf("inspectDest = %v; want destForeign (%v)", state, destForeign)
+		}
+	})
+
+	t.Run("unreadable target EACCES at locked path", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("cannot verify EACCES behavior as root (ZORDON_REQUIRE_NONROOT=1)")
+			}
+			return
+		}
+		repo := commitFileRepo(t, "pkg/app/main.go", "package app\n")
+		p := mustDirPrimary(t, repo, "")
+		dest := filepath.Join(t.TempDir(), "src", "app")
+		branch := mustBranch(t, "zordon/feat/app")
+
+		if _, err := p.AddWorktree(t.Context(), dest, branch, run); err != nil {
+			t.Fatalf("AddWorktree: %v", err)
+		}
+		noAccess := filepath.Join(t.TempDir(), "noaccess")
+		if err := os.Mkdir(noAccess, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(noAccess, "locked")
+		if err := os.WriteFile(target, []byte("locked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(noAccess, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(noAccess, 0o700) })
+
+		locked := filepath.Join(adminDir(t, dest), "locked")
+		if err := os.Symlink(target, locked); err != nil {
+			t.Fatalf("symlink locked: %v", err)
+		}
+
+		if worktreeHealthy(t.Context(), dest, branch.String()) {
+			t.Fatal("worktreeHealthy = true with EACCES adminDir/locked; want false")
+		}
+		if p.isOurInterruptedInit(t.Context(), dest) {
+			t.Fatal("isOurInterruptedInit = true with EACCES adminDir/locked; want false")
+		}
+		if state, _ := p.inspectDest(t.Context(), dest, branch.String()); state != destForeign {
+			t.Fatalf("inspectDest = %v; want destForeign (%v)", state, destForeign)
+		}
+	})
 }
 
 func mustRepo(t *testing.T, raw string) zgit.Repo {

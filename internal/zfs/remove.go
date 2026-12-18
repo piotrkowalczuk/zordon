@@ -89,72 +89,26 @@ func (b PathBuilder) BuildAllowingFileAncestor(rel string) (Path, error) {
 // return (false, false, nil); non-regular or modified files are left intact
 // and return (false, true, nil).
 func SafeRemoveFile(target Path, expectedSHA256 string) (removed bool, modified bool, err error) {
-	p := target.String()
-	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
-	if expected == "" {
+	_ = target.String()
+	if strings.TrimSpace(expectedSHA256) == "" {
 		panic("zfs: SafeRemoveFile requires non-empty expectedSHA256")
 	}
+	return safeRemoveFile(target, nil, expectedSHA256)
+}
 
-	linfo, err := os.Lstat(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, false, nil
-		}
-		return false, false, fmt.Errorf("zfs: lstat %s: %w", p, err)
+// SafeRemoveFileIfSame is SafeRemoveFile with an additional inode identity
+// check: if target no longer refers to expectedInfo (for example, replaced
+// atomically by another writer even with identical content), it is left intact
+// and returns (false, true, nil).
+func SafeRemoveFileIfSame(target Path, expectedInfo FileInfo, expectedSHA256 string) (removed bool, modified bool, err error) {
+	_ = target.String()
+	if expectedInfo == nil {
+		panic("zfs: SafeRemoveFileIfSame requires non-nil expectedInfo")
 	}
-	if !linfo.Mode().IsRegular() {
-		return false, true, nil
+	if strings.TrimSpace(expectedSHA256) == "" {
+		panic("zfs: SafeRemoveFileIfSame requires non-empty expectedSHA256")
 	}
-
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, false, nil
-		}
-		if errors.Is(err, syscall.ELOOP) {
-			return false, true, nil
-		}
-		return false, false, fmt.Errorf("zfs: open %s: %w", p, err)
-	}
-	finfo, statErr := f.Stat()
-	if statErr != nil {
-		_ = f.Close()
-		return false, false, fmt.Errorf("zfs: fstat %s: %w", p, statErr)
-	}
-	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		_ = f.Close()
-		return false, true, nil
-	}
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		_ = f.Close()
-		return false, false, fmt.Errorf("zfs: read %s: %w", p, err)
-	}
-	if err := f.Close(); err != nil {
-		return false, false, fmt.Errorf("zfs: close %s: %w", p, err)
-	}
-	if hex.EncodeToString(h.Sum(nil)) != expected {
-		return false, true, nil
-	}
-
-	curInfo, err := os.Lstat(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, false, nil
-		}
-		return false, false, fmt.Errorf("zfs: lstat %s: %w", p, err)
-	}
-	if !curInfo.Mode().IsRegular() || !os.SameFile(linfo, curInfo) {
-		return false, true, nil
-	}
-	if err := os.Remove(p); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, false, nil
-		}
-		return false, false, fmt.Errorf("zfs: remove %s: %w", p, err)
-	}
-	return true, false, nil
+	return safeRemoveFile(target, expectedInfo, expectedSHA256)
 }
 
 // EnsureDirTrack creates targetDir (and any missing parents strictly beneath
@@ -292,6 +246,90 @@ func PruneOwnedEmptyParents(baseDir, startDir string, owned map[string]bool) ([]
 		cur = parent
 	}
 	return pruned, nil
+}
+
+var errNonRegularTarget = errors.New("non-regular target")
+
+func safeRemoveFile(target Path, expectedInfo FileInfo, expectedSHA256 string) (removed bool, modified bool, err error) {
+	p := target.String()
+	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
+
+	linfo, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("zfs: lstat %s: %w", p, err)
+	}
+	if !linfo.Mode().IsRegular() {
+		return false, true, nil
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, linfo) {
+		return false, true, nil
+	}
+
+	f, finfo, err := openRegularNoFollow(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		if errors.Is(err, errNonRegularTarget) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) {
+			return false, true, nil
+		}
+		return false, false, fmt.Errorf("zfs: open %s: %w", p, err)
+	}
+	if !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return false, true, nil
+	}
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		_ = f.Close()
+		return false, false, fmt.Errorf("zfs: read %s: %w", p, err)
+	}
+	if err := f.Close(); err != nil {
+		return false, false, fmt.Errorf("zfs: close %s: %w", p, err)
+	}
+	if hex.EncodeToString(h.Sum(nil)) != expected {
+		return false, true, nil
+	}
+
+	curInfo, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("zfs: lstat %s: %w", p, err)
+	}
+	if !curInfo.Mode().IsRegular() || !os.SameFile(linfo, curInfo) {
+		return false, true, nil
+	}
+	if err := os.Remove(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("zfs: remove %s: %w", p, err)
+	}
+	return true, false, nil
+}
+
+func openRegularNoFollow(path string) (*os.File, FileInfo, error) {
+	// O_NONBLOCK prevents hanging if a concurrent race swaps the path to a writerless FIFO.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errNonRegularTarget
+	}
+	return f, finfo, nil
 }
 
 func resolveConfinedDirPair(baseDir, targetDir string) (string, Path, error) {

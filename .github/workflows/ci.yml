@@ -68,6 +68,42 @@ jobs:
           .claude/hooks/pre-git-quality-gate_test.sh
           python3 sidecars/dashboard/server_test.py
 
+  unit-nonroot:
+    # Runs on the bare ubuntu-latest runner (uid 1001, non-root) rather than a
+    # root container so EACCES / chmod 000 / chmod 0111 regression tests are
+    # actually enforced by the kernel instead of bypassed by CAP_DAC_OVERRIDE.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: "1"
+      ZORDON_REQUIRE_NONROOT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.0"
+          cache: true
+      - name: Cache mise toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zordon/toolchain/installs
+            .zordon/mise-cache
+          key: ubuntu-latest-nonroot-${{ hashFiles('go.sum', 'internal/tools/corepack_test.go') }}
+          restore-keys: |
+            ubuntu-latest-nonroot-
+      - name: Pre-place mise
+        # EnsureMise reuses <ZORDON_HOME>/bin/mise when its version matches
+        # DefaultMiseVersion; the suite's ZORDON_HOME is <repo>/.zordon.
+        run: |
+          MISE_VER="$(sed -n 's/^const DefaultMiseVersion = "\(.*\)"/\1/p' internal/tools/mise_bootstrap.go)"
+          mkdir -p .zordon/bin
+          curl --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -fsSL "https://mise.jdx.dev/v${MISE_VER}/mise-v${MISE_VER}-linux-x64" -o .zordon/bin/mise
+          chmod +x .zordon/bin/mise
+          .zordon/bin/mise --version
+      - name: Run non-root unit tests
+        run: go test -count=1 -race ./internal/zfs/... ./internal/zlock/... ./internal/invocation/... ./internal/alphasfile/... ./internal/source/... ./internal/tools/... ./cmd/zordon/... ./cmd/alpha/...
+
   conformance:
     # The conformance suite is gated behind per-toolchain build tags
     # (tests/conformance/*_test.go). Promoting the toolchain to a matrix axis

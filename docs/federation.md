@@ -24,6 +24,9 @@ optional global `~/.zordon/Alphasfile`. The chain is brought up
 Rules:
 
 - **Only files named exactly `Alphasfile` form levels.** Parts such as `Alphasfile.kafka` join the [`Alphasfile` next to them](alphasfile.md#parts), are invisible to the walk-up, and never form a level of their own.
+- **Parent `Alphasfile`s must pass unified trust validation.**
+  Every discovered parent (and global `~/.zordon/Alphasfile`) must be a regular file owned by the current user, with a non-world-writable file mode, containing directory, and (when symlinked) resolved target directory.
+  Non-regular files and symlink-resolution or stat errors fail closed, and both `zordon` discovery and `alpha` parent confinement enforce the same trust checks.
 - **Only the invocation Alphasfile is restarted unconditionally.** Levels
   above it are *verified*: if a healthy alpha is already serving that
   Alphasfile, it's reused as-is.
@@ -32,9 +35,8 @@ Rules:
   parent Alphasfile — or a grandparent restarts with new ports — the hash
   changes and zordon restarts that level (and the cascade continues
   downward). Untouched levels keep running.
-- **One start at a time per Alphasfile.** Each level is guarded by an
-  exclusive `flock` (`<stateDir>/start.lock`), acquired strictly
-  top-down so concurrent `zordon start`s can't deadlock.
+- **One start at a time per Alphasfile.**
+  Each level is guarded by an exclusive `flock` (`<stateDir>/zordon.lock`), acquired strictly top-down so concurrent `zordon start`s can't deadlock, while the running `alpha` daemon holds `<stateDir>/alpha.lock` for its full lifetime including teardown.
 - **`zordon stop` only stops the invocation.**
   Parents are shared; a child never tears them down, even when the leaf `Alphasfile` is broken or deleted (see [`zordon stop`](reference/stop.md)).
 - **`zordon status` reports the whole chain** — every level, whether it's

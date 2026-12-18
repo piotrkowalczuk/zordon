@@ -392,7 +392,11 @@ func (s *identitySource) resolveRemote(importer *treeFile, imp *importBlock, raw
 	}
 	dest := filepath.Join(s.opts.Home, "mod", filepath.FromSlash(repoStr)+"@"+commit.String())
 	if s.opts.Fetcher == nil {
-		if !zfs.Exists(dest) {
+		info, err := zfs.Stat(dest)
+		if err != nil && !zfs.IsMissingErr(err) && !zfs.IsNotDirErr(err) {
+			return resolved{}, fmt.Errorf("%s: %s %q: %w", imp.DefRange, imp.keyword, imp.Path, err)
+		}
+		if err != nil || !info.IsDir() {
 			return resolved{}, fmt.Errorf("%s: %s %q: %s@%s is not checked out and fetching is off", imp.DefRange, imp.keyword, imp.Path, repoStr, commit.Short())
 		}
 	} else if err := s.opts.Fetcher.Materialize(repo, commit, dest); err != nil {
@@ -499,7 +503,12 @@ func (s *identitySource) search(imp *importBlock, id string) (resolved, bool, er
 			})
 			continue
 		}
-		if p := filepath.Join(dir, filepath.FromSlash(id)); zfs.Exists(p) {
+		p := filepath.Join(dir, filepath.FromSlash(id))
+		info, err := zfs.Stat(p)
+		if err != nil && !zfs.IsMissingErr(err) && !zfs.IsNotDirErr(err) {
+			return resolved{}, false, fmt.Errorf("%s: %s %q: %w", imp.DefRange, imp.keyword, imp.Path, err)
+		}
+		if err == nil && info.IsDir() {
 			modName, subRest, modRoot := id, "", dir
 			if parsed, perr := zgit.ParseIdentity(id); perr == nil {
 				modName = parsed.Repo().String()
@@ -749,11 +758,14 @@ func readLock(path string) (*lockFile, error) {
 		preserve: map[sourceKey]bool{},
 		sources:  map[sourceKey]zgit.Commit{},
 	}
-	if path == "" || !zfs.Exists(path) {
+	if path == "" {
 		return l, nil
 	}
 	b, err := zfs.Read(path)
 	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return l, nil
+		}
 		return nil, err
 	}
 	file, diags := hclparse.NewParser().ParseHCL(b, path)
@@ -852,11 +864,11 @@ type modFile struct {
 
 func readMod(dir string) (*modFile, error) {
 	path := filepath.Join(dir, ModFileName)
-	if !zfs.Exists(path) {
-		return nil, nil
-	}
 	b, err := zfs.Read(path)
 	if err != nil {
+		if zfs.IsMissingErr(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	file, diags := hclparse.NewParser().ParseHCL(b, path)

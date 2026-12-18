@@ -27,7 +27,7 @@ func TestAssertSystem_alwaysChecksGitAndMise(t *testing.T) {
 	if !strings.Contains(rec.msg, "  - git: ") {
 		t.Errorf("git must always be checked, got %q", rec.msg)
 	}
-	if zfs.Missing(filepath.Join(Home(t), "bin", "mise")) && !strings.Contains(rec.msg, "  - mise: ") {
+	if !zfs.IsExecutableFile(filepath.Join(Home(t), "bin", "mise")) && !strings.Contains(rec.msg, "  - mise: ") {
 		t.Errorf("mise must always be checked, got %q", rec.msg)
 	}
 }
@@ -41,11 +41,18 @@ func TestMiseNeed(t *testing.T) {
 	if err := zfs.EnsureDir(filepath.Join(home, "bin")); err != nil {
 		t.Fatal(err)
 	}
-	if err := zfs.AtomicWrite(filepath.Join(home, "bin", "mise"), []byte("#!/bin/sh\n")); err != nil {
+	misePath := filepath.Join(home, "bin", "mise")
+	if err := zfs.AtomicWrite(misePath, []byte("#!/bin/sh\n")); err != nil {
+		t.Fatal(err)
+	}
+	if miseNeed(home).ready() {
+		t.Fatal("a non-executable placed mise must not be ready")
+	}
+	if err := zfs.AtomicWriteExecutable(misePath, strings.NewReader("#!/bin/sh\n")); err != nil {
 		t.Fatal(err)
 	}
 	if !miseNeed(home).ready() {
-		t.Fatal("a placed mise must be ready")
+		t.Fatal("an executable placed mise must be ready")
 	}
 }
 

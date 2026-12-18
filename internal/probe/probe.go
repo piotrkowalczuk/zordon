@@ -317,16 +317,10 @@ func relookupPath(cmd *exec.Cmd) error {
 	if pathVar == "" {
 		return nil
 	}
-	for _, dir := range filepath.SplitList(pathVar) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		if zfs.IsExecutableFile(candidate) {
-			cmd.Path = candidate
-			cmd.Err = nil
-			return nil
-		}
+	if candidate, ok := zfs.LookPathIn(pathVar, name); ok {
+		cmd.Path = candidate
+		cmd.Err = nil
+		return nil
 	}
 	return fmt.Errorf("%q not found on PATH", name)
 }

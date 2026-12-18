@@ -948,6 +948,74 @@ func TestRemoveWrittenFiles_skipsSymlinkAndNonRegular(t *testing.T) {
 	}
 }
 
+func TestRemoveWrittenFiles_sameInodeAndTOCTOU(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "workspaces", "main")
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("ORIG=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	untouchedPath := filepath.Join(stateDir, "etc", "app", "untouched.env")
+	replacedSameBytesPath := filepath.Join(stateDir, "etc", "app", "replaced.env")
+	symPath := filepath.Join(stateDir, "etc", "app", "sym.env")
+	fifoPath := filepath.Join(stateDir, "etc", "app", "fifo.env")
+
+	state := &alphaState{stateDir: stateDir, shutdownCh: make(chan struct{})}
+	var logBuf bytes.Buffer
+	log := zlog.New(&logBuf, true)
+
+	if err := materializeFiles(localFileServices(
+		&alphasfile.File{Name: "untouched", Path: untouchedPath, Body: "ORIG=1\n"},
+		&alphasfile.File{Name: "replaced", Path: replacedSameBytesPath, Body: "ORIG=1\n"},
+		&alphasfile.File{Name: "sym", Path: symPath, Body: "ORIG=1\n"},
+		&alphasfile.File{Name: "fifo", Path: fifoPath, Body: "ORIG=1\n"},
+	), state, log); err != nil {
+		t.Fatalf("materializeFiles: %v", err)
+	}
+
+	// Atomically replace with a distinct inode containing identical bytes.
+	tmpSwap := filepath.Join(filepath.Dir(replacedSameBytesPath), "swap.tmp")
+	if err := os.WriteFile(tmpSwap, []byte("ORIG=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpSwap, replacedSameBytesPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace with symlink to outside file carrying identical bytes.
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, symPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace with a writerless FIFO (must not hang or delete).
+	if err := os.Remove(fifoPath); err != nil {
+		t.Fatal(err)
+	}
+	mustMkfifoAlpha(t, fifoPath)
+
+	state.shutdownAll(log)
+
+	if _, err := os.Lstat(untouchedPath); !os.IsNotExist(err) {
+		t.Errorf("untouched file %s still exists: err=%v", untouchedPath, err)
+	}
+	if got, err := os.ReadFile(replacedSameBytesPath); err != nil || string(got) != "ORIG=1\n" {
+		t.Errorf("replaced-same-bytes file %s was removed or altered: (%q, %v)", replacedSameBytesPath, string(got), err)
+	}
+	if fi, err := os.Lstat(symPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink at %s was removed or altered: (%v, %v)", symPath, fi, err)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "ORIG=1\n" {
+		t.Errorf("symlink victim %s was modified or deleted: (%q, %v)", victim, string(got), err)
+	}
+	if fi, err := os.Lstat(fifoPath); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Errorf("FIFO at %s was removed or altered: (%v, %v)", fifoPath, fi, err)
+	}
+}
+
 func TestMaterializeFiles_federationSymlinkedHomeAndProjectRoot(t *testing.T) {
 	t.Run("symlinked home and projectRoot allow real physical parents", func(t *testing.T) {
 		cases := map[string]struct {

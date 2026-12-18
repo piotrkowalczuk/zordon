@@ -154,7 +154,7 @@ package "platform" {
 
 | rule | behavior |
 |---|---|
-| part | a file named `Alphasfile.<name>` in the same directory as an `Alphasfile`; subdirectories are not parts |
+| part | a regular file named `Alphasfile.<name>` in the same directory as an `Alphasfile`; directories (and symlinks to directories, after confinement checks) named `Alphasfile.<name>` are ignored, while non-regular files (such as FIFOs or sockets) and broken symlinks fail closed |
 | without an `Alphasfile` | an `Alphasfile.<name>` is never read |
 | rules | a part obeys the rules of the `Alphasfile` it joins |
 | part of a package | opens the same package with `package "<name>" {}` and holds nothing outside it; another name or no package block is an error |

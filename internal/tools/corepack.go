@@ -57,7 +57,7 @@ func EnsureNodeCorepack(binPath, dataDir, version string, env map[string]string,
 	env["COREPACK_HOME"] = filepath.Join(refreshRoot, "home")
 
 	pnpmShim := filepath.Join(shimDir, "pnpm")
-	if zfs.Exists(corepackBin) && zfs.Exists(pnpmShim) {
+	if zfs.IsExecutableFile(corepackBin) && zfs.IsExecutableFile(pnpmShim) {
 		injectNodeCorepackPATH(env, shimDir, filepath.Dir(corepackBin))
 		return nil
 	}

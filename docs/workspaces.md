@@ -35,6 +35,10 @@ For a `git` primary this bare-clones first; for a `src` primary it adds a worktr
 **Per-service add/rm.** To adjust an existing workspace without recreating it, `zordon workspace service add --workspace=<name> --services=<svc[@rev],…>` materializes more service checkouts (on the same branch and path `start` expects), and `zordon workspace service rm --workspace=<name> --services=<pick,…>` detaches them (a component or package detaches its checked-out members) (the git worktree is removed and its tree deleted).
 Both reject `--workspace=main`, which has no per-service checkout.
 
+**Workspace safety and `rm`.** `zordon workspace rm <name>` unlinks a broken internal symlink at `workspaces/<name>`, but refuses to delete regular files or other non-directory entries there.
+Workspace commands (`apply`, `rm`, `service add`, `service rm`) enforce exact directory casing on case-insensitive filesystems so a case-mismatched name never targets the wrong workspace.
+Before deleting a workspace, `zordon workspace rm` checks `alpha.lock` and the control socket (`alpha.sock`) and fails closed (unless `--force`) if an `alpha` is running or if either `alpha.lock` or `alpha.sock` is symlinked, non-regular/non-socket, or otherwise cannot be verified.
+
 `zordon start` from `workspaces/<name>/` walks up, finds the
 project's `Alphasfile`, and adopts it as the leaf — same file on disk,
 different invocation. Every level carries two short hashes:

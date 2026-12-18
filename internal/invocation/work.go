@@ -41,8 +41,16 @@ func FindWorkFile(cwd string) (string, error) {
 				break
 			}
 			cand := filepath.Join(dir, WorkFileName)
-			if info, err := zfs.Stat(cand); err == nil && !info.IsDir() {
-				if err := validateWorkFile(cand, dir, info); err != nil {
+			info, err := zfs.Stat(cand)
+			if err != nil {
+				if !zfs.IsMissingErr(err) {
+					return "", fmt.Errorf("refusing %s: %w", cand, err)
+				}
+			} else if !info.IsDir() {
+				if !info.Mode().IsRegular() {
+					return "", fmt.Errorf("refusing %s: not a regular file", cand)
+				}
+				if err := validateTrustedManifestFile("refusing", cand, info); err != nil {
 					return "", err
 				}
 				found = append(found, cand)
@@ -64,31 +72,4 @@ func FindWorkFile(cwd string) (string, error) {
 		return found[0], nil
 	}
 	return "", fmt.Errorf("found %d %s files above %s:\n  %s\nkeep exactly one", len(found), WorkFileName, cwd, strings.Join(found, "\n  "))
-}
-
-func validateWorkFile(cand, dir string, info zfs.FileInfo) error {
-	owned, err := zfs.OwnedByCurrentUser(cand)
-	if err != nil {
-		return err
-	}
-	if !owned {
-		return fmt.Errorf("refusing %s: not owned by current user", cand)
-	}
-	if info.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("refusing %s: file is world-writable (mode %#o)", cand, info.Mode().Perm())
-	}
-	realCand, err := zfs.EvalExisting(cand)
-	if err != nil {
-		return fmt.Errorf("refusing %s: %w", cand, err)
-	}
-	if realDir := filepath.Dir(realCand); realDir != dir {
-		worldWritable, err := zfs.IsWorldWritableDir(realDir)
-		if err != nil {
-			return fmt.Errorf("refusing %s: %w", cand, err)
-		}
-		if worldWritable {
-			return fmt.Errorf("refusing %s: target directory %s is world-writable", cand, realDir)
-		}
-	}
-	return nil
 }

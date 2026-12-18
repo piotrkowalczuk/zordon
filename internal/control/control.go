@@ -60,6 +60,22 @@ func Dial(path string, timeout time.Duration) (net.Conn, error) {
 	return net.DialTimeout("unix", path, timeout)
 }
 
+// IsListening reports whether a listener is accepting connections on path.
+// Missing sockets or refused connections return (false, nil). Unsafe parent
+// directories, symlinked or non-socket paths, and other dial errors return
+// (false, err).
+func IsListening(path string, timeout time.Duration) (bool, error) {
+	conn, err := Dial(path, timeout)
+	if err == nil {
+		_ = conn.Close()
+		return true, nil
+	}
+	if IsNotRunning(err) {
+		return false, nil
+	}
+	return false, err
+}
+
 // IsNotRunning reports whether err means "no alpha is listening on this path"
 // (including a connection that was closed or reset while alpha tore down its
 // listener). Context cancellation, timeouts, and permission or path-length dial

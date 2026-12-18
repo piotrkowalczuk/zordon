@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/piotrkowalczuk/zordon/internal/zfs"
 	"github.com/piotrkowalczuk/zordon/internal/zlock"
 	"github.com/piotrkowalczuk/zordon/internal/ztest"
 )
@@ -309,7 +310,7 @@ func resolveZordonBinary(t *testing.T) string {
 	// easily older: a bare `go test` would otherwise drive a stale binary and
 	// the failure reads as a broken feature rather than an outdated install.
 	// Mirrors ZORDON_TEST_ENV, which is what `make test.unit` already sets.
-	if repoBin := filepath.Join(repoRoot(t), "bin", "zordon"); isExecutable(repoBin) {
+	if repoBin := filepath.Join(repoRoot(t), "bin", "zordon"); zfs.IsExecutableFile(repoBin) {
 		return repoBin
 	}
 	bin, err := exec.LookPath("zordon")
@@ -317,11 +318,6 @@ func resolveZordonBinary(t *testing.T) string {
 		t.Fatalf("zordon binary not found: run `make build`, or set $ZORDON_BIN")
 	}
 	return bin
-}
-
-func isExecutable(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
 }
 
 // DefaultHome is the shared ZORDON_HOME path the harness gives every

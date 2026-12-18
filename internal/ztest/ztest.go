@@ -79,7 +79,7 @@ func miseNeed(home string) Need {
 		name: "mise",
 		why:  fmt.Sprintf("zordon installs every toolchain and package through mise; place it at %s (CI does) or install cargo so zordon can build it", placed),
 		ready: func() bool {
-			if st, err := zfs.Stat(placed); err == nil && !st.IsDir() {
+			if zfs.IsExecutableFile(placed) {
 				return true
 			}
 			return onPath("cargo")()

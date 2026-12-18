@@ -11,7 +11,7 @@ An import in an Alphasfile says what a stack uses; a `require` in `zordon.mod`, 
 
 | file | lives | committed | written by |
 |---|---|---|---|
-| `zordon.work` | anywhere above the working directory | never | you |
+| `zordon.work` | above the working directory (up to `$HOME`) | never | you |
 | `zordon.mod` | at the root of a module: a repository or directory that holds one or more Alphasfiles | yes | the module's authors; `zordon pkg get` adds requires to an existing one |
 | `zordon.lock` | next to the entrypoint `Alphasfile` | yes | zordon |
 
@@ -25,8 +25,9 @@ search "../checkouts" {}
 | rule | behavior |
 |---|---|
 | content | `search "<dir>" {}` blocks only; any other block or attribute is an error |
-| directory | absolute, `~/`, or relative to the file's own directory; must exist |
-| discovery | zordon walks the physical path of the working directory, symlinks resolved, up to the filesystem root |
+| directory | absolute, `~/`, or relative to the file's own directory; must exist and be a directory (non-directory `search` entries are rejected) |
+| discovery | zordon walks the physical path of the working directory, symlinks resolved, stopping at `$HOME` (when the working directory is beneath it) or the filesystem root, and stopping before any world-writable directory (such as `/tmp`) |
+| trust & validation | a discovered `zordon.work` must be a regular file owned by the current user and not world-writable, in a non-world-writable directory (and if symlinked, its resolved target directory must not be world-writable); unreadable, symlink-loop (`ELOOP`), or non-regular `zordon.work` entries fail closed with an error |
 | more than one file | an error that lists every `zordon.work` found on the way |
 | repeated entry | an error naming both entries |
 | match by `zordon.mod` | a directory whose `zordon.mod` (at the directory root or in a matching subpath directory) has a `module` that is a prefix of the import identity provides it; the rest of the identity is the path inside that module directory |

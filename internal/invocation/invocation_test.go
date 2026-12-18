@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/piotrkowalczuk/zordon/internal/zfs"
@@ -267,6 +268,10 @@ func TestResolveInvocation_precedenceAndFalsePositives(t *testing.T) {
 	projInWorkspaces := filepath.Join(t.TempDir(), WorkspacesDirName, "myproj")
 	writeAlphasfile(t, projInWorkspaces)
 
+	// Codespaces-style project literally named "main" under workspaces/ with no grandparent Alphasfile.
+	projNamedMainInWorkspaces := filepath.Join(t.TempDir(), WorkspacesDirName, MainWorkspace)
+	writeAlphasfile(t, projNamedMainInWorkspaces)
+
 	// Project with conventional workspace containing a rogue Alphasfile, a
 	// committed .workspace marker inside a checkout, and npm/yarn workspaces/pkg.
 	root := t.TempDir()
@@ -311,6 +316,18 @@ func TestResolveInvocation_precedenceAndFalsePositives(t *testing.T) {
 			wantRoot:       projInWorkspaces,
 			wantWS:         MainWorkspace,
 			wantInvocation: projInWorkspaces,
+		},
+		"project under workspaces/main root without grandparent Alphasfile": {
+			cwd:            projNamedMainInWorkspaces,
+			wantRoot:       projNamedMainInWorkspaces,
+			wantWS:         MainWorkspace,
+			wantInvocation: projNamedMainInWorkspaces,
+		},
+		"project under workspaces/main subdir without grandparent Alphasfile": {
+			cwd:            filepath.Join(projNamedMainInWorkspaces, "src", "app"),
+			wantRoot:       projNamedMainInWorkspaces,
+			wantWS:         MainWorkspace,
+			wantInvocation: projNamedMainInWorkspaces,
 		},
 		"npm workspaces/pkg inside project": {
 			cwd:            npmInRoot,
@@ -533,6 +550,650 @@ func TestResolveInvocation_outerWorkspaceShadowsInnerWorkspacesDir(t *testing.T)
 	if _, _, _, err := ResolveInvocation(outerMainInnerWS); !errors.Is(err, ErrMainWorkspace) {
 		t.Fatalf("ResolveInvocation(outer workspaces/main/.../workspaces/inner) = %v, want ErrMainWorkspace", err)
 	}
+}
+
+func TestResolveInvocation_ignoresNonFileMarkers(t *testing.T) {
+	// Only an Alphasfile directory (no real file anywhere above).
+	dirOnlyRoot := t.TempDir()
+	mustEnsureDir(t, filepath.Join(dirOnlyRoot, AlphasfileName))
+
+	// Real ancestor Alphasfile with non-file Alphasfile and .workspace entries below.
+	root := t.TempDir()
+	writeAlphasfile(t, root)
+
+	subWithAFDir := filepath.Join(root, "sub_af_dir")
+	mustEnsureDir(t, filepath.Join(subWithAFDir, AlphasfileName))
+
+	targetDir := filepath.Join(t.TempDir(), "target_dir")
+	mustEnsureDir(t, targetDir)
+	subWithAFSymlinkDir := filepath.Join(root, "sub_af_link_dir")
+	mustEnsureDir(t, subWithAFSymlinkDir)
+	mustSymlink(t, targetDir, filepath.Join(subWithAFSymlinkDir, AlphasfileName))
+
+	targetFile := filepath.Join(t.TempDir(), "Alphasfile.real")
+	if err := zfs.AtomicWrite(targetFile, []byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	subWithAFSymlinkFile := filepath.Join(root, "sub_af_link_file")
+	mustEnsureDir(t, subWithAFSymlinkFile)
+	mustSymlink(t, targetFile, filepath.Join(subWithAFSymlinkFile, AlphasfileName))
+
+	subWithBrokenAFLink := filepath.Join(root, "sub_af_broken_link")
+	mustEnsureDir(t, subWithBrokenAFLink)
+	mustSymlink(t, filepath.Join(root, "does-not-exist"), filepath.Join(subWithBrokenAFLink, AlphasfileName))
+
+	targetFIFO := filepath.Join(t.TempDir(), "target.fifo")
+	mustMkfifo(t, targetFIFO)
+
+	subWithAFFIFO := filepath.Join(root, "sub_af_fifo")
+	mustEnsureDir(t, subWithAFFIFO)
+	mustMkfifo(t, filepath.Join(subWithAFFIFO, AlphasfileName))
+
+	subWithAFLinkFIFO := filepath.Join(root, "sub_af_link_fifo")
+	mustEnsureDir(t, subWithAFLinkFIFO)
+	mustSymlink(t, targetFIFO, filepath.Join(subWithAFLinkFIFO, AlphasfileName))
+
+	// A directory named Alphasfile/ above workspaces/myproj must NOT make
+	// myproj look like a named workspace of the bogus grandparent.
+	bogusParent := t.TempDir()
+	mustEnsureDir(t, filepath.Join(bogusParent, AlphasfileName))
+	projUnderBogus := filepath.Join(bogusParent, WorkspacesDirName, "myproj")
+	writeAlphasfile(t, projUnderBogus)
+
+	// A directory, symlink-to-dir, broken symlink, or FIFO named .workspace
+	// must NOT act as a workspace boundary.
+	subWithWSDir := filepath.Join(root, "src", "ide_proj")
+	mustEnsureDir(t, filepath.Join(subWithWSDir, WorkspaceMarker))
+
+	subWithWSLinkDir := filepath.Join(root, "src", "ide_link_proj")
+	mustEnsureDir(t, subWithWSLinkDir)
+	mustSymlink(t, targetDir, filepath.Join(subWithWSLinkDir, WorkspaceMarker))
+
+	subWithBrokenWSLink := filepath.Join(root, "src", "ide_broken_ws_link")
+	mustEnsureDir(t, subWithBrokenWSLink)
+	mustSymlink(t, filepath.Join(root, "does-not-exist"), filepath.Join(subWithBrokenWSLink, WorkspaceMarker))
+
+	subWithWSFIFO := filepath.Join(root, "src", "ide_ws_fifo")
+	mustEnsureDir(t, subWithWSFIFO)
+	mustMkfifo(t, filepath.Join(subWithWSFIFO, WorkspaceMarker))
+
+	subWithWSLinkFIFO := filepath.Join(root, "src", "ide_ws_link_fifo")
+	mustEnsureDir(t, subWithWSLinkFIFO)
+	mustSymlink(t, targetFIFO, filepath.Join(subWithWSLinkFIFO, WorkspaceMarker))
+
+	// A directory named Alphasfile/ alongside a real .workspace file must NOT
+	// suppress the real .workspace marker.
+	markedWithAFDir := filepath.Join(root, "elsewhere", "sandbox")
+	mkMarkedWorkspace(t, markedWithAFDir)
+	mustEnsureDir(t, filepath.Join(markedWithAFDir, AlphasfileName))
+
+	// Passing a regular file as cwd triggers ENOTDIR on Stat(file/Alphasfile);
+	// ResolveInvocation must walk up instead of adopting the file as root.
+	regularFile := filepath.Join(root, "README.md")
+	if err := zfs.AtomicWrite(regularFile, []byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := ResolveInvocation(dirOnlyRoot); !errors.Is(err, ErrNoAlphasfile) {
+		t.Fatalf("ResolveInvocation(Alphasfile dir only) = %v, want ErrNoAlphasfile", err)
+	}
+
+	cases := map[string]struct {
+		cwd            string
+		wantRoot       string
+		wantWS         string
+		wantInvocation string
+	}{
+		"Alphasfile directory walks up to real ancestor": {
+			cwd:            subWithAFDir,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		"Alphasfile symlink-to-dir walks up to real ancestor": {
+			cwd:            subWithAFSymlinkDir,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		"Alphasfile symlink-to-file is accepted": {
+			cwd:            subWithAFSymlinkFile,
+			wantRoot:       subWithAFSymlinkFile,
+			wantWS:         MainWorkspace,
+			wantInvocation: subWithAFSymlinkFile,
+		},
+		"Alphasfile broken symlink walks up to real ancestor": {
+			cwd:            subWithBrokenAFLink,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		"Alphasfile FIFO walks up to real ancestor": {
+			cwd:            subWithAFFIFO,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		"Alphasfile symlink-to-FIFO walks up to real ancestor": {
+			cwd:            subWithAFLinkFIFO,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		"grandparent Alphasfile directory does not hijack workspaces/myproj": {
+			cwd:            projUnderBogus,
+			wantRoot:       projUnderBogus,
+			wantWS:         MainWorkspace,
+			wantInvocation: projUnderBogus,
+		},
+		".workspace directory is ignored": {
+			cwd:            subWithWSDir,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		".workspace symlink-to-dir is ignored": {
+			cwd:            subWithWSLinkDir,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		".workspace broken symlink is ignored": {
+			cwd:            subWithBrokenWSLink,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		".workspace FIFO is ignored": {
+			cwd:            subWithWSFIFO,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		".workspace symlink-to-FIFO is ignored": {
+			cwd:            subWithWSLinkFIFO,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+		"Alphasfile directory does not mask real .workspace marker": {
+			cwd:            markedWithAFDir,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: markedWithAFDir,
+		},
+		"regular file cwd walks up to project root": {
+			cwd:            regularFile,
+			wantRoot:       root,
+			wantWS:         MainWorkspace,
+			wantInvocation: root,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			gotRoot, gotWS, gotInv, err := ResolveInvocation(c.cwd)
+			if err != nil {
+				t.Fatalf("ResolveInvocation(%q): %v", c.cwd, err)
+			}
+			if gotRoot != c.wantRoot || gotWS != c.wantWS || gotInv != c.wantInvocation {
+				t.Fatalf("ResolveInvocation(%q) = (root=%q, ws=%q, inv=%q); want (root=%q, ws=%q, inv=%q)",
+					c.cwd, gotRoot, gotWS, gotInv, c.wantRoot, c.wantWS, c.wantInvocation)
+			}
+		})
+	}
+}
+
+func TestResolveInvocation_markerBoundaryPrecedence(t *testing.T) {
+	root := t.TempDir()
+	writeAlphasfile(t, root)
+
+	outerMarker := filepath.Join(root, "elsewhere", "sandbox")
+	mkMarkedWorkspace(t, outerMarker)
+
+	// Nested .workspace markers inside a marker workspace checkout.
+	nestedMarker := filepath.Join(outerMarker, "src", "app")
+	mkMarkedWorkspace(t, nestedMarker)
+	nestedMarkerSub := filepath.Join(nestedMarker, "cmd")
+	mustEnsureDir(t, nestedMarkerSub)
+
+	nestedInvalidMarker := filepath.Join(outerMarker, "src", "my.app")
+	mkMarkedWorkspace(t, nestedInvalidMarker)
+
+	nestedMainMarker := filepath.Join(outerMarker, "src", MainWorkspace)
+	mkMarkedWorkspace(t, nestedMainMarker)
+
+	// Inner subproject with its own Alphasfile and conventional workspaces/
+	// inside an outer marker workspace.
+	subproj := filepath.Join(outerMarker, "src", "subproj")
+	writeAlphasfile(t, subproj)
+	innerConvWS := filepath.Join(subproj, WorkspacesDirName, "inner")
+	mkMarkedWorkspace(t, innerConvWS)
+	innerConvSub := filepath.Join(innerConvWS, "cmd")
+	mustEnsureDir(t, innerConvSub)
+	innerConvMain := filepath.Join(subproj, WorkspacesDirName, MainWorkspace)
+	mustEnsureDir(t, innerConvMain)
+	innerMarkerUnderBuriedAF := filepath.Join(subproj, "nested", "deep")
+	mkMarkedWorkspace(t, innerMarkerUnderBuriedAF)
+
+	// Stray .workspace strictly above all Alphasfiles must not clobber workspaces below.
+	strayOuter := t.TempDir()
+	mkMarkedWorkspace(t, strayOuter)
+	strayProj := filepath.Join(strayOuter, "proj")
+	writeAlphasfile(t, strayProj)
+	strayConvWS := filepath.Join(strayProj, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, strayConvWS)
+	strayMarkerWS := filepath.Join(strayProj, "elsewhere", "ws")
+	mkMarkedWorkspace(t, strayMarkerWS)
+	strayMainSub := filepath.Join(strayProj, "src")
+	mustEnsureDir(t, strayMainSub)
+
+	// Federation parent + child where the child owns a marker workspace.
+	fedParent := t.TempDir()
+	writeAlphasfile(t, fedParent)
+	fedChild := filepath.Join(fedParent, "child")
+	writeAlphasfile(t, fedChild)
+	fedChildMarker := filepath.Join(fedChild, "elsewhere", "sandbox")
+	mkMarkedWorkspace(t, fedChildMarker)
+	fedChildMarkerSub := filepath.Join(fedChildMarker, "src", "app")
+	mustEnsureDir(t, fedChildMarkerSub)
+
+	cases := map[string]struct {
+		cwd            string
+		wantRoot       string
+		wantWS         string
+		wantInvocation string
+	}{
+		"nested .workspace inside outer marker workspace": {
+			cwd:            nestedMarker,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"subdir of nested .workspace inside outer marker workspace": {
+			cwd:            nestedMarkerSub,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"nested invalid-name .workspace inside outer marker workspace": {
+			cwd:            nestedInvalidMarker,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"nested main-named .workspace inside outer marker workspace": {
+			cwd:            nestedMainMarker,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"inner workspaces/inner inside outer marker workspace": {
+			cwd:            innerConvWS,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"subdir of inner workspaces/inner inside outer marker workspace": {
+			cwd:            innerConvSub,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"inner workspaces/main inside outer marker workspace": {
+			cwd:            innerConvMain,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"inner .workspace under buried Alphasfile inside outer marker workspace": {
+			cwd:            innerMarkerUnderBuriedAF,
+			wantRoot:       root,
+			wantWS:         "sandbox",
+			wantInvocation: outerMarker,
+		},
+		"stray .workspace above project does not clobber conventional workspace": {
+			cwd:            strayConvWS,
+			wantRoot:       strayProj,
+			wantWS:         "feat",
+			wantInvocation: strayConvWS,
+		},
+		"stray .workspace above project does not clobber marker workspace": {
+			cwd:            strayMarkerWS,
+			wantRoot:       strayProj,
+			wantWS:         "ws",
+			wantInvocation: strayMarkerWS,
+		},
+		"stray .workspace above project does not clobber main": {
+			cwd:            strayMainSub,
+			wantRoot:       strayProj,
+			wantWS:         MainWorkspace,
+			wantInvocation: strayProj,
+		},
+		"federated child marker workspace": {
+			cwd:            fedChildMarker,
+			wantRoot:       fedChild,
+			wantWS:         "sandbox",
+			wantInvocation: fedChildMarker,
+		},
+		"subdir of federated child marker workspace": {
+			cwd:            fedChildMarkerSub,
+			wantRoot:       fedChild,
+			wantWS:         "sandbox",
+			wantInvocation: fedChildMarker,
+		},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			gotRoot, gotWS, gotInv, err := ResolveInvocation(c.cwd)
+			if err != nil {
+				t.Fatalf("ResolveInvocation(%q): %v", c.cwd, err)
+			}
+			if gotRoot != c.wantRoot || gotWS != c.wantWS || gotInv != c.wantInvocation {
+				t.Fatalf("ResolveInvocation(%q) = (root=%q, ws=%q, inv=%q); want (root=%q, ws=%q, inv=%q)",
+					c.cwd, gotRoot, gotWS, gotInv, c.wantRoot, c.wantWS, c.wantInvocation)
+			}
+		})
+	}
+}
+
+func TestResolveInvocation_symlinkResolution(t *testing.T) {
+	base, err := zfs.EvalExisting(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalExisting: %v", err)
+	}
+
+	proj := filepath.Join(base, "proj")
+	writeAlphasfile(t, proj)
+	projSub := filepath.Join(proj, "src", "app")
+	mustEnsureDir(t, projSub)
+
+	featWS := filepath.Join(proj, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, featWS)
+	featSub := filepath.Join(featWS, "src", "app")
+	mustEnsureDir(t, featSub)
+	featBuried := filepath.Join(featWS, "src", "buried")
+	writeAlphasfile(t, featBuried)
+	featNestedMarker := filepath.Join(featWS, "src", "nested_marked")
+	mkMarkedWorkspace(t, featNestedMarker)
+
+	mainWS := filepath.Join(proj, WorkspacesDirName, MainWorkspace)
+	mustEnsureDir(t, mainWS)
+	mainBuried := filepath.Join(mainWS, "src", "buried")
+	writeAlphasfile(t, mainBuried)
+
+	sandboxWS := filepath.Join(proj, "elsewhere", "sandbox")
+	mkMarkedWorkspace(t, sandboxWS)
+
+	// Separate project where workspaces/main also carries a stray .workspace file.
+	markedMainProj := filepath.Join(base, "marked-main-proj")
+	writeAlphasfile(t, markedMainProj)
+	markedMainWS := filepath.Join(markedMainProj, WorkspacesDirName, MainWorkspace)
+	mkMarkedWorkspace(t, markedMainWS)
+	internalMarkedMainAlias := filepath.Join(markedMainProj, "current")
+	mustSymlink(t, markedMainWS, internalMarkedMainAlias)
+	internalMarkedMainDotAlias := filepath.Join(markedMainProj, "feat.link")
+	mustSymlink(t, markedMainWS, internalMarkedMainDotAlias)
+
+	// Separate project whose workspaces/ is symlinked to an in-project storage dir.
+	inProjLinkedWSRoot := filepath.Join(base, "inproj-linked-ws")
+	writeAlphasfile(t, inProjLinkedWSRoot)
+	inProjStorageWS := filepath.Join(inProjLinkedWSRoot, "storage", "ws")
+	mustEnsureDir(t, inProjStorageWS)
+	mustSymlink(t, inProjStorageWS, filepath.Join(inProjLinkedWSRoot, WorkspacesDirName))
+	inProjLinkedFeat := filepath.Join(inProjLinkedWSRoot, WorkspacesDirName, "feat")
+	mkMarkedWorkspace(t, inProjLinkedFeat)
+
+	// External symlinks (Gap 3a & 3b).
+	outside := filepath.Join(base, "outside")
+	mustEnsureDir(t, outside)
+	extSubLink := filepath.Join(outside, "sub-link")
+	mustSymlink(t, projSub, extSubLink)
+	extFeatLink := filepath.Join(outside, "feat-link")
+	mustSymlink(t, featWS, extFeatLink)
+	extFeatSubLink := filepath.Join(outside, "feat-sub-link")
+	mustSymlink(t, featSub, extFeatSubLink)
+	extBuriedLink := filepath.Join(outside, "buried-link")
+	mustSymlink(t, featBuried, extBuriedLink)
+	extMainWSLink := filepath.Join(outside, "main-ws-link")
+	mustSymlink(t, mainWS, extMainWSLink)
+	extMainBuriedLink := filepath.Join(outside, "main-buried-link")
+	mustSymlink(t, mainBuried, extMainBuriedLink)
+	extNoProjTarget := filepath.Join(outside, "no-proj-target")
+	mustEnsureDir(t, extNoProjTarget)
+	extNoProjLink := filepath.Join(outside, "no-proj-link")
+	mustSymlink(t, extNoProjTarget, extNoProjLink)
+
+	// Internal symlinks (Gap 3b & 3c).
+	intCurrent := filepath.Join(proj, "current")
+	mustSymlink(t, featWS, intCurrent)
+	intDotLink := filepath.Join(proj, "feat.link")
+	mustSymlink(t, featWS, intDotLink)
+	intMainNamedLink := filepath.Join(proj, MainWorkspace)
+	mustSymlink(t, featWS, intMainNamedLink)
+	convSiblingAlias := filepath.Join(proj, WorkspacesDirName, "alias")
+	mustSymlink(t, "feat", convSiblingAlias)
+	intAliasSandbox := filepath.Join(proj, "alias-sandbox")
+	mustSymlink(t, sandboxWS, intAliasSandbox)
+	intBuriedLink := filepath.Join(proj, "buried-link")
+	mustSymlink(t, featBuried, intBuriedLink)
+	intNestedMarkerLink := filepath.Join(proj, "nested-marker-link")
+	mustSymlink(t, featNestedMarker, intNestedMarkerLink)
+	intMainLink := filepath.Join(proj, "main-link")
+	mustSymlink(t, mainWS, intMainLink)
+	intMainBuriedLink := filepath.Join(proj, "main-buried-link")
+	mustSymlink(t, mainBuried, intMainBuriedLink)
+
+	// Symlinked external service checkout inside main (no Alphasfile in target):
+	// must still resolve to the enclosing project root.
+	extSvcRepo := filepath.Join(outside, "ext-svc")
+	mustEnsureDir(t, extSvcRepo)
+	inProjExtSvc := filepath.Join(proj, "src", "ext-svc")
+	mustSymlink(t, extSvcRepo, inProjExtSvc)
+
+	// Symlinked project root with a marker workspace must preserve lexical Dir
+	// so LegacyFsHash stays populated.
+	linkProj := filepath.Join(base, "link-proj")
+	mustSymlink(t, proj, linkProj)
+	linkSandboxWS := filepath.Join(linkProj, "elsewhere", "sandbox")
+
+	okCases := map[string]struct {
+		cwd            string
+		wantRoot       string
+		wantWS         string
+		wantInvocation string
+	}{
+		"external symlink to project subdir": {
+			cwd:            extSubLink,
+			wantRoot:       proj,
+			wantWS:         MainWorkspace,
+			wantInvocation: proj,
+		},
+		"external symlink to named workspace": {
+			cwd:            extFeatLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"external symlink to named workspace subdir": {
+			cwd:            extFeatSubLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"external symlink to buried Alphasfile inside named workspace": {
+			cwd:            extBuriedLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"internal symlink to buried Alphasfile inside named workspace": {
+			cwd:            intBuriedLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"internal symlink aliasing conventional workspace": {
+			cwd:            intCurrent,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"subdir under internal symlink aliasing conventional workspace": {
+			cwd:            filepath.Join(intCurrent, "src", "app"),
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"internal dot-named symlink aliasing conventional workspace": {
+			cwd:            intDotLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"subdir under internal dot-named symlink aliasing conventional workspace": {
+			cwd:            filepath.Join(intDotLink, "src", "app"),
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"internal main-named symlink aliasing conventional workspace": {
+			cwd:            intMainNamedLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"conventional workspaces/alias symlink to sibling named workspace": {
+			cwd:            convSiblingAlias,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"subdir under conventional workspaces/alias symlink to sibling named workspace": {
+			cwd:            filepath.Join(convSiblingAlias, "src", "app"),
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"in-project symlinked workspaces dir preserves lexical path": {
+			cwd:            inProjLinkedFeat,
+			wantRoot:       inProjLinkedWSRoot,
+			wantWS:         "feat",
+			wantInvocation: inProjLinkedFeat,
+		},
+		"internal symlink aliasing marker workspace": {
+			cwd:            intAliasSandbox,
+			wantRoot:       proj,
+			wantWS:         "sandbox",
+			wantInvocation: sandboxWS,
+		},
+		"internal symlink to nested .workspace inside conventional workspace": {
+			cwd:            intNestedMarkerLink,
+			wantRoot:       proj,
+			wantWS:         "feat",
+			wantInvocation: featWS,
+		},
+		"symlinked external service checkout stays in main project": {
+			cwd:            inProjExtSvc,
+			wantRoot:       proj,
+			wantWS:         MainWorkspace,
+			wantInvocation: proj,
+		},
+		"marker workspace via symlinked project root preserves lexical path": {
+			cwd:            linkSandboxWS,
+			wantRoot:       linkProj,
+			wantWS:         "sandbox",
+			wantInvocation: linkSandboxWS,
+		},
+	}
+
+	for hint, c := range okCases {
+		t.Run(hint, func(t *testing.T) {
+			gotRoot, gotWS, gotInv, err := ResolveInvocation(c.cwd)
+			if err != nil {
+				t.Fatalf("ResolveInvocation(%q): %v", c.cwd, err)
+			}
+			if gotRoot != c.wantRoot || gotWS != c.wantWS || gotInv != c.wantInvocation {
+				t.Fatalf("ResolveInvocation(%q) = (root=%q, ws=%q, inv=%q); want (root=%q, ws=%q, inv=%q)",
+					c.cwd, gotRoot, gotWS, gotInv, c.wantRoot, c.wantWS, c.wantInvocation)
+			}
+		})
+	}
+
+	errCases := map[string]struct {
+		cwd         string
+		wantErr     error
+		wantErrText string
+	}{
+		"external symlink to workspaces/main": {
+			cwd:     extMainWSLink,
+			wantErr: ErrMainWorkspace,
+		},
+		"external symlink to buried Alphasfile under workspaces/main": {
+			cwd:     extMainBuriedLink,
+			wantErr: ErrMainWorkspace,
+		},
+		"internal symlink to workspaces/main": {
+			cwd:     intMainLink,
+			wantErr: ErrMainWorkspace,
+		},
+		"internal symlink to buried Alphasfile under workspaces/main": {
+			cwd:     intMainBuriedLink,
+			wantErr: ErrMainWorkspace,
+		},
+		"internal symlink to marked workspaces/main": {
+			cwd:     internalMarkedMainAlias,
+			wantErr: ErrMainWorkspace,
+		},
+		"internal dot-named symlink to marked workspaces/main": {
+			cwd:     internalMarkedMainDotAlias,
+			wantErr: ErrMainWorkspace,
+		},
+		"external symlink outside any project reports lexical path": {
+			cwd:         extNoProjLink,
+			wantErr:     ErrNoAlphasfile,
+			wantErrText: extNoProjLink,
+		},
+	}
+
+	for hint, c := range errCases {
+		t.Run(hint, func(t *testing.T) {
+			_, _, _, err := ResolveInvocation(c.cwd)
+			assertResolveErr(t, "ResolveInvocation", c.cwd, err, c.wantErr, c.wantErrText)
+		})
+	}
+
+	t.Run("marker workspace via symlinked project root keeps LegacyFsHash", func(t *testing.T) {
+		realState, err := NewInvocationState(sandboxWS)
+		if err != nil {
+			t.Fatalf("NewInvocationState(sandboxWS): %v", err)
+		}
+		linkState, err := NewInvocationState(linkSandboxWS)
+		if err != nil {
+			t.Fatalf("NewInvocationState(linkSandboxWS): %v", err)
+		}
+		if linkState.FsHash != realState.FsHash {
+			t.Errorf("FsHash mismatch: link=%q real=%q", linkState.FsHash, realState.FsHash)
+		}
+		if wantLegacy := shortSum([]byte(linkSandboxWS)); linkState.LegacyFsHash() != wantLegacy {
+			t.Errorf("LegacyFsHash() = %q, want %q", linkState.LegacyFsHash(), wantLegacy)
+		}
+	})
+
+	t.Run("in-project symlinked workspaces dir keeps LegacyFsHash", func(t *testing.T) {
+		state, err := NewInvocationState(inProjLinkedFeat)
+		if err != nil {
+			t.Fatalf("NewInvocationState(inProjLinkedFeat): %v", err)
+		}
+		realFeat := filepath.Join(inProjStorageWS, "feat")
+		if wantHash := shortSum([]byte(realFeat)); state.FsHash != wantHash {
+			t.Errorf("FsHash = %q, want %q", state.FsHash, wantHash)
+		}
+		if wantLegacy := shortSum([]byte(inProjLinkedFeat)); state.LegacyFsHash() != wantLegacy {
+			t.Errorf("LegacyFsHash() = %q, want %q", state.LegacyFsHash(), wantLegacy)
+		}
+	})
 }
 
 func TestInvocationState_OwnsService(t *testing.T) {
@@ -1103,6 +1764,299 @@ func TestInvocationState_SocketPaths_nilAndEmptyReceiver(t *testing.T) {
 	}
 }
 
+func TestIsProjectRoot(t *testing.T) {
+	base := t.TempDir()
+	targetFile := filepath.Join(base, "real.alphasfile")
+	if err := zfs.AtomicWrite(targetFile, []byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(base, "real-dir")
+	mustEnsureDir(t, targetDir)
+	targetFIFO := filepath.Join(base, "real.fifo")
+	mustMkfifo(t, targetFIFO)
+
+	regular := filepath.Join(base, "regular")
+	writeAlphasfile(t, regular)
+
+	symlinkFile := filepath.Join(base, "symlink-file")
+	mustEnsureDir(t, symlinkFile)
+	mustSymlink(t, targetFile, filepath.Join(symlinkFile, AlphasfileName))
+
+	asDir := filepath.Join(base, "dir")
+	mustEnsureDir(t, filepath.Join(asDir, AlphasfileName))
+
+	symlinkDir := filepath.Join(base, "symlink-dir")
+	mustEnsureDir(t, symlinkDir)
+	mustSymlink(t, targetDir, filepath.Join(symlinkDir, AlphasfileName))
+
+	brokenLink := filepath.Join(base, "broken-link")
+	mustEnsureDir(t, brokenLink)
+	mustSymlink(t, filepath.Join(base, "does-not-exist"), filepath.Join(brokenLink, AlphasfileName))
+
+	fifoDir := filepath.Join(base, "fifo")
+	mustEnsureDir(t, fifoDir)
+	mustMkfifo(t, filepath.Join(fifoDir, AlphasfileName))
+
+	symlinkFIFO := filepath.Join(base, "symlink-fifo")
+	mustEnsureDir(t, symlinkFIFO)
+	mustSymlink(t, targetFIFO, filepath.Join(symlinkFIFO, AlphasfileName))
+
+	emptyDir := filepath.Join(base, "empty")
+	mustEnsureDir(t, emptyDir)
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"regular Alphasfile":   {dir: regular, want: true},
+		"symlink to regular":   {dir: symlinkFile, want: true},
+		"directory":            {dir: asDir, want: false},
+		"symlink to directory": {dir: symlinkDir, want: false},
+		"broken symlink":       {dir: brokenLink, want: false},
+		"FIFO":                 {dir: fifoDir, want: false},
+		"symlink to FIFO":      {dir: symlinkFIFO, want: false},
+		"empty directory":      {dir: emptyDir, want: false},
+		"regular file as dir":  {dir: targetFile, want: false},
+		"missing directory":    {dir: filepath.Join(base, "missing"), want: false},
+		"empty string":         {dir: "", want: false},
+		"whitespace":           {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := IsProjectRoot(c.dir); got != c.want {
+				t.Errorf("IsProjectRoot(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
+}
+
+func TestHasWorkspaceMarker(t *testing.T) {
+	base := t.TempDir()
+	targetFile := filepath.Join(base, "real.marker")
+	if err := zfs.AtomicWrite(targetFile, nil); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(base, "real-dir")
+	mustEnsureDir(t, targetDir)
+	targetFIFO := filepath.Join(base, "real.fifo")
+	mustMkfifo(t, targetFIFO)
+
+	regular := filepath.Join(base, "regular")
+	mkMarkedWorkspace(t, regular)
+
+	symlinkFile := filepath.Join(base, "symlink-file")
+	mustEnsureDir(t, symlinkFile)
+	mustSymlink(t, targetFile, filepath.Join(symlinkFile, WorkspaceMarker))
+
+	asDir := filepath.Join(base, "dir")
+	mustEnsureDir(t, filepath.Join(asDir, WorkspaceMarker))
+
+	symlinkDir := filepath.Join(base, "symlink-dir")
+	mustEnsureDir(t, symlinkDir)
+	mustSymlink(t, targetDir, filepath.Join(symlinkDir, WorkspaceMarker))
+
+	brokenLink := filepath.Join(base, "broken-link")
+	mustEnsureDir(t, brokenLink)
+	mustSymlink(t, filepath.Join(base, "does-not-exist"), filepath.Join(brokenLink, WorkspaceMarker))
+
+	fifoDir := filepath.Join(base, "fifo")
+	mustEnsureDir(t, fifoDir)
+	mustMkfifo(t, filepath.Join(fifoDir, WorkspaceMarker))
+
+	symlinkFIFO := filepath.Join(base, "symlink-fifo")
+	mustEnsureDir(t, symlinkFIFO)
+	mustSymlink(t, targetFIFO, filepath.Join(symlinkFIFO, WorkspaceMarker))
+
+	emptyDir := filepath.Join(base, "empty")
+	mustEnsureDir(t, emptyDir)
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"regular marker":       {dir: regular, want: true},
+		"symlink to regular":   {dir: symlinkFile, want: true},
+		"directory":            {dir: asDir, want: false},
+		"symlink to directory": {dir: symlinkDir, want: false},
+		"broken symlink":       {dir: brokenLink, want: false},
+		"FIFO":                 {dir: fifoDir, want: false},
+		"symlink to FIFO":      {dir: symlinkFIFO, want: false},
+		"empty directory":      {dir: emptyDir, want: false},
+		"regular file as dir":  {dir: targetFile, want: false},
+		"missing directory":    {dir: filepath.Join(base, "missing"), want: false},
+		"empty string":         {dir: "", want: false},
+		"whitespace":           {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := HasWorkspaceMarker(c.dir); got != c.want {
+				t.Errorf("HasWorkspaceMarker(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
+}
+
+func TestHasMainStateDir(t *testing.T) {
+	base := t.TempDir()
+	targetDir := filepath.Join(base, "real-main")
+	mustEnsureDir(t, targetDir)
+
+	realRoot := filepath.Join(base, "real")
+	mustEnsureDir(t, filepath.Join(realRoot, WorkspacesDirName, MainWorkspace))
+
+	symlinkRoot := filepath.Join(base, "symlink-dir")
+	mustEnsureDir(t, filepath.Join(symlinkRoot, WorkspacesDirName))
+	mustSymlink(t, targetDir, filepath.Join(symlinkRoot, WorkspacesDirName, MainWorkspace))
+
+	fileRoot := filepath.Join(base, "regular-file")
+	mustEnsureDir(t, filepath.Join(fileRoot, WorkspacesDirName))
+	if err := zfs.AtomicWrite(filepath.Join(fileRoot, WorkspacesDirName, MainWorkspace), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	fifoRoot := filepath.Join(base, "fifo")
+	mustEnsureDir(t, filepath.Join(fifoRoot, WorkspacesDirName))
+	mustMkfifo(t, filepath.Join(fifoRoot, WorkspacesDirName, MainWorkspace))
+
+	brokenRoot := filepath.Join(base, "broken-link")
+	mustEnsureDir(t, filepath.Join(brokenRoot, WorkspacesDirName))
+	mustSymlink(t, filepath.Join(base, "does-not-exist"), filepath.Join(brokenRoot, WorkspacesDirName, MainWorkspace))
+
+	emptyRoot := filepath.Join(base, "empty")
+	mustEnsureDir(t, emptyRoot)
+
+	cases := map[string]struct {
+		root string
+		want bool
+	}{
+		"workspaces/main directory": {root: realRoot, want: true},
+		"symlink to directory":      {root: symlinkRoot, want: true},
+		"regular file":              {root: fileRoot, want: false},
+		"FIFO":                      {root: fifoRoot, want: false},
+		"broken symlink":            {root: brokenRoot, want: false},
+		"missing workspaces/main":   {root: emptyRoot, want: false},
+		"missing root":              {root: filepath.Join(base, "missing"), want: false},
+		"empty string":              {root: "", want: false},
+		"whitespace":                {root: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := HasMainStateDir(c.root); got != c.want {
+				t.Errorf("HasMainStateDir(%q) = %v, want %v", c.root, got, c.want)
+			}
+		})
+	}
+}
+
+func TestIsWorkspacesDir(t *testing.T) {
+	base := t.TempDir()
+	canonical := filepath.Join(base, WorkspacesDirName)
+	mustEnsureDir(t, canonical)
+
+	fileRoot := t.TempDir()
+	if err := zfs.AtomicWrite(filepath.Join(fileRoot, WorkspacesDirName), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"canonical existing":   {dir: canonical, want: true},
+		"canonical missing":    {dir: filepath.Join(t.TempDir(), WorkspacesDirName), want: true},
+		"unrelated directory":  {dir: filepath.Join(base, "other"), want: false},
+		"case-variant file":    {dir: filepath.Join(fileRoot, "WORKSPACES"), want: false},
+		"case-variant missing": {dir: filepath.Join(t.TempDir(), "WORKSPACES"), want: false},
+		"filesystem root":      {dir: string(filepath.Separator), want: false},
+		"empty string":         {dir: "", want: false},
+		"whitespace":           {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := IsWorkspacesDir(c.dir); got != c.want {
+				t.Errorf("IsWorkspacesDir(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
+
+	t.Run("case-variant directory matches only when aliased", func(t *testing.T) {
+		variant := filepath.Join(base, "WORKSPACES")
+		if sameCaseInsensitiveFS(t, base) {
+			if !IsWorkspacesDir(variant) {
+				t.Errorf("IsWorkspacesDir(%q) = false on case-insensitive FS, want true", variant)
+			}
+			return
+		}
+		mustEnsureDir(t, variant)
+		if IsWorkspacesDir(variant) {
+			t.Errorf("IsWorkspacesDir(%q) = true for unrelated dir on case-sensitive FS, want false", variant)
+		}
+
+		aliasRoot := t.TempDir()
+		mustEnsureDir(t, filepath.Join(aliasRoot, WorkspacesDirName))
+		aliasVariant := filepath.Join(aliasRoot, "WORKSPACES")
+		mustSymlink(t, WorkspacesDirName, aliasVariant)
+		if !IsWorkspacesDir(aliasVariant) {
+			t.Errorf("IsWorkspacesDir(%q) = false for symlink alias, want true", aliasVariant)
+		}
+	})
+}
+
+func TestHasAlphaLog(t *testing.T) {
+	base := t.TempDir()
+
+	regDir := filepath.Join(base, "reg")
+	mustEnsureDir(t, regDir)
+	writeFile(t, filepath.Join(regDir, AlphaLogName))
+
+	symTarget := filepath.Join(base, "target.log")
+	writeFile(t, symTarget)
+	symDir := filepath.Join(base, "sym")
+	mustEnsureDir(t, symDir)
+	mustSymlink(t, symTarget, filepath.Join(symDir, AlphaLogName))
+
+	dirLog := filepath.Join(base, "dir")
+	mustEnsureDir(t, filepath.Join(dirLog, AlphaLogName))
+
+	fifoDir := filepath.Join(base, "fifo")
+	mustEnsureDir(t, fifoDir)
+	mustMkfifo(t, filepath.Join(fifoDir, AlphaLogName))
+
+	brokenDir := filepath.Join(base, "broken")
+	mustEnsureDir(t, brokenDir)
+	mustSymlink(t, filepath.Join(base, "missing.log"), filepath.Join(brokenDir, AlphaLogName))
+
+	emptyDir := filepath.Join(base, "empty")
+	mustEnsureDir(t, emptyDir)
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"regular file":       {dir: regDir, want: true},
+		"symlink to regular": {dir: symDir, want: true},
+		"directory":          {dir: dirLog, want: false},
+		"FIFO":               {dir: fifoDir, want: false},
+		"broken symlink":     {dir: brokenDir, want: false},
+		"empty dir":          {dir: emptyDir, want: false},
+		"missing dir":        {dir: filepath.Join(base, "missing"), want: false},
+		"empty string":       {dir: "", want: false},
+		"whitespace":         {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := HasAlphaLog(c.dir); got != c.want {
+				t.Errorf("HasAlphaLog(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
+	}
+}
+
 func assertSocketMethodPanics(t *testing.T, name string, call func(*InvocationState)) {
 	t.Helper()
 	t.Run("nil receiver "+name+" panics", func(t *testing.T) {
@@ -1224,6 +2178,13 @@ func mustEnsureDir(t *testing.T, dir string) {
 func mustSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := zfs.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustMkfifo(t *testing.T, path string) {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

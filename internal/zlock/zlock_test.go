@@ -35,21 +35,24 @@ func TestWorkspaceKeychain_TryLockZordon(t *testing.T) {
 }
 
 func TestWorkspaceKeychain_LockAlphaAndWaitUnlockedAlpha(t *testing.T) {
-	kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(t.TempDir())
+	wsDir := t.TempDir()
+	kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
 
 	synctest.Test(t, func(t *testing.T) {
-		if kc.IsAlphaLockedBy(os.Getpid()) {
-			t.Fatal("IsAlphaLockedBy true before LockAlpha")
+		pid, locked, err := kc.ProbeAlphaLock()
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock before LockAlpha = (%d, %v, %v), want (0, false, nil)", pid, locked, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(wsDir, AlphaLockName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("ProbeAlphaLock created %s before LockAlpha (err=%v)", AlphaLockName, statErr)
 		}
 		unlock, err := kc.LockAlpha(t.Context())
 		if err != nil {
 			t.Fatalf("LockAlpha: %v", err)
 		}
-		if !kc.IsAlphaLockedBy(os.Getpid()) {
-			t.Fatal("IsAlphaLockedBy(self) false while holding LockAlpha")
-		}
-		if kc.IsAlphaLockedBy(os.Getpid() + 100000) {
-			t.Fatal("IsAlphaLockedBy(otherPID) true while held by self")
+		pid, locked, err = kc.ProbeAlphaLock()
+		if err != nil || !locked || pid != os.Getpid() {
+			t.Fatalf("ProbeAlphaLock while holding LockAlpha = (%d, %v, %v), want (%d, true, nil)", pid, locked, err, os.Getpid())
 		}
 		go func() {
 			select {
@@ -62,8 +65,9 @@ func TestWorkspaceKeychain_LockAlphaAndWaitUnlockedAlpha(t *testing.T) {
 		if err := kc.WaitUnlockedAlpha(t.Context()); err != nil {
 			t.Fatalf("WaitUnlockedAlpha: %v", err)
 		}
-		if kc.IsAlphaLockedBy(os.Getpid()) {
-			t.Fatal("IsAlphaLockedBy true after unlock")
+		pid, locked, err = kc.ProbeAlphaLock()
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock after unlock = (%d, %v, %v), want (0, false, nil)", pid, locked, err)
 		}
 	})
 }
@@ -182,18 +186,22 @@ func TestGlobalKeychain_TryLockPort_invalidPortPanics(t *testing.T) {
 	}
 }
 
-func TestWorkspaceKeychain_IsAlphaLockedBy_deadPID(t *testing.T) {
+func TestWorkspaceKeychain_ProbeAlphaLock_deadPID(t *testing.T) {
 	wsDir := t.TempDir()
 	kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
 	deadPID := reapedChildPID(t)
 
-	holdRawLockWithPID(t, filepath.Join(wsDir, "alpha.lock"), deadPID)
+	holdRawLockWithPID(t, filepath.Join(wsDir, AlphaLockName), deadPID)
 
-	if kc.IsAlphaLockedBy(deadPID) {
-		t.Errorf("IsAlphaLockedBy(%d) = true for dead process; want false", deadPID)
+	pid, locked, err := kc.ProbeAlphaLock()
+	if err != nil {
+		t.Fatalf("ProbeAlphaLock: %v", err)
 	}
-	if !kc.IsAlphaLockedBy(0) {
-		t.Error("IsAlphaLockedBy(0) = false while alpha.lock is held by another fd; want true")
+	if !locked {
+		t.Error("ProbeAlphaLock locked = false while alpha.lock is held by another fd; want true")
+	}
+	if pid != 0 {
+		t.Errorf("ProbeAlphaLock holderPID = %d for dead process %d; want 0", pid, deadPID)
 	}
 }
 
@@ -273,6 +281,170 @@ func TestGlobalKeychain_LockPins_resolvesSymlinks(t *testing.T) {
 	defer cancel()
 	if _, err := kc.LockPins(shortCtx, filepath.Join(linkDir, "zordon.lock")); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("LockPins(symlink) = %v; want DeadlineExceeded (must share lockfile with real path)", err)
+	}
+}
+
+func TestWorkspaceKeychain_ProbeAlphaLock(t *testing.T) {
+	t.Run("missing dir has no side effects", func(t *testing.T) {
+		kc := NewGlobalKeychain(t.TempDir())
+		missingDir := filepath.Join(t.TempDir(), "workspaces", "missing")
+		pid, locked, err := kc.ForWorkspace(missingDir).ProbeAlphaLock()
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock() = (%d, %v, %v), want (0, false, nil)", pid, locked, err)
+		}
+		if _, statErr := os.Lstat(missingDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("ProbeAlphaLock created missing dir %s (err=%v)", missingDir, statErr)
+		}
+	})
+
+	t.Run("unlocked existing file", func(t *testing.T) {
+		wsDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(wsDir, AlphaLockName), []byte("12345\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		pid, locked, err := kc.ProbeAlphaLock()
+		if err != nil || locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock() = (%d, %v, %v), want (0, false, nil)", pid, locked, err)
+		}
+	})
+
+	t.Run("locked by live PID", func(t *testing.T) {
+		wsDir := t.TempDir()
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		unlock, err := kc.LockAlpha(t.Context())
+		if err != nil {
+			t.Fatalf("LockAlpha: %v", err)
+		}
+		defer unlock()
+
+		pid, locked, err := kc.ProbeAlphaLock()
+		if err != nil || !locked || pid != os.Getpid() {
+			t.Fatalf("ProbeAlphaLock() = (%d, %v, %v), want (%d, true, nil)", pid, locked, err, os.Getpid())
+		}
+	})
+
+	t.Run("locked with stale dead PID", func(t *testing.T) {
+		wsDir := t.TempDir()
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		deadPID := reapedChildPID(t)
+		holdRawLockWithPID(t, filepath.Join(wsDir, AlphaLockName), deadPID)
+
+		pid, locked, err := kc.ProbeAlphaLock()
+		if err != nil || !locked || pid != 0 {
+			t.Fatalf("ProbeAlphaLock() = (%d, %v, %v), want (0, true, nil)", pid, locked, err)
+		}
+	})
+
+	t.Run("symlink rejected", func(t *testing.T) {
+		wsDir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "target.lock")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(wsDir, AlphaLockName)); err != nil {
+			t.Fatal(err)
+		}
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		if pid, locked, err := kc.ProbeAlphaLock(); err == nil {
+			t.Fatalf("ProbeAlphaLock(symlink) = (%d, %v, nil), want error", pid, locked)
+		}
+	})
+
+	t.Run("directory rejected", func(t *testing.T) {
+		wsDir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(wsDir, AlphaLockName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		if pid, locked, err := kc.ProbeAlphaLock(); err == nil {
+			t.Fatalf("ProbeAlphaLock(dir) = (%d, %v, nil), want error", pid, locked)
+		}
+	})
+
+	t.Run("fifo rejected", func(t *testing.T) {
+		wsDir := t.TempDir()
+		if err := syscall.Mkfifo(filepath.Join(wsDir, AlphaLockName), 0o600); err != nil {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		if pid, locked, err := kc.ProbeAlphaLock(); err == nil {
+			t.Fatalf("ProbeAlphaLock(fifo) = (%d, %v, nil), want error", pid, locked)
+		}
+	})
+
+	t.Run("unreadable lock file fails closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			if os.Getenv("ZORDON_REQUIRE_NONROOT") == "1" {
+				t.Fatal("ZORDON_REQUIRE_NONROOT=1: cannot test EACCES as root")
+			}
+			return
+		}
+		wsDir := t.TempDir()
+		lockPath := filepath.Join(wsDir, AlphaLockName)
+		if err := os.WriteFile(lockPath, nil, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockPath, 0o600) })
+
+		kc := NewGlobalKeychain(t.TempDir()).ForWorkspace(wsDir)
+		if pid, locked, err := kc.ProbeAlphaLock(); err == nil {
+			t.Fatalf("ProbeAlphaLock(000 file) = (%d, %v, nil), want error", pid, locked)
+		}
+	})
+}
+
+func TestHasAlphaLock(t *testing.T) {
+	regDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(regDir, AlphaLockName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	symTarget := filepath.Join(t.TempDir(), "real.lock")
+	if err := os.WriteFile(symTarget, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symDir := t.TempDir()
+	if err := os.Symlink(symTarget, filepath.Join(symDir, AlphaLockName)); err != nil {
+		t.Fatal(err)
+	}
+
+	dirLock := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirLock, AlphaLockName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	fifoDir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(fifoDir, AlphaLockName), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	brokenSymDir := t.TempDir()
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(brokenSymDir, AlphaLockName)); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		dir  string
+		want bool
+	}{
+		"regular file":       {dir: regDir, want: true},
+		"symlink to regular": {dir: symDir, want: true},
+		"directory":          {dir: dirLock, want: false},
+		"fifo":               {dir: fifoDir, want: false},
+		"broken symlink":     {dir: brokenSymDir, want: false},
+		"missing file":       {dir: t.TempDir(), want: false},
+		"missing dir":        {dir: filepath.Join(t.TempDir(), "missing"), want: false},
+		"empty":              {dir: "", want: false},
+		"whitespace":         {dir: "   ", want: false},
+	}
+
+	for hint, c := range cases {
+		t.Run(hint, func(t *testing.T) {
+			if got := HasAlphaLock(c.dir); got != c.want {
+				t.Errorf("HasAlphaLock(%q) = %v, want %v", c.dir, got, c.want)
+			}
+		})
 	}
 }
 

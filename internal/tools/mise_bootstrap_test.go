@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -473,6 +474,93 @@ func TestEnsureToolchain_skipsWhenAlreadyInstalled(t *testing.T) {
 	if err := EnsureToolchain(t.Context(), &buildquota.Limiter{}, nil, "/nonexistent/mise", dataDir, "nodejs", "22.14.0", nil); err != nil {
 		t.Fatalf("EnsureToolchain warm install invoked nonexistent mise binary: %v", err)
 	}
+}
+
+func TestDetectInstalledMiseVersion_rejectsNonRegularAndWritesStamp(t *testing.T) {
+	t.Run("rejects missing, directory, fifo, and non-executable file", func(t *testing.T) {
+		base := t.TempDir()
+		missingPath := filepath.Join(base, "missing", "mise")
+
+		dirPath := filepath.Join(base, "dir", "mise")
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		fifoParent := filepath.Join(base, "fifo")
+		if err := os.MkdirAll(fifoParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(fifoParent, "mise")
+		if err := syscall.Mkfifo(fifoPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		nonExecParent := filepath.Join(base, "nonexec")
+		if err := os.MkdirAll(nonExecParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nonExecPath := filepath.Join(nonExecParent, "mise")
+		if err := os.WriteFile(nonExecPath, []byte("#!/bin/sh\necho 2026.11.6\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := map[string]string{
+			"missing":        missingPath,
+			"directory":      dirPath,
+			"fifo":           fifoPath,
+			"non-executable": nonExecPath,
+		}
+		for hint, bin := range cases {
+			t.Run(hint, func(t *testing.T) {
+				if ver, ok := detectInstalledMiseVersion(t.Context(), bin); ok || ver != "" {
+					t.Fatalf("detectInstalledMiseVersion(%s) = (%q, %v); want (\"\", false)", hint, ver, ok)
+				}
+				if _, err := os.Stat(miseStampPath(bin)); !os.IsNotExist(err) {
+					t.Fatalf("stamp unexpectedly created for %s: stat err = %v", hint, err)
+				}
+			})
+		}
+	})
+
+	t.Run("probes regular executable once, writes stamp, and reuses stamp", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "mise")
+		countFile := filepath.Join(dir, "invocations.log")
+		script := fmt.Sprintf("#!/bin/sh\necho hit >> %q\necho \"%s test-arch\"\n", countFile, DefaultMiseVersion)
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ver, ok := detectInstalledMiseVersion(t.Context(), bin)
+		if !ok || ver != DefaultMiseVersion {
+			t.Fatalf("first detectInstalledMiseVersion = (%q, %v); want (%q, true)", ver, ok, DefaultMiseVersion)
+		}
+
+		gotStamp, err := os.ReadFile(miseStampPath(bin))
+		if err != nil {
+			t.Fatalf("read stamp: %v", err)
+		}
+		wantStamp := fmt.Sprintf("%s %d %d\n", DefaultMiseVersion, info.Size(), info.ModTime().UnixNano())
+		if string(gotStamp) != wantStamp {
+			t.Fatalf("stamp = %q; want %q", string(gotStamp), wantStamp)
+		}
+
+		ver2, ok2 := detectInstalledMiseVersion(t.Context(), bin)
+		if !ok2 || ver2 != DefaultMiseVersion {
+			t.Fatalf("second detectInstalledMiseVersion = (%q, %v); want (%q, true)", ver2, ok2, DefaultMiseVersion)
+		}
+		hits, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatalf("read count file: %v", err)
+		}
+		if got := strings.Count(string(hits), "hit"); got != 1 {
+			t.Fatalf("binary executed %d times; want 1 (cached by stamp)", got)
+		}
+	})
 }
 
 func writeFakeMiseVersionBin(t *testing.T, path, version string) string {

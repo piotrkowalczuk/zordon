@@ -27,8 +27,8 @@ var (
 // absolute symlinks and external tools (such as git) are supported.
 //
 // String returns the cleaned lexical path (used by Exists, Missing, Stat,
-// ReadDir, EnsureDir, EnsureSharedDir, and RemoveTree, so removing an in-base
-// symlink unlinks the link rather than its target). Real returns the
+// ReadDir, EnsureDir, EnsureSharedDir, MkdirShared, and RemoveTree, so removing
+// an in-base symlink unlinks the link rather than its target). Real returns the
 // symlink-evaluated path when resolved by a strategy, or the lexical path
 // otherwise (used by Read, WriteAtomic, and WriteAtomicKeepingMode).
 type Path struct {
@@ -86,6 +86,10 @@ func (p Path) EnsureDir() error {
 
 func (p Path) EnsureSharedDir() error {
 	return EnsureSharedDir(p.revealLexical())
+}
+
+func (p Path) MkdirShared() error {
+	return MkdirShared(p.revealLexical())
 }
 
 // RemoveTree recursively deletes the lexical path so removing an in-boundary

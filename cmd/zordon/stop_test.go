@@ -2712,6 +2712,139 @@ func TestRegisterProvisionTools_legacySocketAndLiveMigration(t *testing.T) {
 	}
 }
 
+func TestIsDeletedInstanceBoundary_artifactsAndCaseVariantWorkspaces(t *testing.T) {
+	t.Run("alpha artifacts require regular files", func(t *testing.T) {
+		targetFile := filepath.Join(t.TempDir(), "real.log")
+		mustWrite(t, targetFile, "")
+		targetDir := filepath.Join(t.TempDir(), "real-dir")
+		mustDir(t, targetDir)
+		targetFIFO := filepath.Join(t.TempDir(), "real.fifo")
+		if err := syscall.Mkfifo(targetFIFO, 0o600); err != nil {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+
+		makeWS := func(name string) string {
+			ws := filepath.Join(t.TempDir(), invocation.WorkspacesDirName, name)
+			mustDir(t, ws)
+			return ws
+		}
+
+		regularLog := makeWS("regular_log")
+		mustWrite(t, filepath.Join(regularLog, "alpha.log"), "")
+
+		regularLock := makeWS("regular_lock")
+		mustWrite(t, filepath.Join(regularLock, "alpha.lock"), "")
+
+		symlinkLog := makeWS("symlink_log")
+		if err := zfs.Symlink(targetFile, filepath.Join(symlinkLog, "alpha.log")); err != nil {
+			t.Fatal(err)
+		}
+
+		dirLog := makeWS("dir_log")
+		mustDir(t, filepath.Join(dirLog, "alpha.log"))
+
+		symlinkDirLock := makeWS("symlink_dir_lock")
+		if err := zfs.Symlink(targetDir, filepath.Join(symlinkDirLock, "alpha.lock")); err != nil {
+			t.Fatal(err)
+		}
+
+		brokenLock := makeWS("broken_lock")
+		if err := zfs.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(brokenLock, "alpha.lock")); err != nil {
+			t.Fatal(err)
+		}
+
+		fifoLog := makeWS("fifo_log")
+		if err := syscall.Mkfifo(filepath.Join(fifoLog, "alpha.log"), 0o600); err != nil {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+
+		symlinkFIFOLock := makeWS("symlink_fifo_lock")
+		if err := zfs.Symlink(targetFIFO, filepath.Join(symlinkFIFOLock, "alpha.lock")); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := map[string]struct {
+			dir  string
+			want bool
+		}{
+			"regular alpha.log":         {dir: regularLog, want: true},
+			"regular alpha.lock":        {dir: regularLock, want: true},
+			"symlink to regular file":   {dir: symlinkLog, want: true},
+			"directory alpha.log":       {dir: dirLog, want: false},
+			"symlink to dir alpha.lock": {dir: symlinkDirLock, want: false},
+			"broken symlink":            {dir: brokenLock, want: false},
+			"FIFO alpha.log":            {dir: fifoLog, want: false},
+			"symlink to FIFO":           {dir: symlinkFIFOLock, want: false},
+		}
+
+		for hint, c := range cases {
+			t.Run(hint, func(t *testing.T) {
+				if got := hasAlphaArtifacts(c.dir); got != c.want {
+					t.Errorf("hasAlphaArtifacts(%q) = %v, want %v", c.dir, got, c.want)
+				}
+				if got := isDeletedInstanceBoundary(c.dir, true); got != c.want {
+					t.Errorf("isDeletedInstanceBoundary(%q, true) = %v, want %v", c.dir, got, c.want)
+				}
+			})
+		}
+	})
+
+	t.Run("case-variant WORKSPACES dir respects filesystem aliasing", func(t *testing.T) {
+		root := t.TempDir()
+		mustDir(t, filepath.Join(root, invocation.WorkspacesDirName, invocation.MainWorkspace))
+
+		fiLower, err := zfs.Stat(filepath.Join(root, invocation.WorkspacesDirName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fiUpper, errUpper := zfs.Stat(filepath.Join(root, "WORKSPACES"))
+		caseInsensitive := errUpper == nil && zfs.SameFile(fiLower, fiUpper)
+
+		variantFeat := filepath.Join(root, "WORKSPACES", "feat")
+		mustDir(t, variantFeat)
+
+		if caseInsensitive {
+			if !isDeletedInstanceBoundary(variantFeat, true) {
+				t.Errorf("isDeletedInstanceBoundary(%q, true) = false on case-insensitive FS, want true", variantFeat)
+			}
+			return
+		}
+
+		// On a case-sensitive FS, unrelated WORKSPACES/feat must NOT halt
+		// `zordon stop` from reaching <root>'s running main alpha.
+		if isDeletedInstanceBoundary(variantFeat, true) {
+			t.Errorf("isDeletedInstanceBoundary(%q, true) = true for unrelated WORKSPACES dir, want false", variantFeat)
+		}
+
+		withShortTmpDir(t)
+		home := t.TempDir()
+		mustWrite(t, filepath.Join(root, invocation.AlphasfileName), "sysenv = []\n")
+		inv := startLeafInvocation(t, root, home)
+		alpha := startMockAlpha(t, inv.SocketPath(), protocol.Response{OK: true})
+
+		chdirWithPWD(t, variantFeat)
+		stderr, err := execZordonStop(t, home)
+		if err != nil {
+			t.Fatalf("zordon stop from unrelated WORKSPACES/feat: %v (stderr=%q)", err, stderr)
+		}
+		if ops := alpha.receivedOps(); len(ops) != 1 || ops[0] != protocol.OpShutdown {
+			t.Fatalf("alpha ops = %v, want [%s]", ops, protocol.OpShutdown)
+		}
+
+		// A symlink WORKSPACES -> workspaces on a case-sensitive FS DOES alias workspaces.
+		aliasRoot := t.TempDir()
+		mustDir(t, filepath.Join(aliasRoot, invocation.WorkspacesDirName, invocation.MainWorkspace))
+		if err := zfs.Symlink(invocation.WorkspacesDirName, filepath.Join(aliasRoot, "WORKSPACES")); err != nil {
+			t.Fatal(err)
+		}
+		aliasFeat := filepath.Join(aliasRoot, "WORKSPACES", "feat")
+		mustDir(t, aliasFeat)
+		if !isDeletedInstanceBoundary(aliasFeat, true) {
+			t.Errorf("isDeletedInstanceBoundary(%q, true) = false for symlinked WORKSPACES, want true", aliasFeat)
+		}
+	})
+}
+
 func spawnTestSleeper(t *testing.T) (int, <-chan struct{}) {
 	t.Helper()
 	cmd := exec.Command("sleep", "60")
